@@ -85,6 +85,8 @@ import { CalibrationView } from './components/CalibrationView';
 import { MacroView } from './components/MacroView';
 import { AnalysisView } from './components/AnalysisView';
 import { AiAnalysisView } from './components/AiAnalysisView';
+import { AiCommanderView } from './components/ai/AiCommanderView';
+import { fetchAuthSession } from './services/aiCommander';
 import { DataHubView } from './components/DataHubView';
 import { SettingsView } from './components/SettingsView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
@@ -112,6 +114,14 @@ function tfToSeconds(tf: Timeframe): number {
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [weakPasswordWarning, setWeakPasswordWarning] = useState(false);
+  useEffect(() => {
+    fetchAuthSession()
+      .then((s) => {
+        if (s.weakPasswordWarning) setWeakPasswordWarning(true);
+      })
+      .catch(() => {});
+  }, []);
   const [activeTab, setActiveTab] = useState<TabKey>('GRAFİK');
   const [macroFocusAsset, setMacroFocusAsset] = useState<MacroAssetKey>('BTCDOM');
   const [symbol, setSymbol] = useState<string>(() => loadSettings().activeSymbol || 'BTCUSDT');
@@ -1544,6 +1554,18 @@ export default function App() {
               onSaveReport={handleSaveAiReport}
               onDeleteReport={handleDeleteAiReport}
               onSelectSymbol={handleSelectSymbol}
+              onOpenCoinChart={handleOpenCoin}
+            />
+          </ModuleErrorBoundary>
+        )}
+
+        {activeTab === 'KOMUTAN' && (
+          <ModuleErrorBoundary name="AI Komutan">
+            <AiCommanderView
+              symbol={symbol}
+              timeframe={timeframe}
+              currentPrice={candles[candles.length - 1]?.close || 0}
+              weakPasswordWarning={weakPasswordWarning}
               onOpenCoinChart={handleOpenCoin}
             />
           </ModuleErrorBoundary>

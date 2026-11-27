@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import {
   Activity,
+  Bot,
   CandlestickChart,
   Cloud,
   CloudOff,
@@ -43,6 +44,7 @@ const TABS: {
   { key: 'MAKRO', label: 'MAKRO', shortLabel: 'Makro', pageTitle: 'Makro Piyasa', icon: Globe },
   { key: 'ANALİZ', label: 'ANALİZ', shortLabel: 'Analiz', pageTitle: 'Derin Analiz', icon: Activity },
   { key: 'AI', label: 'AI ANALİZ', shortLabel: 'AI', pageTitle: 'AI İndikatör Analizi', icon: Sparkles },
+  { key: 'KOMUTAN', label: 'AI KOMUTAN', shortLabel: 'Komutan', pageTitle: 'NEXUS AI Komutan', icon: Bot },
   { key: 'VERİ_MERKEZİ', label: 'VERİ MERKEZİ', shortLabel: 'Veri', pageTitle: 'Veri Merkezi', icon: Database },
   { key: 'AYAR', label: 'AYAR', shortLabel: 'Ayar', pageTitle: 'Ayarlar', icon: Settings },
 ];
@@ -190,7 +192,7 @@ export const TopNav: React.FC<TopNavProps> = ({
       {mobileBottomNav && (
         <nav
           aria-label="Mobil alt navigasyon"
-          className="md:hidden [@media(orientation:landscape)_and_(max-height:430px)]:hidden fixed bottom-0 left-0 right-0 z-40 grid grid-cols-9 items-stretch border-t border-slate-200/90 dark:border-slate-800/90 bg-white/95 dark:bg-[#0b101b]/95 backdrop-blur-lg pb-safe shadow-[0_-4px_20px_rgba(0,0,0,0.06)] dark:shadow-[0_-4px_20px_rgba(0,0,0,0.35)]"
+          className="md:hidden [@media(orientation:landscape)_and_(max-height:430px)]:hidden fixed bottom-0 left-0 right-0 z-40 flex flex-nowrap overflow-x-auto no-scrollbar items-stretch border-t border-slate-200/90 dark:border-slate-800/90 bg-white/95 dark:bg-[#0b101b]/95 backdrop-blur-lg pb-safe shadow-[0_-4px_20px_rgba(0,0,0,0.06)] dark:shadow-[0_-4px_20px_rgba(0,0,0,0.35)]"
         >
           {TABS.map((t) => {
             const Icon = t.icon;
@@ -200,7 +202,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                 key={t.key}
                 type="button"
                 onClick={() => onSelectTab(t.key)}
-                className={`relative flex flex-col items-center justify-center py-1.5 px-0.5 min-h-[54px] transition-colors cursor-pointer active:scale-95 ${
+                className={`relative flex shrink-0 min-w-[56px] flex-1 flex-col items-center justify-center py-1.5 px-1 min-h-[54px] transition-colors cursor-pointer active:scale-95 ${
                   active
                     ? 'text-sky-600 dark:text-sky-400'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'

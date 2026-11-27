@@ -7,6 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { NEXUS_CONFIG } from './src/config/nexusConfig';
+import { applySecurityHeaders, loadAuthRuntimeConfig, setupAuthGate } from './server/auth/gate';
+import { registerAiCommanderRoutes } from './server/ai/routes';
 import {
   ArchiveIngestRequestSchema,
   ChartVisionRequestSchema,
@@ -357,18 +359,14 @@ export async function startServer() {
   }, 60 * 1000).unref();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
+  applySecurityHeaders(app);
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      uptime: Math.floor(process.uptime()),
-      cacheEntries: responseCache.size,
-      activeUpstreamCount,
-      strategyVersion: NEXUS_CONFIG.strategyVersion,
-      timestamp: Date.now(),
-    });
-  });
+  const authConfig = loadAuthRuntimeConfig();
+  const { requireAuth } = setupAuthGate(app, authConfig);
+  app.use(requireAuth);
+  registerAiCommanderRoutes(app);
 
   app.post('/api/gemini/trade-summary', async (req, res) => {
     const body = req.body;

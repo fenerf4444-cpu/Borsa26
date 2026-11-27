@@ -1264,6 +1264,7 @@ export type TabKey =
   | 'MAKRO'
   | 'ANALİZ'
   | 'AI'
+  | 'KOMUTAN'
   | 'VERİ_MERKEZİ'
   | 'AYAR';
 
