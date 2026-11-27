@@ -1,4 +1,5 @@
 import { buildDecisionSnapshot, DecisionSnapshot } from './snapshot';
+import { getSharedMacroContext } from './marketContext';
 import { Timeframe } from '../../src/types/nexus';
 
 export type ScanMode = 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL';
@@ -7,18 +8,23 @@ export interface ScanCandidate {
   candidateId: string;
   snapshotId: string;
   symbol: string;
+  venue: string;
+  marketType: 'SPOT' | 'PERP_RESEARCH';
   price: number;
   change24hPct: number | null;
   quoteVolume24hUsdt: number | null;
   spreadBps: number | null;
+  closedRvol: number | null;
   timeframe: Timeframe;
   direction: 'LONG' | 'SHORT' | 'NO_TRADE';
+  classification: DecisionSnapshot['classification'];
   finalClass: string;
   unifiedScore: number;
   confidence: number;
   regime: string;
+  grossRR: number | null;
   netRR: number | null;
-  riskAdjustedRank: number;
+  researchRank: number;
   vetoes: string[];
   reasons: string[];
   bearishReasons: string[];
@@ -28,49 +34,85 @@ export interface ScanCandidate {
 export interface ScanJobResult {
   jobId: string;
   mode: ScanMode;
-  status: 'COMPLETED' | 'CANCELLED' | 'FAILED';
+  marketType: 'SPOT' | 'PERP_RESEARCH';
+  timeframe: Timeframe;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'CANCELLED' | 'FAILED';
+  universeTotalCount: number;
   scannedUniverseCount: number;
   evaluatedCount: number;
+  errorCount: number;
   passedCount: number;
+  watchCount: number;
+  vetoedCount: number;
   startedAt: string;
   completedAt: string;
   candidates: ScanCandidate[];
+  watchCandidates: ScanCandidate[];
+  vetoedCandidates: ScanCandidate[];
   noTradeMessage: string | null;
 }
 
 const scanJobs = new Map<string, ScanJobResult>();
 const cancelledJobs = new Set<string>();
 
-const STABLECOIN_BASES = new Set(['USDC', 'BUSD', 'TUSD', 'FDUSD', 'USDP', 'DAI', 'USDE', 'EUR']);
+const STABLECOIN_BASES = new Set(['USDC', 'BUSD', 'TUSD', 'FDUSD', 'USDP', 'DAI', 'USDE', 'EUR', 'UST', 'USDD']);
 
 function modeToTimeframe(mode: ScanMode): Timeframe {
   switch (mode) {
-    case 'SCALP':
-      return '5m';
-    case 'DAY':
-      return '15m';
-    case 'SWING':
-      return '4h';
-    case 'REVERSAL':
-      return '1h';
+    case 'SCALP': return '5m';
+    case 'DAY': return '15m';
+    case 'SWING': return '4h';
+    case 'REVERSAL': return '1h';
   }
+}
+
+export function selectTieredShortlist<T extends { symbol: string; quoteVolume: string; priceChangePercent: string }>(
+  liquid: T[],
+  maxCount = 16
+): T[] {
+  const chosen = new Map<string, T>();
+  const add = (item: T | undefined) => {
+    if (item && !chosen.has(item.symbol) && chosen.size < maxCount) {
+      chosen.set(item.symbol, item);
+    }
+  };
+
+  // 1. Core liquid benchmarks
+  for (const b of ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT']) {
+    add(liquid.find((x) => x.symbol === b));
+  }
+  // 2. Top volume leaders
+  for (const x of liquid.slice(0, 6)) add(x);
+  // 3. Top positive momentum movers
+  const gainers = [...liquid].sort((a, b) => Number(b.priceChangePercent) - Number(a.priceChangePercent));
+  for (const x of gainers.slice(0, 4)) add(x);
+  // 4. Top pullback / reversal candidates
+  const losers = [...liquid].sort((a, b) => Number(a.priceChangePercent) - Number(b.priceChangePercent));
+  for (const x of losers.slice(0, 4)) add(x);
+  // 5. Mid-cap liquid rotation
+  for (const x of liquid.slice(6, 16)) add(x);
+
+  return Array.from(chosen.values()).slice(0, maxCount);
 }
 
 export async function runOpportunityScan(
   mode: ScanMode,
   limit = 5,
-  minQuoteVolumeUsdt = 10_000_000
+  minQuoteVolumeUsdt = 10_000_000,
+  marketType: 'SPOT' | 'PERP_RESEARCH' = 'SPOT'
 ): Promise<ScanJobResult> {
   const jobId = `scan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const startedAt = new Date().toISOString();
   const timeframe = modeToTimeframe(mode);
 
-  // 1. Fetch 24h tickers from Binance Futures
-  const res = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr', {
-    signal: AbortSignal.timeout(8000),
-  });
+  const tickerUrl =
+    marketType === 'SPOT'
+      ? 'https://api.binance.com/api/v3/ticker/24hr'
+      : 'https://fapi.binance.com/fapi/v1/ticker/24hr';
+
+  const res = await fetch(tickerUrl, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) {
-    throw new Error(`Binance Futures ticker listesi alınamadı (HTTP ${res.status})`);
+    throw new Error(`Binance ${marketType} ticker listesi alınamadı (HTTP ${res.status})`);
   }
   const allTickers = (await res.json()) as Array<{
     symbol: string;
@@ -79,7 +121,6 @@ export async function runOpportunityScan(
     lastPrice: string;
   }>;
 
-  // 2. Universe liquidity & quality filter
   const liquid = allTickers
     .filter((t) => {
       if (!t.symbol.endsWith('USDT')) return false;
@@ -91,90 +132,126 @@ export async function runOpportunityScan(
     })
     .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume));
 
-  // Take top 10 liquid pairs (bounded for Render Free CPU/memory & Binance rate limits)
-  const shortlist = liquid.slice(0, 10);
-  const candidates: ScanCandidate[] = [];
+  const shortlist = selectTieredShortlist(liquid, 14);
+  const sharedMacro = await getSharedMacroContext();
 
-  // Bounded concurrency (2 at a time)
+  const actionableOrWatch: ScanCandidate[] = [];
+  const vetoedCandidates: ScanCandidate[] = [];
+  let evaluatedCount = 0;
+  let errorCount = 0;
+
   const batchSize = 2;
   for (let i = 0; i < shortlist.length; i += batchSize) {
-    if (i > 0) {
-      await new Promise((r) => setTimeout(r, 150));
-    }
     if (cancelledJobs.has(jobId)) {
       const cancelled: ScanJobResult = {
         jobId,
         mode,
+        marketType,
+        timeframe,
         status: 'CANCELLED',
+        universeTotalCount: allTickers.length,
         scannedUniverseCount: liquid.length,
-        evaluatedCount: i,
-        passedCount: candidates.length,
+        evaluatedCount,
+        errorCount,
+        passedCount: 0,
+        watchCount: 0,
+        vetoedCount: vetoedCandidates.length,
         startedAt,
         completedAt: new Date().toISOString(),
         candidates: [],
+        watchCandidates: [],
+        vetoedCandidates,
         noTradeMessage: 'Tarama kullanıcı tarafından iptal edildi.',
       };
       scanJobs.set(jobId, cancelled);
       return cancelled;
     }
 
+    if (i > 0) await new Promise((r) => setTimeout(r, 150));
+
     const batch = shortlist.slice(i, i + batchSize);
     const settled = await Promise.allSettled(
-      batch.map((item) => buildDecisionSnapshot(item.symbol, timeframe, 'PERP_RESEARCH'))
+      batch.map((item) => buildDecisionSnapshot(item.symbol, timeframe, marketType, sharedMacro))
     );
 
     for (const s of settled) {
-      if (s.status !== 'fulfilled') continue;
+      if (s.status !== 'fulfilled') {
+        errorCount += 1;
+        continue;
+      }
+      evaluatedCount += 1;
       const snap = s.value;
       const a = snap.assessment;
       const rr = snap.plan.netRR ?? 0;
-      const vetoPenalty = snap.vetoes.length > 0 ? -40 : 0;
-      const directionBonus = snap.plan.direction !== 'NO_TRADE' ? 20 : 0;
-      const riskAdjustedRank = Number(
-        (a.confidence * 0.55 + Math.min(rr, 4) * 10 + snap.dataQualityScore * 15 + directionBonus + vetoPenalty).toFixed(2)
+
+      // Pure researchRank without mixing vetoed items via arbitrary penalty
+      const researchRank = Number(
+        (a.confidence * 0.55 + Math.min(Math.max(rr, 0), 4) * 10 + snap.dataQualityScore * 15).toFixed(2)
       );
 
-      candidates.push({
-        candidateId: `cand_${snap.symbol}_${mode}`,
+      const cand: ScanCandidate = {
+        candidateId: `cand_${snap.symbol}_${mode}_${snap.hash}`,
         snapshotId: snap.id,
         symbol: snap.symbol,
+        venue: snap.venue,
+        marketType: snap.marketType,
         price: snap.price,
         change24hPct: snap.change24hPct,
         quoteVolume24hUsdt: snap.quoteVolume24hUsdt,
         spreadBps: snap.spreadBps,
+        closedRvol: snap.closedRvol,
         timeframe,
         direction: snap.plan.direction,
+        classification: snap.classification,
         finalClass: a.finalClass,
         unifiedScore: a.unifiedScore,
         confidence: a.confidence,
         regime: a.regime,
+        grossRR: snap.plan.grossRR,
         netRR: snap.plan.netRR,
-        riskAdjustedRank,
+        researchRank,
         vetoes: snap.vetoes,
         reasons: (a.reasons || []).slice(0, 4),
         bearishReasons: (a.votes || []).filter((v) => v.vote === 'SAT').slice(0, 3).map((v) => `${v.name}: SAT`),
         plan: snap.plan,
-      });
+      };
+
+      if (snap.vetoes.length > 0 || snap.plan.direction === 'NO_TRADE') {
+        vetoedCandidates.push(cand);
+      } else {
+        actionableOrWatch.push(cand);
+      }
     }
   }
 
-  candidates.sort((a, b) => b.riskAdjustedRank - a.riskAdjustedRank);
-  const top = candidates.slice(0, limit);
-  const actionable = top.filter((c) => c.direction !== 'NO_TRADE' && c.vetoes.length === 0);
+  actionableOrWatch.sort((a, b) => b.researchRank - a.researchRank);
+  vetoedCandidates.sort((a, b) => b.researchRank - a.researchRank);
+
+  const topCandidates = actionableOrWatch.slice(0, limit);
+  const watchCandidates = actionableOrWatch.slice(limit, limit + 4);
+  const status: ScanJobResult['status'] = errorCount > 0 ? 'PARTIAL' : 'COMPLETED';
 
   const result: ScanJobResult = {
     jobId,
     mode,
-    status: 'COMPLETED',
+    marketType,
+    timeframe,
+    status,
+    universeTotalCount: allTickers.length,
     scannedUniverseCount: liquid.length,
-    evaluatedCount: shortlist.length,
-    passedCount: actionable.length,
+    evaluatedCount,
+    errorCount,
+    passedCount: actionableOrWatch.length,
+    watchCount: watchCandidates.length,
+    vetoedCount: vetoedCandidates.length,
     startedAt,
     completedAt: new Date().toISOString(),
-    candidates: top,
+    candidates: topCandidates,
+    watchCandidates,
+    vetoedCandidates: vetoedCandidates.slice(0, 6),
     noTradeMessage:
-      actionable.length === 0
-        ? 'Şu anda tüm risk/veri/R:R kapılarını geçen doğrulanmış işlem adayı yok (NO_TRADE). En yakın izleme adayları aşağıda listelenmiştir.'
+      actionableOrWatch.length === 0
+        ? `Taranan ${liquid.length} likit parite içinden değerlendirilen ${evaluatedCount} adaydan hiçbiri tüm risk/veri/net R:R kapılarını geçemedi (BEKLE).`
         : null,
   };
 

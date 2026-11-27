@@ -47,9 +47,15 @@ export type CommanderIntent = z.infer<typeof CommanderIntentSchema>;
 export const CommanderChatRequestSchema = z.object({
   message: z.string().min(1).max(1000),
   symbol: z.string().max(24).optional(),
+  activeSymbol: z.string().max(24).optional(),
+  explicitSymbol: z.string().max(24).optional(),
   timeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).optional(),
+  activeTimeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).optional(),
+  explicitTimeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).optional(),
+  explicitMarketType: z.enum(['SPOT', 'PERP_RESEARCH']).optional(),
   mode: z.enum(['SCALP', 'DAY', 'SWING', 'REVERSAL']).optional(),
   positionId: z.string().max(120).optional(),
+  candidateId: z.string().max(120).optional(),
   conversationId: z.string().max(120).optional(),
 });
 
@@ -57,4 +63,5 @@ export const ScanRequestSchema = z.object({
   mode: z.enum(['SCALP', 'DAY', 'SWING', 'REVERSAL']).default('SCALP'),
   limit: z.number().int().min(1).max(10).default(5),
   minQuoteVolumeUsdt: z.number().min(1_000_000).max(500_000_000).default(10_000_000),
+  marketType: z.enum(['SPOT', 'PERP_RESEARCH']).default('SPOT'),
 });

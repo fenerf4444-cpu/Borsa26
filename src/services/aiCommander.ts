@@ -101,18 +101,23 @@ export interface ScanCandidate {
   candidateId: string;
   snapshotId: string;
   symbol: string;
+  venue: string;
+  marketType: 'SPOT' | 'PERP_RESEARCH';
   price: number;
   change24hPct: number | null;
   quoteVolume24hUsdt: number | null;
   spreadBps: number | null;
+  closedRvol: number | null;
   timeframe: Timeframe;
   direction: 'LONG' | 'SHORT' | 'NO_TRADE';
+  classification: 'ACTIONABLE_RESEARCH' | 'WATCH' | 'VETOED' | 'DATA_MISSING';
   finalClass: string;
   unifiedScore: number;
   confidence: number;
   regime: string;
+  grossRR: number | null;
   netRR: number | null;
-  riskAdjustedRank: number;
+  researchRank: number;
   vetoes: string[];
   reasons: string[];
   bearishReasons: string[];
@@ -125,9 +130,11 @@ export interface ScanCandidate {
     tp1: number | null;
     tp2: number | null;
     tp3: number | null;
+    grossRR: number | null;
     netRR: number | null;
     expectedValueR: number | null;
     probabilityInterval: string | null;
+    calibrationStatus: 'CALIBRATED' | 'UNCALIBRATED';
     invalidation: string;
     costBreakdown: string;
     expiry: string;
@@ -137,48 +144,109 @@ export interface ScanCandidate {
 export interface ScanJobResult {
   jobId: string;
   mode: 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL';
+  marketType: 'SPOT' | 'PERP_RESEARCH';
+  timeframe: Timeframe;
   status: string;
+  universeTotalCount: number;
   scannedUniverseCount: number;
   evaluatedCount: number;
+  errorCount: number;
   passedCount: number;
+  watchCount: number;
+  vetoedCount: number;
   startedAt: string;
   completedAt: string;
   candidates: ScanCandidate[];
+  watchCandidates: ScanCandidate[];
+  vetoedCandidates: ScanCandidate[];
   noTradeMessage: string | null;
 }
 
-export function runAiScan(mode: 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL', limit = 5): Promise<{ ok: boolean; scan: ScanJobResult }> {
+export function runAiScan(
+  mode: 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL',
+  limit = 5,
+  marketType: 'SPOT' | 'PERP_RESEARCH' = 'SPOT'
+): Promise<{ ok: boolean; scan: ScanJobResult }> {
   return apiFetch('/api/ai/v1/scan', {
     method: 'POST',
-    body: JSON.stringify({ mode, limit }),
+    body: JSON.stringify({ mode, limit, marketType }),
   });
 }
 
 export interface CommanderChatResponse {
   ok: true;
   intent: string;
+  timeframeReason: string;
+  decisionTimeframe: Timeframe;
+  triggerTimeframe: Timeframe;
+  htfTimeframes: Timeframe[];
+  marketType: 'SPOT' | 'PERP_RESEARCH';
   snapshot: {
     id: string;
     symbol: string;
+    venue: string;
+    marketType: 'SPOT' | 'PERP_RESEARCH';
     timeframe: Timeframe;
     price: number;
+    change24hPct: number | null;
+    closedRvol: number | null;
+    openCandleRvolPreview: number | null;
+    dataQualityScore: number;
+    classification: 'ACTIONABLE_RESEARCH' | 'WATCH' | 'VETOED' | 'DATA_MISSING';
     asOf: string;
     expiresAt: string;
     vetoes: string[];
     evidence: Array<{
       id: string;
+      family: string;
+      metric: string;
       source: string;
       observedAt: string;
       field: string;
       value: number | string | null;
       unit?: string;
+      direction: string;
+      freshness: string;
       status: string;
       isProxy: boolean;
+      interpretation: string;
     }>;
     missing: string[];
     plan: ScanCandidate['plan'];
+    derivatives: {
+      fundingRate: number | null;
+      fundingZScore: number | null;
+      fundingSampleSize: number;
+      openInterest: number | null;
+      openInterestDeltaPct: number | null;
+      longShortRatio: number | null;
+      takerBuySellRatio: number | null;
+      basisPct: number | null;
+      missing: string[];
+    };
+    macroContext: {
+      fearGreedValue: number | null;
+      fearGreedLabel: string;
+      btcDominancePct: number | null;
+      btcDomFuturesIndex: number | null;
+      ethBtcPrice: number | null;
+      marketTone: string;
+      rotationState: string;
+    };
   };
   scan: ScanJobResult | null;
+  comparison: Array<{
+    symbol: string;
+    price: number;
+    timeframe: Timeframe;
+    classification: string;
+    finalClass: string;
+    unifiedScore: number;
+    grossRR: number | null;
+    netRR: number | null;
+    closedRvol: number | null;
+    vetoes: string[];
+  }> | null;
   agentReports: Array<{
     agent: string;
     role: string;
@@ -212,7 +280,10 @@ export interface CommanderChatResponse {
 export function sendCommanderChat(payload: {
   message: string;
   symbol?: string;
+  activeSymbol?: string;
   timeframe?: Timeframe;
+  activeTimeframe?: Timeframe;
+  explicitMarketType?: 'SPOT' | 'PERP_RESEARCH';
   mode?: 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL';
   positionId?: string;
 }): Promise<CommanderChatResponse> {

@@ -39,7 +39,8 @@ export function registerAiCommanderRoutes(app: Express): void {
       const result = await runOpportunityScan(
         parsed.data.mode,
         parsed.data.limit,
-        parsed.data.minQuoteVolumeUsdt
+        parsed.data.minQuoteVolumeUsdt,
+        parsed.data.marketType
       );
       return res.json({ ok: true, scan: result });
     } catch (err) {
@@ -90,14 +91,21 @@ export function registerAiCommanderRoutes(app: Express): void {
         id: snap.id,
         hash: snap.hash,
         symbol: snap.symbol,
+        venue: snap.venue,
+        marketType: snap.marketType,
         timeframe: snap.timeframe,
         price: snap.price,
+        closedRvol: snap.closedRvol,
+        openCandleRvolPreview: snap.openCandleRvolPreview,
+        classification: snap.classification,
         asOf: snap.asOf,
         expiresAt: snap.expiresAt,
         vetoes: snap.vetoes,
         evidence: snap.evidence,
         missing: snap.missing,
         plan: snap.plan,
+        derivatives: snap.derivatives,
+        macroContext: snap.macroContext,
       },
     });
   });

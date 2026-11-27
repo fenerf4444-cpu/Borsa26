@@ -69,6 +69,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
 
   // Radar state
   const [scanMode, setScanMode] = useState<'SCALP' | 'DAY' | 'SWING' | 'REVERSAL'>('SCALP');
+  const [scanMarketType, setScanMarketType] = useState<'SPOT' | 'PERP_RESEARCH'>('SPOT');
   const [scanLoading, setScanLoading] = useState(false);
   const [scanResult, setScanResult] = useState<ScanJobResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -119,7 +120,9 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       const res = await sendCommanderChat({
         message: msg,
         symbol,
+        activeSymbol: symbol,
         timeframe,
+        activeTimeframe: timeframe,
       });
       setChatHistory((prev) => [{ q: msg, res }, ...prev]);
       if (!textOverride) setQuestion('');
@@ -135,7 +138,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
     setScanLoading(true);
     setScanError(null);
     try {
-      const res = await runAiScan(scanMode, 6);
+      const res = await runAiScan(scanMode, 6, scanMarketType);
       setScanResult(res.scan);
     } catch (err) {
       setScanError(err instanceof Error ? err.message : 'Tarama başarısız');
@@ -345,12 +348,23 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                       <span className="rounded-md bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 text-xs font-bold text-sky-600 dark:text-sky-400">
                         {r.narrative.decision}
                       </span>
+                      <span className="rounded-md bg-slate-500/15 border border-slate-500/30 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        {r.intent} · {r.snapshot.classification}
+                      </span>
+                      {r.snapshot.plan.calibrationStatus === 'UNCALIBRATED' && (
+                        <span className="rounded-md bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                          KALİBRASYON YOK
+                        </span>
+                      )}
                       <span className="text-xs font-mono text-slate-600 dark:text-slate-300">
-                        {r.snapshot.symbol} ({r.snapshot.timeframe}) · ${r.snapshot.price}
+                        {r.snapshot.symbol} ({r.decisionTimeframe}, {r.snapshot.venue}) · ${r.snapshot.price}
                       </span>
                       <span className="text-[11px] text-slate-500">
                         Kaynak: {r.provider.label} ({r.provider.model}) · {r.provider.latencyMs}ms
                       </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      TF Gerekçesi: {r.timeframeReason}
                     </div>
                   </div>
                   {r.provider.fallbackBadge && (
@@ -376,11 +390,19 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                   <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
                     <div className="font-bold text-slate-900 dark:text-white">Doğrulanmış İşlem Planı</div>
-                    <div>Yön: <strong>{r.snapshot.plan.direction}</strong></div>
+                    <div>Yön: <strong>{r.snapshot.plan.direction}</strong> ({r.snapshot.classification})</div>
                     <div>Giriş Bölgesi: {r.snapshot.plan.entryLow ? `$${r.snapshot.plan.entryLow} - $${r.snapshot.plan.entryHigh}` : 'Yok'}</div>
                     <div>Stop-Loss: {r.snapshot.plan.stop ? `$${r.snapshot.plan.stop}` : 'Yok'}</div>
                     <div>Hedefler: {r.snapshot.plan.tp1 ? `TP1 $${r.snapshot.plan.tp1} / TP2 $${r.snapshot.plan.tp2}` : 'Yok'}</div>
-                    <div>Net R/R: {r.snapshot.plan.netRR ?? '—'} · Geçerlilik: {new Date(r.snapshot.plan.expiry).toLocaleTimeString('tr-TR')}</div>
+                    <div>
+                      Brüt R/R: <strong>{r.snapshot.plan.grossRR ?? '—'}</strong> · Net R/R: <strong>{r.snapshot.plan.netRR ?? '—'}</strong> · Geçerlilik: {new Date(r.snapshot.plan.expiry).toLocaleTimeString('tr-TR')}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Kapalı RVOL: {r.snapshot.closedRvol !== null ? `${r.snapshot.closedRvol}x` : 'MISSING'}
+                      {r.snapshot.openCandleRvolPreview !== null ? ` · Açık Mum Ön İzleme: ${r.snapshot.openCandleRvolPreview}x` : ''}
+                      {' · '}Funding Z: {r.snapshot.derivatives.fundingZScore ?? 'MISSING'}
+                      {' · '}OI Δ: {r.snapshot.derivatives.openInterestDeltaPct !== null ? `%${r.snapshot.derivatives.openInterestDeltaPct}` : 'MISSING'}
+                    </div>
                     <div className="text-slate-500">İptal: {r.narrative.invalidationTr}</div>
                   </div>
 
@@ -421,7 +443,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       {subTab === 'RADAR' && (
         <div className="space-y-4">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {(['SCALP', 'DAY', 'SWING', 'REVERSAL'] as const).map((m) => (
                 <button
                   key={m}
@@ -436,6 +458,22 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                   {m}
                 </button>
               ))}
+              <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
+                {(['SPOT', 'PERP_RESEARCH'] as const).map((mt) => (
+                  <button
+                    key={mt}
+                    type="button"
+                    onClick={() => setScanMarketType(mt)}
+                    className={`px-2.5 py-1.5 font-semibold cursor-pointer ${
+                      scanMarketType === mt
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {mt === 'SPOT' ? 'SPOT' : 'PERP'}
+                  </button>
+                ))}
+              </div>
             </div>
             <button
               type="button"
@@ -444,7 +482,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
             >
               {scanLoading ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Radar className="h-3.5 w-3.5" />}
-              Şimdi Canlı Tara
+              {scanLoading ? 'TARANIYOR...' : 'Şimdi Canlı Tara'}
             </button>
           </div>
 
@@ -455,40 +493,86 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
           )}
 
           {scanResult && (
-            <div className="space-y-3">
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Taranan likit evren: <strong>{scanResult.scannedUniverseCount}</strong> · Değerlendirilen: <strong>{scanResult.evaluatedCount}</strong> · Kapıyı geçen: <strong>{scanResult.passedCount}</strong>
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  Evren: <strong>{scanResult.universeTotalCount}</strong> · Likit: <strong>{scanResult.scannedUniverseCount}</strong> · Kısa Liste Değerlendirilen: <strong>{scanResult.evaluatedCount}</strong> · Aday: <strong>{scanResult.passedCount}</strong> · İzleme: <strong>{scanResult.watchCount}</strong> · Veto: <strong>{scanResult.vetoedCount}</strong> · Hata: <strong>{scanResult.errorCount}</strong>
+                </span>
+                {scanResult.status === 'PARTIAL' && (
+                  <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                    KISMİ
+                  </span>
+                )}
               </div>
               {scanResult.noTradeMessage && (
                 <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
                   {scanResult.noTradeMessage}
                 </div>
               )}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {scanResult.candidates.map((c) => (
-                  <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-sm text-slate-900 dark:text-white">{c.symbol}</span>
-                      <span className="rounded bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-600 dark:text-sky-400">
-                        {c.finalClass} ({c.unifiedScore})
-                      </span>
-                    </div>
-                    <div className="font-mono text-slate-600 dark:text-slate-300">
-                      Fiyat: ${c.price} · Net R/R: {c.netRR ?? '—'} · Spread: {c.spreadBps ?? '—'} bps
-                    </div>
-                    {c.vetoes.length > 0 && (
-                      <div className="text-[11px] text-rose-500">Veto: {c.vetoes[0]}</div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onOpenCoinChart(c.symbol)}
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500 cursor-pointer"
-                    >
-                      Grafikte Aç
-                    </button>
+              {scanResult.candidates.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400">Araştırma Adayları</div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {scanResult.candidates.map((c) => (
+                      <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-sm text-slate-900 dark:text-white">{c.symbol}</span>
+                          <span className="rounded bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-600 dark:text-sky-400">
+                            {c.classification} · {c.finalClass} ({c.unifiedScore})
+                          </span>
+                        </div>
+                        <div className="font-mono text-slate-600 dark:text-slate-300">
+                          ${c.price} · Brüt R/R: {c.grossRR ?? '—'} · Net R/R: {c.netRR ?? '—'} · RVOL: {c.closedRvol ?? '—'}x
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpenCoinChart(c.symbol)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500 cursor-pointer"
+                        >
+                          Grafikte Aç
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              )}
+              {scanResult.watchCandidates.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-amber-600 dark:text-amber-400">İzleme Listesi (WATCH)</div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {scanResult.watchCandidates.map((c) => (
+                      <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-slate-900 dark:text-white">{c.symbol}</span>
+                          <span className="rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-600 dark:text-amber-400">
+                            {c.classification} ({c.unifiedScore})
+                          </span>
+                        </div>
+                        <div className="font-mono text-slate-500">${c.price} · Net R/R: {c.netRR ?? '—'} · RVOL: {c.closedRvol ?? '—'}x</div>
+                        <button type="button" onClick={() => onOpenCoinChart(c.symbol)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 py-1 font-semibold hover:border-sky-500 cursor-pointer">
+                          Grafikte Aç
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {scanResult.vetoedCandidates.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-rose-500">Veto Edilenler</div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {scanResult.vetoedCandidates.slice(0, 6).map((c) => (
+                      <div key={c.candidateId} className="rounded-xl border border-rose-500/20 bg-white dark:bg-[#0e1525] p-3 space-y-1 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-slate-900 dark:text-white">{c.symbol}</span>
+                          <span className="rounded bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-500">{c.classification}</span>
+                        </div>
+                        <div className="text-[11px] text-rose-500">{c.vetoes[0] || 'Risk vetosu'}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
