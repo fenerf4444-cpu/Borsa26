@@ -1,0 +1,344 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasUserParent(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+    }
+
+    function isValidTimeframe(tf) {
+      return tf in ['5m', '15m', '30m', '1h', '4h', '1d', '1w'];
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 240));
+    }
+
+    function isValidUserWorkspace(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'theme', 'activeSymbol', 'activeTimeframe',
+          'subPanel1', 'subPanel2', 'confidenceThreshold', 'aggressiveness',
+          'accountBalanceUsdt', 'riskPerTradePct', 'scanIntervalMin',
+          'mobileBottomNav', 'notificationsEnabled', 'proxyUrl', 'watchlist',
+          'overlays', 'weights', 'indicatorParams', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'theme', 'activeSymbol', 'activeTimeframe',
+          'subPanel1', 'subPanel2', 'confidenceThreshold', 'aggressiveness',
+          'accountBalanceUsdt', 'riskPerTradePct', 'scanIntervalMin',
+          'mobileBottomNav', 'notificationsEnabled', 'proxyUrl', 'watchlist',
+          'overlays', 'weights', 'indicatorParams', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.uid == request.auth.uid &&
+        data.email is string && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.theme in ['dark', 'light'] &&
+        data.activeSymbol is string && data.activeSymbol.size() >= 2 && data.activeSymbol.size() <= 24 &&
+        isValidTimeframe(data.activeTimeframe) &&
+        data.subPanel1 is string && data.subPanel1.size() >= 2 && data.subPanel1.size() <= 40 &&
+        data.subPanel2 is string && data.subPanel2.size() <= 40 &&
+        data.confidenceThreshold is number && data.confidenceThreshold >= 40 && data.confidenceThreshold <= 98 &&
+        data.aggressiveness in ['CONSERVATIVE', 'BALANCED', 'AGGRESSIVE'] &&
+        data.accountBalanceUsdt is number && data.accountBalanceUsdt >= 1 && data.accountBalanceUsdt <= 1000000000 &&
+        data.riskPerTradePct is number && data.riskPerTradePct >= 0.05 && data.riskPerTradePct <= 25 &&
+        data.scanIntervalMin is number && data.scanIntervalMin >= 1 && data.scanIntervalMin <= 1440 &&
+        data.mobileBottomNav is bool &&
+        data.notificationsEnabled is bool &&
+        data.proxyUrl is string && data.proxyUrl.size() <= 256 &&
+        isValidStringList(data.watchlist, 100) &&
+        data.overlays is map && data.overlays.size() <= 32 &&
+        data.weights is map && data.weights.size() <= 16 &&
+        data.indicatorParams is map && data.indicatorParams.size() <= 16 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedSignal(data) {
+      return data.keys().hasAll([
+          'uid', 'id', 'symbol', 'timeframe', 'time', 'direction', 'signalClass',
+          'entryPrice', 'stopLoss', 'tp1', 'tp2', 'confidence', 'reasons',
+          'status', 'resultR', 'configHash', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'id', 'symbol', 'timeframe', 'time', 'direction', 'signalClass',
+          'entryPrice', 'stopLoss', 'tp1', 'tp2', 'confidence', 'reasons',
+          'status', 'resultR', 'resolvedAt',
+          'auditVerdict', 'mfeR', 'maeR', 'barsToResolve', 'rootCauseTag', 'lessonNote', 'evaluatedAt',
+          'confirmingReasons', 'conflictingReasons', 'dominantDirection', 'netEdge',
+          'configHash', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == request.auth.uid &&
+        data.id is string && isValidId(data.id) &&
+        data.symbol is string && data.symbol.size() >= 2 && data.symbol.size() <= 24 &&
+        isValidTimeframe(data.timeframe) &&
+        data.time is number && data.time > 0 &&
+        data.direction in ['AL', 'SAT'] &&
+        data.signalClass is string && data.signalClass.size() >= 2 && data.signalClass.size() <= 32 &&
+        data.entryPrice is number && data.entryPrice > 0 &&
+        data.stopLoss is number && data.stopLoss > 0 &&
+        data.tp1 is number && data.tp1 > 0 &&
+        data.tp2 is number && data.tp2 > 0 &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+        isValidStringList(data.reasons, 12) &&
+        data.status in ['AÇIK', 'TP1 VURDU', 'TP2 VURDU', 'SL VURDU'] &&
+        data.resultR is number && data.resultR >= -10 && data.resultR <= 50 &&
+        (!('resolvedAt' in data) || (data.resolvedAt is number && data.resolvedAt >= 0)) &&
+        (!('auditVerdict' in data) || data.auditVerdict in ['DOĞRU', 'KISMİ DOĞRU', 'HATALI', 'BEKLİYOR']) &&
+        (!('mfeR' in data) || (data.mfeR is number && data.mfeR >= -10 && data.mfeR <= 100)) &&
+        (!('maeR' in data) || (data.maeR is number && data.maeR >= -10 && data.maeR <= 100)) &&
+        (!('barsToResolve' in data) || (data.barsToResolve is number && data.barsToResolve >= 0 && data.barsToResolve <= 100000)) &&
+        (!('rootCauseTag' in data) || (data.rootCauseTag is string && data.rootCauseTag.size() <= 120)) &&
+        (!('lessonNote' in data) || (data.lessonNote is string && data.lessonNote.size() <= 320)) &&
+        (!('evaluatedAt' in data) || (data.evaluatedAt is number && data.evaluatedAt >= 0)) &&
+        (!('confirmingReasons' in data) || isValidStringList(data.confirmingReasons, 10)) &&
+        (!('conflictingReasons' in data) || isValidStringList(data.conflictingReasons, 10)) &&
+        (!('dominantDirection' in data) || (data.dominantDirection is string && data.dominantDirection.size() <= 40)) &&
+        (!('netEdge' in data) || (data.netEdge is number && data.netEdge >= -100 && data.netEdge <= 100)) &&
+        data.configHash is string && data.configHash.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSignalLock(data) {
+      return data.keys().hasAll([
+          'uid', 'symbol', 'timeframe', 'lockedBarTime', 'configHash', 'finalClass',
+          'action', 'confidence', 'unifiedScore', 'entryPrice', 'stopLoss',
+          'tp1', 'tp2', 'riskReward', 'reasons', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'symbol', 'timeframe', 'lockedBarTime', 'configHash', 'finalClass',
+          'action', 'confidence', 'unifiedScore', 'entryPrice', 'stopLoss',
+          'tp1', 'tp2', 'riskReward', 'reasons', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == request.auth.uid &&
+        data.symbol is string && data.symbol.size() >= 2 && data.symbol.size() <= 24 &&
+        isValidTimeframe(data.timeframe) &&
+        data.lockedBarTime is number && data.lockedBarTime > 0 &&
+        data.configHash is string && data.configHash.size() >= 1 && data.configHash.size() <= 64 &&
+        data.finalClass is string && data.finalClass.size() >= 2 && data.finalClass.size() <= 32 &&
+        data.action in ['AL', 'SAT', 'BEKLE'] &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+        data.unifiedScore is number && data.unifiedScore >= 0 && data.unifiedScore <= 100 &&
+        data.entryPrice is number && data.entryPrice >= 0 &&
+        data.stopLoss is number && data.stopLoss >= 0 &&
+        data.tp1 is number && data.tp1 >= 0 &&
+        data.tp2 is number && data.tp2 >= 0 &&
+        data.riskReward is number && data.riskReward >= 0 && data.riskReward <= 100 &&
+        isValidStringList(data.reasons, 12) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserAiReport(data) {
+      return data.keys().hasAll([
+          'uid', 'symbol', 'timeframe', 'generatedAt', 'priceAtAnalysis',
+          'change24hAtAnalysis', 'model', 'headline', 'overallVerdict',
+          'confidenceScore', 'executiveSummary', 'temporalAnalysis',
+          'indicatorSynthesis', 'fibonacciAndStructure', 'macroAndWhaleImpact',
+          'actionPlan', 'riskWarnings', 'snapshotIndicators', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'symbol', 'timeframe', 'generatedAt', 'priceAtAnalysis',
+          'change24hAtAnalysis', 'model', 'headline', 'overallVerdict',
+          'confidenceScore', 'executiveSummary', 'temporalAnalysis',
+          'indicatorSynthesis', 'fibonacciAndStructure', 'macroAndWhaleImpact',
+          'actionPlan', 'riskWarnings', 'snapshotIndicators', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == request.auth.uid &&
+        data.symbol is string && data.symbol.size() >= 2 && data.symbol.size() <= 24 &&
+        isValidTimeframe(data.timeframe) &&
+        data.generatedAt is number && data.generatedAt > 0 &&
+        data.priceAtAnalysis is number && data.priceAtAnalysis > 0 &&
+        data.change24hAtAnalysis is number &&
+        data.model is string && data.model.size() <= 64 &&
+        data.headline is string && data.headline.size() <= 300 &&
+        data.overallVerdict in ['GÜÇLÜ AL', 'AL', 'BEKLE', 'SAT', 'GÜÇLÜ SAT'] &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.executiveSummary is string && data.executiveSummary.size() <= 4000 &&
+        data.temporalAnalysis is map && data.temporalAnalysis.size() == 3 &&
+        data.indicatorSynthesis is string && data.indicatorSynthesis.size() <= 4000 &&
+        data.fibonacciAndStructure is string && data.fibonacciAndStructure.size() <= 4000 &&
+        data.macroAndWhaleImpact is string && data.macroAndWhaleImpact.size() <= 4000 &&
+        data.actionPlan is string && data.actionPlan.size() <= 4000 &&
+        isValidStringList(data.riskWarnings, 12) &&
+        data.snapshotIndicators is map && data.snapshotIndicators.size() <= 16 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Startup connection check document
+    match /test/connection {
+      allow get: if request.auth != null;
+    }
+
+    // Per-user root document (Workspace settings + PII isolated to owner only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isOwner(userId) && existing().uid == request.auth.uid;
+      allow create: if isValidId(userId) && isOwner(userId) &&
+        isValidUserWorkspace(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId) &&
+        isValidUserWorkspace(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action: UpdateChartAndIndicators
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeSymbol', 'activeTimeframe', 'subPanel1', 'subPanel2', 'overlays', 'updatedAt'
+          ]) ||
+          // Action: UpdateWorkspacePreferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'email', 'displayName', 'theme', 'activeSymbol', 'activeTimeframe',
+            'subPanel1', 'subPanel2', 'confidenceThreshold', 'aggressiveness',
+            'accountBalanceUsdt', 'riskPerTradePct', 'scanIntervalMin',
+            'mobileBottomNav', 'notificationsEnabled', 'proxyUrl', 'watchlist',
+            'overlays', 'weights', 'indicatorParams', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      // Tracked signals ledger subcollection
+      match /signals/{signalId} {
+        allow get: if isValidId(userId) && isValidId(signalId) && isOwner(userId) && hasUserParent(userId);
+        allow list: if isOwner(userId) && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(signalId) && isOwner(userId) &&
+          isValidTrackedSignal(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().id == signalId &&
+          incoming().status == 'AÇIK' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(signalId) && isOwner(userId) &&
+          isValidTrackedSignal(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().id == existing().id &&
+          incoming().symbol == existing().symbol &&
+          incoming().timeframe == existing().timeframe &&
+          incoming().time == existing().time &&
+          incoming().direction == existing().direction &&
+          incoming().entryPrice == existing().entryPrice &&
+          incoming().stopLoss == existing().stopLoss &&
+          incoming().tp1 == existing().tp1 &&
+          incoming().tp2 == existing().tp2 &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            // Action: ResolveSignalOutcome (TP1 -> TP2/SL + optional audit)
+            (
+              existing().status in ['AÇIK', 'TP1 VURDU'] &&
+              !(existing().status == 'TP1 VURDU' && incoming().status == 'AÇIK') &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'resultR', 'resolvedAt', 'auditVerdict', 'mfeR', 'maeR',
+                'barsToResolve', 'rootCauseTag', 'lessonNote', 'evaluatedAt', 'updatedAt'
+              ])
+            ) ||
+            // Action: RecordPostTradeAudit (audit-only update without altering terminal status/R)
+            (
+              incoming().status == existing().status &&
+              incoming().resultR == existing().resultR &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'auditVerdict', 'mfeR', 'maeR', 'barsToResolve',
+                'rootCauseTag', 'lessonNote', 'evaluatedAt', 'updatedAt'
+              ])
+            ) ||
+            // Action: RefreshMetadata
+            (
+              existing().status in ['AÇIK', 'TP1 VURDU'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'confidence', 'signalClass', 'reasons', 'configHash', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(signalId) && isOwner(userId) && hasUserParent(userId);
+      }
+
+      // Deterministic closed-bar signal locks subcollection (immutable per closed bar + configHash)
+      match /signalLocks/{lockKey} {
+        allow get: if isValidId(userId) && isValidId(lockKey) && isOwner(userId) && hasUserParent(userId);
+        allow list: if isOwner(userId) && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(lockKey) && isOwner(userId) &&
+          isValidSignalLock(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(lockKey) && isOwner(userId) &&
+          isValidSignalLock(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().symbol == existing().symbol &&
+          incoming().timeframe == existing().timeframe &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          // Strict Closed-Bar Immutability: never overwrite same (lockedBarTime, configHash) and never regress bar time
+          (
+            incoming().lockedBarTime > existing().lockedBarTime ||
+            (incoming().lockedBarTime == existing().lockedBarTime && incoming().configHash != existing().configHash)
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lockedBarTime', 'configHash', 'finalClass', 'action', 'confidence',
+            'unifiedScore', 'entryPrice', 'stopLoss', 'tp1', 'tp2', 'riskReward',
+            'reasons', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(lockKey) && isOwner(userId) && hasUserParent(userId);
+      }
+
+      // Persisted AI indicator analysis reports subcollection
+      match /aiReports/{symbolId} {
+        allow get: if isValidId(userId) && isValidId(symbolId) && isOwner(userId) && hasUserParent(userId);
+        allow list: if isOwner(userId) && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(symbolId) && isOwner(userId) &&
+          isValidUserAiReport(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(symbolId) && isOwner(userId) &&
+          isValidUserAiReport(incoming()) &&
+          hasUserParent(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().symbol == existing().symbol &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'timeframe', 'generatedAt', 'priceAtAnalysis', 'change24hAtAnalysis',
+            'model', 'headline', 'overallVerdict', 'confidenceScore',
+            'executiveSummary', 'temporalAnalysis', 'indicatorSynthesis',
+            'fibonacciAndStructure', 'macroAndWhaleImpact', 'actionPlan',
+            'riskWarnings', 'snapshotIndicators', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(symbolId) && isOwner(userId) && hasUserParent(userId);
+      }
+    }
+  }
+}

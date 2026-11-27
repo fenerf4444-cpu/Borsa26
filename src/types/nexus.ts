@@ -1,0 +1,1812 @@
+export type Timeframe = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d' | '1w';
+
+export type MarketRegime = 'TREND' | 'RANGE' | 'CHOP' | 'EXPANSION';
+
+export type SignalClass =
+  | 'GÜÇLÜ AL'
+  | 'AL'
+  | 'ERKEN AL'
+  | 'NÖTR'
+  | 'ERKEN SAT'
+  | 'SAT'
+  | 'GÜÇLÜ SAT';
+
+export type TrendDirection = 'AL' | 'SAT' | 'NÖTR';
+
+export type AggressivenessProfile = 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE';
+
+export type SubPanelType =
+  | 'COMPOSITE_REVERSAL'
+  | 'QQE_MOD'
+  | 'STC'
+  | 'NEXUS_POWER'
+  | 'TDI_PRO'
+  | 'EARLY_PULSE'
+  | 'SMART_FLOW'
+  | 'QUANTUM_TREND'
+  | 'MARKET_REGIME'
+  | 'BUB3'
+  | 'RSI'
+  | 'STOCHRSI'
+  | 'MACD'
+  | 'OBV_CVD'
+  | 'WAVETREND'
+  | 'SQUEEZE'
+  | 'VOLUME'
+  | 'NQ_REVERSAL_MATRIX'
+  | 'NQ_FLOW_PULSE'
+  | 'NQ_MOMENTUM_VECTOR'
+  | 'NQ_DIVERGENCE_GRAPH'
+  | 'NQ_PRESSURE_RADAR'
+  | 'NQ_IMPULSE_COMPRESSION'
+  | 'NQ_PROBABILITY_COMPASS';
+
+export type NexusFeatureFlags = {
+  adaptiveV3Enabled: boolean;
+  dualEngineComparison: boolean;
+  purgedWalkForward: boolean;
+  useMacroLiquidityModel: boolean;
+  requireCalibrationForProb: boolean;
+  halfSizeEarlyCounterTrend: boolean;
+  enforceStrictPit: boolean;
+};
+
+export type FeedHealthStatus = 'LIVE' | 'DEGRADED' | 'STALE' | 'OFFLINE';
+
+export interface PitObservation<T> {
+  value: T;
+  observedAt: number; // ms UTC when event was measured
+  availableAt: number; // ms UTC when safely known without lookahead
+  source: string;
+  qualityScore: number; // 0..1
+  isProxy: boolean;
+  isEstimated: boolean;
+}
+
+export interface FeedHealthEntry {
+  key: 'binanceRest' | 'binanceWsKline' | 'binanceWsDepth' | 'derivatives' | 'onChain' | 'macroGlobal' | 'dxy';
+  label: string;
+  status: FeedHealthStatus;
+  qualityScore: number; // 0..1
+  lastUpdatedAt: number | null;
+  ageSec: number | null;
+  isProxy: boolean;
+  detail: string;
+}
+
+export interface DataHealthReport {
+  overallStatus: FeedHealthStatus;
+  overallQuality: number; // 0..1
+  feeds: Record<FeedHealthEntry['key'], FeedHealthEntry>;
+  depthState: 'SYNCED' | 'GAP_RESYNCING' | 'STALE' | 'OFFLINE';
+  hasMandatoryVenueData: boolean;
+  updatedAt: number;
+}
+
+export type EvidenceFamilyName =
+  | 'Trend'
+  | 'Momentum'
+  | 'Flow'
+  | 'Regime'
+  | 'Structure'
+  | 'Derivatives'
+  | 'Context';
+
+export interface EvidenceFamilyVote {
+  family: EvidenceFamilyName;
+  score: number; // -1..+1 normalized causal vote
+  confidence: number; // 0..1 family data quality & consistency
+  weight: number;
+  effectiveWeight: number;
+  intraFamilyMaxCorr: number;
+  vote: TrendDirection;
+  memberCount: number;
+  summary: string;
+}
+
+export interface VetoGateResult {
+  gateNumber: number; // 1..11
+  code: string;
+  label: string;
+  passed: boolean;
+  vetoed: boolean;
+  detail: string;
+}
+
+export interface CalibrationReliabilityBin {
+  binIndex: number;
+  low: number;
+  high: number;
+  meanPredicted: number;
+  empiricalWinRate: number;
+  count: number;
+}
+
+export interface ProbabilityCalibrationModel {
+  version: string;
+  trainedAt: number;
+  seed: number;
+  timeframe: Timeframe;
+  sampleCount: number;
+  baselineWinRate: number;
+  brierScore: number;
+  baselineBrier: number;
+  brierSkillScore: number;
+  beatsBaseline: boolean;
+  plattA: number;
+  plattB: number;
+  bins: CalibrationReliabilityBin[];
+}
+
+export interface SignalAuditRecord {
+  eventId: string;
+  asOfUTC: string;
+  strategyVersion: string;
+  configHash: string;
+  inputHash: string;
+  sourceQuality: number;
+  setupId: string;
+  reasonCodes: string[];
+  invalidation: string;
+}
+
+export interface AdaptiveV3Assessment {
+  action: 'AL' | 'SAT' | 'BEKLE';
+  finalClass: SignalClass;
+  strengthScore: number; // 0..100 uncalibrated GÜÇ
+  directionalBiasScore: number; // 0..100 (50 neutral)
+  calibratedProbPct: number | null; // null unless Brier < baseline
+  probCiLow: number | null;
+  probCiHigh: number | null;
+  probLabel: string; // e.g. "P≈%62 [%54–%70]" or "GÜÇ 74 (Kalibrasyonsuz)"
+  nEff: number; // Effective independent family count
+  intraFamilyMaxCorr: number;
+  families: EvidenceFamilyVote[];
+  vetoes: VetoGateResult[];
+  vetoActive: boolean;
+  vetoReasons: string[];
+  costEstR: number;
+  grossRR: number;
+  netRR: number;
+  evR: number | null;
+  positionRiskPct: number;
+  kellyFraction: number;
+  macroRegime: MacroRegimeCode;
+  isPreview: boolean;
+  dataQuality: number;
+  auditRecord: SignalAuditRecord;
+}
+
+export interface DualEngineComparison {
+  legacyV1: {
+    action: 'AL' | 'SAT' | 'BEKLE';
+    finalClass: SignalClass;
+    confidence: number;
+    unifiedScore: number;
+    riskReward: number;
+  };
+  adaptiveV3: AdaptiveV3Assessment;
+  agreement: boolean;
+  diffReasons: string[];
+}
+
+export interface Candle {
+  time: number; // Unix seconds
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  quoteVolume?: number;
+  takerBuyBaseVolume?: number;
+  hasRealTakerFlow?: boolean;
+  isClosed: boolean;
+}
+
+export interface Ticker24h {
+  symbol: string;
+  lastPrice: number;
+  priceChangePercent: number;
+  quoteVolume: number;
+  highPrice: number;
+  lowPrice: number;
+  source: string;
+}
+
+export interface OrderBookWall {
+  price: number;
+  qty: number;
+  usdValue: number;
+  strength: number;
+  side: 'BID' | 'ASK';
+}
+
+export interface OrderBookHeatmapLevel {
+  price: number;
+  usdValue: number;
+  intensity: number; // 0..1
+  side: 'BID' | 'ASK';
+}
+
+export interface OrderBookDepthSnapshot {
+  symbol: string;
+  bidAskImbalance: number; // -1 to +1
+  imbalanceScore: number; // -100 to +100 composite live score
+  spreadBps: number; // bid-ask spread in basis points
+  imbalanceDelta: number; // change vs rolling depth average
+  densityChangePct: number; // % shift in total book liquidity density
+  bidDensityChangePct: number;
+  askDensityChangePct: number;
+  bidWallPrice?: number;
+  askWallPrice?: number;
+  bidWallStrength?: number;
+  askWallStrength?: number;
+  bidWalls: OrderBookWall[];
+  askWalls: OrderBookWall[];
+  heatmapLevels: OrderBookHeatmapLevel[];
+  totalBidUsd: number;
+  totalAskUsd: number;
+  updatedAt: number;
+  sequenceId?: number;
+  sequenceHealthy?: boolean;
+}
+
+export interface DerivativesData {
+  symbol: string;
+  fundingRate: number;
+  fundingRate8hAvg: number;
+  fundingZScore: number;
+  oiWeightedFunding: number;
+  markPrice: number;
+  indexPrice: number;
+  basisPct: number;
+  basisMomentumPct: number;
+  openInterest: number;
+  openInterestDeltaPct: number;
+  oiPriceRegime: string;
+  longShortAccountRatio: number;
+  topTraderPositionRatio: number;
+  takerBuySellRatio: number;
+  bidAskImbalance: number; // -1 to +1
+  imbalanceScore?: number; // -100 to +100
+  spreadBps?: number;
+  imbalanceDelta?: number;
+  densityChangePct?: number;
+  bidWallPrice?: number;
+  askWallPrice?: number;
+  bidWallStrength?: number; // multiple vs average level size
+  askWallStrength?: number;
+  bidWalls?: OrderBookWall[];
+  askWalls?: OrderBookWall[];
+  heatmapLevels?: OrderBookHeatmapLevel[];
+  depthUpdatedAt?: number;
+  cascadeProbability: number; // 0-100 liquidation cascade risk
+  insuranceFundUsdt?: number;
+  liquidationBuyUsd?: number; // short liqs
+  liquidationSellUsd?: number; // long liqs
+  source: string;
+  updatedAt: number;
+}
+
+export interface OnChainWhaleData {
+  whaleIndex?: number; // 0-100 Deep Blue Alpha
+  whaleBuyVol24h?: number;
+  whaleSellVol24h?: number;
+  activeWhales?: number;
+  whaleNetflowBias?: 'BİRİKİM' | 'DAĞITIM' | 'NÖTR';
+  whaleNetflowPct?: number; // -100 to +100
+  mvrvZScore?: number; // BGeometrics BTC
+  sopr?: number;
+  nupl?: number;
+  realizedPrice?: number;
+  mempoolFastFee?: number;
+  mempoolCount?: number;
+  source: string;
+  updatedAt: number;
+  error?: string;
+}
+
+export type MacroAssetKey = 'BTCDOM' | 'BTC' | 'USDTD' | 'OTHERSD' | 'DXY';
+
+export interface MacroAssetTechnicals {
+  key: MacroAssetKey;
+  title: string;
+  subtitle: string;
+  unit: string;
+  source: string;
+  lastValue: number;
+  changePct24h: number;
+  changePct7d: number;
+  trend: 'YÜKSELİŞ' | 'DÜŞÜŞ' | 'YATAY';
+  supertrendDir: 1 | -1;
+  utBotDir: 1 | -1;
+  emaAligned: 'BOĞA' | 'AYI' | 'NÖTR';
+  rsi: number | null;
+  bub3Value: number;
+  bub3State: 'AŞIRI ALIM' | 'AŞIRI SATIM' | 'NÖTR';
+  lastAlertType?: 'DİP' | 'TEPE' | null;
+  lastAlertTime?: number | null;
+  signalInterpretation: string;
+}
+
+export interface MacroMarketSeriesBundle {
+  btcdom: { candles: Candle[]; source: string; isProxy?: boolean } | null;
+  btc: { candles: Candle[]; source: string; isProxy?: boolean } | null;
+  usdtd: { candles: Candle[]; source: string; isProxy?: boolean } | null;
+  othersd: { candles: Candle[]; source: string; isProxy?: boolean } | null;
+  dxy: { candles: Candle[]; source: string; isProxy?: boolean } | null;
+  updatedAt: number;
+}
+
+export type MacroRegimeCode =
+  | 'ALTCOIN_RALLY'
+  | 'BTC_LED_BULL'
+  | 'ROTATION_BUILDUP'
+  | 'FLIGHT_TO_SAFETY'
+  | 'RISK_OFF'
+  | 'MIXED';
+
+export interface MacroCorrelationSummary {
+  btcVsUsdtD: number;
+  btcDomVsUsdtD: number;
+  othersVsBtcDom: number;
+  btcVsDxy: number;
+  sampleCounts?: {
+    btcVsUsdtD: number;
+    btcDomVsUsdtD: number;
+    othersVsBtcDom: number;
+    btcVsDxy: number;
+  };
+  isLogReturn?: boolean;
+  leadLagNote: string;
+  summaryText: string;
+}
+
+export type HorizonTimeframeKey = '1d' | '1w' | '1M';
+
+export type MarketHorizonDirection =
+  | 'GÜÇLÜ YUKARI EĞİLİM'
+  | 'YÜKSELİŞ'
+  | 'YATAY / GEÇİŞ'
+  | 'DÜŞÜŞ'
+  | 'GÜÇLÜ AŞAĞI EĞİLİM';
+
+export interface HorizonComparisonFactor {
+  label: string;
+  vote: 'AL' | 'SAT' | 'NÖTR';
+  valueText: string;
+}
+
+export interface MarketHorizonVerdict {
+  horizon: HorizonTimeframeKey;
+  label: 'GÜNLÜK (1D)' | 'HAFTALIK (1W)' | 'AYLIK (1M)';
+  direction: MarketHorizonDirection;
+  bias: 'AL' | 'SAT' | 'NÖTR';
+  score: number; // 0..100 uncalibrated directional strength
+  confidence: number; // 0..100 (legacy field preserved)
+  directionScore: number; // explicit Yön Skoru 0..100
+  isUncalibratedScore: boolean;
+  stance: string;
+  summary: string;
+  keyLevels: {
+    support: number | null;
+    pivot: number | null;
+    resistance: number | null;
+  };
+  pivotMeta?: {
+    pivot1d: number | null;
+    pivot50Bar: number | null;
+    distanceAtr: number | null;
+    isStale: boolean;
+  };
+  livePriceVsBarNote?: string | null;
+  weeklyBarPct?: number | null;
+  autoFibLegText?: string | null;
+  rsi: number | null;
+  trendTag: string;
+  consensusLabel?: string;
+  factors?: HorizonComparisonFactor[];
+}
+
+export interface MarketHorizonDiagnosis {
+  daily: MarketHorizonVerdict;
+  weekly: MarketHorizonVerdict;
+  monthly: MarketHorizonVerdict;
+  alignmentTitle: string;
+  actionDirective: string;
+  capitulationWarning?: string | null;
+  dataSourcesCount?: number;
+  updatedAt: number;
+}
+
+export type RotationStateCode =
+  | 'UNKNOWN'
+  | 'RISK_OFF'
+  | 'DEFENSIVE_ROTATION'
+  | 'CONFIRMED_ALTSEASON'
+  | 'EARLY_ALT_ROTATION'
+  | 'ETH_ROTATION'
+  | 'BTC_LEAD'
+  | 'TRANSITION';
+
+export interface RotationStateMachine {
+  state: RotationStateCode;
+  previousState: RotationStateCode;
+  daysInState: number;
+  entryConfirmDaysRequired: number;
+  exitConfirmDaysRequired: number;
+  coverage: number; // 0..1
+  stableDomLogDelta: number | null; // Δln(StableDom)
+  btcDomDelta: number | null;
+  ethBtcDelta: number | null;
+  othersDelta: number | null;
+  reason: string;
+}
+
+export interface MacroIntelligence {
+  regimeCode: MacroRegimeCode;
+  regimeTitle: string;
+  marketTone: 'RİSK-ON' | 'ALTCOİN ROTASYONU' | 'BTC LİDERLİĞİ' | 'RİSK-OFF' | 'NÖTR';
+  macroScore: number; // 0..100 (50 neutral, >55 risk-on / bullish, <45 risk-off / bearish)
+  altBuyBoost: number; // applied to altcoin AL signals (-18..+16)
+  altSellBoost: number; // applied to altcoin SAT signals (-14..+16)
+  btcBuyBoost: number; // applied to BTC AL signals (-14..+14)
+  btcSellBoost: number; // applied to BTC SAT signals (-14..+14)
+  commentaryHeadline: string;
+  commentarySummary: string;
+  commentaryBullets: string[];
+  btcEffectNote: string;
+  altcoinEffectNote: string;
+  assets: Partial<Record<MacroAssetKey, MacroAssetTechnicals>>;
+  correlations?: MacroCorrelationSummary;
+  liquidityPulse?: {
+    score: number; // -100..+100
+    label: 'GÜÇLÜ GİRİŞ' | 'ILIMLI GİRİŞ' | 'NÖTR' | 'ÇIKIŞ BASKISI' | 'NAKDE KAÇIŞ';
+    detail: string;
+  };
+  rotationPhase?: {
+    label: string;
+    altcoinExposure: 'YÜKSEK' | 'SEÇİCİ' | 'DÜŞÜK' | 'DEFANSİF';
+    actionBias: string;
+  };
+  rotationState?: RotationStateMachine;
+  macroLiquidityScore?: number;
+  isUncalibratedScore?: boolean;
+  horizonDiagnosis?: MarketHorizonDiagnosis;
+  updatedAt: number;
+}
+
+export interface MacroData {
+  fearGreedValue: number | null;
+  fearGreedLabel: string;
+  fearGreed7dTrend: number | null;
+  fearGreed30dTrend: number | null;
+  btcDominance: number | null;
+  btcDomSource: string;
+  btcDomEstimated: boolean;
+  usdtDominance: number | null;
+  totalMarketCapUsd: number | null;
+  total2MarketCapUsd: number | null;
+  total3MarketCapUsd: number | null;
+  ethBtcRatio: number | null;
+  altcoinSeasonIndex: number | null;
+  defiTvlUsd: number | null;
+  stablecoinMcapUsd: number | null;
+  totalFuturesOiUsd: number | null;
+  btcTicker: Ticker24h | null;
+  ethTicker: Ticker24h | null;
+  btcFunding: number | null;
+  btcLongShort: number | null;
+  btcOpenInterestDeltaPct?: number | null;
+  btcTakerRatio?: number | null;
+  intelligence?: MacroIntelligence;
+  updatedAt: number;
+  errors: string[];
+}
+
+export interface CandlePatternHit {
+  name: string;
+  direction: TrendDirection;
+  strength: number; // 0-100
+  timeframe: string;
+  barIndex: number;
+  contextNote: string;
+}
+
+export interface IndicatorVote {
+  name: string;
+  group: 'Trend' | 'Momentum' | 'Hacim' | 'Volatilite' | 'Yapı' | 'Türev' | 'Formasyon' | 'On-Chain' | 'Makro';
+  valueText: string;
+  vote: TrendDirection;
+  strengthPct?: number;
+  weight: number;
+}
+
+export interface GateStatus {
+  name: string;
+  passed: boolean;
+  veto: boolean;
+  detail: string;
+}
+
+export interface TradePlan {
+  direction: 'LONG' | 'SHORT' | 'BEKLE';
+  entry: number;
+  retestZoneLow: number;
+  retestZoneHigh: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  riskReward: number;
+  estimatedDuration: string;
+  invalidation: string;
+  positionSizeUsdt: number;
+  positionQty: number;
+  riskAmountUsdt: number;
+}
+
+export interface Bub3Point {
+  time: number;
+  bub3: number; // -100 to +100
+  stochK: number; // -100 to +100
+  macdHist: number;
+  signal: 'DİP' | 'TEPE' | null;
+  strength: number; // 0-100
+  confirmLagBars: number;
+}
+
+export interface Bub3Summary {
+  series: Bub3Point[];
+  currentValue: number;
+  stateLabel: 'AŞIRI ALIM' | 'AŞIRI SATIM' | 'NÖTR';
+  lastAlert: {
+    type: 'DİP' | 'TEPE';
+    time: number;
+    strength: number;
+    price: number;
+  } | null;
+}
+
+export type TdiDivergenceType = 'BULL' | 'H-BULL' | 'BEAR' | 'H-BEAR';
+
+export interface TdiProPoint {
+  time: number;
+  rsi: number;
+  rsiPl: number;
+  tsl: number;
+  mbl: number;
+  vbHigh: number;
+  vbLow: number;
+  vbWidth?: number;
+  divergence: TdiDivergenceType | null;
+  divergenceStrength: number;
+  signal: 'DİP' | 'TEPE' | null;
+  signalStrength: number;
+}
+
+export interface TdiProSummary {
+  series: TdiProPoint[];
+  currentPl: number;
+  currentTsl: number;
+  currentMbl: number;
+  currentVbHigh: number;
+  currentVbLow: number;
+  currentVbWidth?: number;
+  vbVolatilityQuality?: 'DÜŞÜK' | 'NORMAL' | 'YÜKSEK';
+  stateLabel: 'GÜÇLÜ BOĞA' | 'POZİTİF' | 'AŞIRI ALIM' | 'AŞIRI SATIM' | 'NEGATİF' | 'NÖTR';
+  recentDivergence: {
+    type: TdiDivergenceType;
+    time: number;
+    barsAgo: number;
+    strength: number;
+    price: number;
+  } | null;
+  lastSignal: {
+    type: 'DİP' | 'TEPE';
+    time: number;
+    barsAgo: number;
+    strength: number;
+    price: number;
+  } | null;
+}
+
+export type EarlyPulsePhase =
+  | 'YÜKSELİŞ ÖNCÜSÜ'
+  | 'DÜŞÜŞ ÖNCÜSÜ'
+  | 'DİP BİRİKİM'
+  | 'TEPE DAĞITIM'
+  | 'DENGE';
+
+export interface EarlyPulsePoint {
+  time: number;
+  composite: number;
+  signalLine: number;
+  leadImpulse: number;
+  signal: 'DİP' | 'TEPE' | 'ÖN AL' | 'ÖN SAT' | null;
+  strength: number;
+}
+
+export interface EarlyPulseSummary {
+  series: EarlyPulsePoint[];
+  currentValue: number;
+  currentSignalLine: number;
+  leadImpulse: number;
+  phase: EarlyPulsePhase;
+  forecastText: string;
+  lastSignal: {
+    type: 'DİP' | 'TEPE' | 'ÖN AL' | 'ÖN SAT';
+    time: number;
+    barsAgo: number;
+    strength: number;
+    price: number;
+  } | null;
+}
+
+export interface ChartSignalMarker {
+  time: number;
+  barIndex: number;
+  position: 'belowBar' | 'aboveBar';
+  direction: 'AL' | 'SAT';
+  label: string; // e.g. "AL 90", "ERKEN AL 75"
+  score: number;
+  confidence: number;
+  isEarly: boolean;
+  isCandidate: boolean; // unclosed live bar
+  isCounterTrend: boolean;
+  reasons: string[];
+  plan: TradePlan;
+}
+
+export interface EarlyRadarChecklistItem {
+  label: string;
+  met: boolean;
+}
+
+export interface SmcZone {
+  type: 'BULL_OB' | 'BEAR_OB' | 'BULL_FVG' | 'BEAR_FVG' | 'BREAKER';
+  top: number;
+  bottom: number;
+  barIndex: number;
+}
+
+export interface SimpleDecisionVerdict {
+  action: 'AL' | 'SAT' | 'BEKLE';
+  badgeText: string;
+  headline: string;
+  summary: string;
+  confidenceLabel: string;
+  pillars: {
+    trend: string;
+    whale: string;
+    orderBook: string;
+  };
+  safetyNote: string;
+}
+
+export interface CoreTrendSignal {
+  direction: TrendDirection;
+  strength: number;
+  text: string; // e.g. 'AL %92' | 'SAT %88'
+}
+
+export type EvidenceDimension =
+  | 'Trend'
+  | 'HTF'
+  | 'Momentum'
+  | 'Hacim'
+  | 'Yapı'
+  | 'Türev/Emir'
+  | 'Makro/Balina';
+
+export interface EvidenceItem {
+  id: string;
+  dimension: EvidenceDimension;
+  title: string;
+  detail: string;
+  direction: TrendDirection;
+  stance: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
+  impactWeight: number; // 1..10
+  reliabilityPct: number; // 0..100
+  actionCue: string;
+}
+
+export interface DirectionalEvidenceSummary {
+  dominantDirection: 'YUKARI (AL)' | 'AŞAĞI (SAT)' | 'KARARSIZ (BEKLE)';
+  actionBias: 'AL' | 'SAT' | 'BEKLE';
+  netDirectionalEdge: number; // -100..+100
+  confirmingScore: number; // 0..100
+  conflictingScore: number; // 0..100
+  evidenceQualityScore: number; // 0..100
+  confirmingItems: EvidenceItem[];
+  conflictingItems: EvidenceItem[];
+  neutralItems: EvidenceItem[];
+  guidanceHeadline: string;
+  guidanceAction: string;
+  conflictResolutionTrigger: string;
+}
+
+export interface SignalAssessment {
+  symbol: string;
+  timeframe: Timeframe;
+  timestamp: number;
+  price: number;
+  regime: MarketRegime;
+  regimeModeNote: string;
+  trendLabel: SignalClass;
+  trendScore: number; // 0-100 (50 neutral)
+  supertrendSignal?: CoreTrendSignal;
+  utBotSignal?: CoreTrendSignal;
+  radarLabel: 'ERKEN AL' | 'ERKEN SAT' | 'YOK';
+  radarStatusText: string;
+  radarChecklist: EarlyRadarChecklistItem[];
+  finalClass: SignalClass;
+  unifiedScore: number; // 0 (Strong Sell) .. 50 (Neutral) .. 100 (Strong Buy)
+  confidence: number; // 0-100
+  isCounterTrend: boolean;
+  riskNote: string;
+  htfAlignmentLabel: string;
+  htfAligned: boolean;
+  reasons: string[];
+  gates: GateStatus[];
+  votes: IndicatorVote[];
+  voteSummary: { buy: number; sell: number; neutral: number };
+  tradePlan: TradePlan;
+  markers: ChartSignalMarker[];
+  bub3: Bub3Summary;
+  tdiPro?: TdiProSummary;
+  earlyPulse?: EarlyPulseSummary;
+  smcZones: SmcZone[];
+  layerG?: {
+    status: 'GÜÇLENDİRİCİ' | 'VETO' | 'NÖTR';
+    multiplier: number; // e.g., 0.25 (veto) .. 1.0 (neutral) .. 1.35 (booster)
+    anomalyType: 'EXCHANGE_INFLOW' | 'EXCHANGE_OUTFLOW' | 'WHALE_EUPHORIA' | 'SMART_ACCUMULATION' | 'NORMAL';
+    scoreDelta: number;
+    confidenceDelta: number;
+    whaleIndex?: number;
+    netflowBias?: 'BİRİKİM' | 'DAĞITIM' | 'NÖTR';
+    netflowPct?: number;
+    detail: string;
+  };
+  orderBookWallNote?: string;
+  imbalanceScore?: number;
+  macroImpact?: {
+    regimeCode: MacroRegimeCode;
+    regimeTitle: string;
+    marketTone: MacroIntelligence['marketTone'];
+    macroScore: number;
+    multiplier?: number;
+    status?: 'GÜÇLENDİRİCİ' | 'VETO' | 'NÖTR';
+    scoreDelta: number;
+    confidenceDelta: number;
+    note: string;
+  };
+  simpleVerdict: SimpleDecisionVerdict;
+  keyMetrics: {
+    rsi: number;
+    connorsRsi: number;
+    inverseFisherRsi: number;
+    stochK: number;
+    macdHistDir: 'UP' | 'DOWN' | 'FLAT';
+    adx: number;
+    atr: number;
+    dynamicAtr?: number;
+    atrPct: number;
+    atrPercentile: number;
+    parkinsonVolPct: number;
+    connorsParkinsonScore?: number;
+    choppiness: number;
+    er: number;
+    obvSlope: 'UP' | 'DOWN' | 'FLAT';
+    cvdDelta: number;
+    rvol: number;
+    absorptionSignal: 'BULL_ABSORB' | 'BEAR_ABSORB' | 'YOK';
+    rsVsBtc: number | null; // relative strength RSI vs BTC
+    volumeSpikeRatio: number;
+    volumeSpikeTime: number | null;
+    lorentzianScore: number; // -1 to +1
+    pattern1D: CandlePatternHit | null;
+    pattern4H: CandlePatternHit | null;
+    patternCurrent: CandlePatternHit | null;
+    poc: number;
+    vah: number;
+    val: number;
+    supports: number[];
+    resistances: number[];
+    entryQuality: 'YÜKSEK' | 'ORTA' | 'DÜŞÜK';
+    tdiVbWidth?: number;
+    tdiVbQuality?: 'DÜŞÜK' | 'NORMAL' | 'YÜKSEK';
+    rsiDivergence5P?: {
+      type: string;
+      direction: TrendDirection;
+      strength: number;
+      barsAgo: number;
+      detail: string;
+    } | null;
+  };
+  isPreview?: boolean;
+  dataQuality?: number;
+  directionalEvidence?: DirectionalEvidenceSummary;
+  adaptiveV3?: AdaptiveV3Assessment;
+  dualComparison?: DualEngineComparison;
+  nqSuite?: NqSuiteOutput;
+  nxOmega?: NxOmegaAssessment;
+  structureForecast?: StructureBreakForecast;
+  formations?: MultiCandleFormation[];
+  ichimokuEarly?: {
+    direction: TrendDirection;
+    label: string;
+    strength: number;
+    reason: string;
+    turns?: { barIndex: number; time: number; direction: 'AL' | 'SAT'; price: number; reason: string }[];
+  };
+}
+
+export type SignalAuditVerdict = 'DOĞRU' | 'KISMİ DOĞRU' | 'HATALI' | 'BEKLİYOR';
+
+export interface SignalAuditInfo {
+  verdict: SignalAuditVerdict;
+  mfeR: number; // Max Favorable Excursion in R
+  maeR: number; // Max Adverse Excursion in R
+  barsToResolve: number;
+  highestPrice: number;
+  lowestPrice: number;
+  rootCauseTag: string;
+  lessonNote: string;
+  evaluatedAt: number;
+}
+
+export interface TrackedSignalRecord {
+  id: string;
+  symbol: string;
+  timeframe: Timeframe;
+  time: number;
+  direction: 'AL' | 'SAT';
+  signalClass: SignalClass;
+  entryPrice: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  confidence: number;
+  reasons: string[];
+  status: 'AÇIK' | 'TP1 VURDU' | 'TP2 VURDU' | 'SL VURDU';
+  resultR: number;
+  resolvedAt?: number;
+  audit?: SignalAuditInfo;
+  evidenceSnapshot?: {
+    dominantDirection: string;
+    netEdge: number;
+    confirmingReasons: string[];
+    conflictingReasons: string[];
+    regime: MarketRegime;
+  };
+}
+
+export interface ScannerTfCell {
+  timeframe: Timeframe;
+  direction: TrendDirection;
+  score: number;
+  confidence: number;
+  signalClass: SignalClass;
+}
+
+export interface ScannerCoinRow {
+  symbol: string;
+  price: number;
+  change24h: number;
+  tfCells: Record<'15m' | '30m' | '1h' | '4h' | '1d' | '1w', ScannerTfCell>;
+  tfAlignmentScore: number; // 0-100
+  isHtfAligned: boolean;
+  primaryScore: number;
+  confidence: number;
+  signalClass: SignalClass;
+  isConfirmed: boolean;
+  isEarly: boolean;
+  regime: MarketRegime;
+  rsi: number;
+  stochK: number;
+  macdHistDir: 'UP' | 'DOWN' | 'FLAT';
+  adx: number;
+  atrPct: number;
+  bub3State: 'DİP' | 'TEPE' | 'NÖTR';
+  bub3Value: number;
+  obvSlope: 'UP' | 'DOWN' | 'FLAT';
+  cvdDelta: number;
+  rvol: number;
+  fundingZ: number;
+  oiDeltaPct: number;
+  lsRatio: number;
+  pattern4H: string;
+  pattern1D: string;
+  riskReward: number;
+  estimatedDuration: string;
+  tradeHorizon?: 'KISA SÜRELİ' | 'UZUN SÜRELİ';
+  tradeHorizonLabel?: string;
+  entryQuality: 'YÜKSEK' | 'ORTA' | 'DÜŞÜK';
+  reasonSummary: string;
+  updatedAt: number;
+}
+
+export interface VolumeBurstEvent {
+  id: string;
+  symbol: string;
+  direction: 'YUKARI' | 'AŞAĞI';
+  rvol: number;
+  priceChangePct: number;
+  price: number;
+  quoteVolumeUsdt: number;
+  timeframe: Timeframe;
+  detectedAt: number;
+  candleTime: number;
+}
+
+export interface LayerWeights {
+  trendB: number; // default 20
+  momentumC: number; // default 30
+  volumeD: number; // default 20
+  derivativesE: number; // default 15
+  contextF: number; // default 15
+  whaleG: number; // default 12
+  orderFlowH: number; // default 10
+  onChainI: number; // default 8
+}
+
+export interface IndicatorParams {
+  nwBandwidth: number; // default 8.0
+  nwMultiplier: number; // default 2.5
+  atrMultiplier: number; // default 1.5
+  bub3Smoothing: number; // default 3
+  minBarsBetweenMarkers: number; // default 5
+}
+
+export interface OverlayConfig {
+  ema: boolean;
+  supertrend: boolean;
+  utBot: boolean;
+  hullSuite: boolean;
+  sslHybrid: boolean;
+  avwap: boolean;
+  keltner: boolean;
+  nwEnvelope: boolean;
+  bollinger: boolean;
+  ichimoku: boolean;
+  vwap: boolean;
+  volumeProfile: boolean;
+  supportResistance: boolean;
+  fibonacci: boolean;
+  trendlines: boolean;
+  obFvg: boolean;
+  orderBookWalls: boolean;
+  tradePlan: boolean;
+  markers: boolean;
+  nqKernelFusion: boolean;
+  nqUtFusionX: boolean;
+  nqVectorTrend: boolean;
+  nqStructureAtlas: boolean;
+  nqCompressionCorridor: boolean;
+  patternOverlay: boolean;
+}
+
+export interface SignalLockRecord {
+  key: string; // e.g. BTCUSDT_1h
+  symbol: string;
+  timeframe: Timeframe;
+  lockedBarTime: number;
+  configHash: string;
+  finalClass: SignalClass;
+  action: 'AL' | 'SAT' | 'BEKLE';
+  confidence: number;
+  unifiedScore: number;
+  entryPrice: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  riskReward: number;
+  reasons: string[];
+  tradePlan: TradePlan;
+  simpleVerdict: SimpleDecisionVerdict;
+  updatedAt: number;
+}
+
+export interface AppSettings {
+  theme: 'dark' | 'light';
+  language: 'tr';
+  proxyUrl: string;
+  scanIntervalMin: number;
+  confidenceThreshold: number;
+  aggressiveness: AggressivenessProfile;
+  accountBalanceUsdt: number;
+  riskPerTradePct: number;
+  mobileBottomNav: boolean;
+  notificationsEnabled: boolean;
+  activeSymbol?: string;
+  activeTimeframe?: Timeframe;
+  subPanel1?: SubPanelType;
+  subPanel2?: SubPanelType | null;
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  overlays: OverlayConfig;
+  featureFlags: NexusFeatureFlags;
+}
+
+export interface BacktestTrade {
+  entryTime: number;
+  exitTime: number;
+  direction: 'AL' | 'SAT';
+  entryPrice: number;
+  exitPrice: number;
+  stopLoss: number;
+  tp1: number;
+  outcome: 'TP1' | 'SL' | 'TIMEOUT';
+  pnlPct: number;
+  rMultiple: number;
+  netRMultiple?: number;
+  costR?: number;
+  confidence: number;
+}
+
+export interface BacktestResult {
+  symbol: string;
+  timeframe: Timeframe;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  profitFactor: number | null;
+  expectancyR: number;
+  netExpectancyR?: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  deflatedSharpe?: number;
+  netReturnPct: number;
+  inSampleWinRate: number;
+  inSampleTrades?: number;
+  outOfSampleWinRate: number;
+  outOfSampleTrades?: number;
+  isInsufficientSample?: boolean;
+  evaluationMode?: 'RESEARCH_REPLAY' | 'LIVE_RECORDED';
+  verificationStatus?: 'DOĞRULANDI' | 'KÂRLI_DOĞRULANMADI' | 'DOĞRULANMADI';
+  failingCriteria?: string[];
+  purgedWalkForward?: boolean;
+  purgeBars?: number;
+  embargoBars?: number;
+  brierScore?: number | null;
+  baselineBrier?: number | null;
+  calibrationModel?: ProbabilityCalibrationModel | null;
+  legacySummary?: {
+    trades: number;
+    winRate: number;
+    expectancyR: number;
+    netReturnPct: number;
+  };
+  equityCurve: { time: number; equity: number }[];
+  trades: BacktestTrade[];
+}
+
+export interface AutoFibLevel {
+  ratio: number; // e.g. 0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.272, 1.618, 2.0
+  label: string; // e.g. 'FIB %61,8' or 'EXT %161,8'
+  price: number;
+  isGolden: boolean;
+  isExtension?: boolean;
+}
+
+export interface AutoFibAnalysis {
+  direction: 'RETRACE_UP' | 'RETRACE_DOWN';
+  anchorHigh: { index: number; time: number; price: number };
+  anchorLow: { index: number; time: number; price: number };
+  startTime: number;
+  endTime: number;
+  startBarIdx: number;
+  endBarIdx: number;
+  legDirectionLabel: 'Boğa Bacağı' | 'Ayı Bacağı';
+  levels: AutoFibLevel[];
+  extensionLevels: AutoFibLevel[];
+  goldenZoneTop: number;
+  goldenZoneBottom: number;
+  nearestLevel: AutoFibLevel | null;
+  distanceAtr: number;
+  status: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
+  summaryText: string;
+}
+
+export interface AutoTrendlineSegment {
+  id: string;
+  kind: 'RESISTANCE' | 'SUPPORT';
+  label: string;
+  p1: { index: number; time: number; price: number };
+  p2: { index: number; time: number; price: number };
+  projectedEndTime: number;
+  projectedEndPrice: number;
+  slopePerBar: number;
+  broken: boolean;
+  breakDirection: 'UP' | 'DOWN' | 'NONE';
+  color: string;
+}
+
+export interface AutoSRZone {
+  id: string;
+  kind: 'RESISTANCE' | 'PIVOT' | 'SUPPORT';
+  label: string;
+  low: number;
+  high: number;
+  mid: number;
+  touches: number;
+  strengthScore?: number;
+  volumeConfirmed?: boolean;
+  roleFlipped?: boolean;
+}
+
+export interface StructureBreakForecast {
+  currentEvent: 'BOS_UP' | 'BOS_DOWN' | 'CHOCH_UP' | 'CHOCH_DOWN' | 'BEKLEMEDE';
+  predictedDirection: 'YUKARI' | 'AŞAĞI' | 'KARARSIZ';
+  strengthPct: number;
+  triggerUpPrice: number | null;
+  triggerDownPrice: number | null;
+  invalidationPrice: number | null;
+  headline: string;
+  explanation: string;
+}
+
+export interface MultiCandleFormation {
+  id: string;
+  name: string;
+  category: 'YAPI FORMASYONU' | 'BİRİKİM / KAVİS' | 'ÇOKLU MUM';
+  stage: 'TAMAMLANDI' | 'OLUŞUYOR';
+  predictedDirection: 'YUKARI' | 'AŞAĞI' | 'NÖTR';
+  confidence: number;
+  startIdx: number;
+  endIdx: number;
+  startTime: number;
+  endTime: number;
+  triggerPrice: number | null;
+  targetPrice: number | null;
+  invalidationPrice: number | null;
+  commentary: string;
+  visualShape?: {
+    kind: 'BOX' | 'CURVE' | 'NECKLINE' | 'CHANNEL' | 'POLYGON';
+    points: { time: number; price: number }[];
+    points2?: { time: number; price: number }[];
+    targetPoint?: { time: number; price: number };
+    boxLow?: number;
+    boxHigh?: number;
+    label?: string;
+    color: string;
+  };
+}
+
+export interface SystemEvidenceItem {
+  id: string;
+  label: string;
+  status: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
+  detail: string;
+  featured: boolean;
+  chartLayer?: 'trendlines' | 'fibonacci' | 'supportResistance' | 'supertrend' | 'utBot' | 'markers' | 'patternOverlay';
+}
+
+export interface AutoChartGeometry {
+  lookbackBars: number;
+  geometryPatternLabel: string;
+  fib: AutoFibAnalysis | null;
+  trendlines: AutoTrendlineSegment[];
+  srZones: AutoSRZone[];
+  structureForecast?: StructureBreakForecast;
+  formations?: MultiCandleFormation[];
+  pivotPrice: number | null;
+  pivot1dPrice?: number | null;
+  pivot50BarPrice?: number | null;
+  pivotIsStale?: boolean;
+  r1Price: number | null;
+  s1Price: number | null;
+  atrPct: number;
+  evidence: SystemEvidenceItem[];
+  confirmCount: number;
+  conflictCount: number;
+  neutralCount: number;
+}
+
+export interface TokenCalibrationSummary {
+  symbol: string;
+  trades: number;
+  wins: number;
+  winRate: number;
+  outOfSampleWinRate: number;
+  outOfSampleTrades?: number;
+  profitFactor: number | null;
+  expectancyR: number;
+  netExpectancyR?: number;
+  netReturnPct: number;
+  isInsufficientSample?: boolean;
+}
+
+export interface GlobalCalibrationSummary {
+  updatedAt: number;
+  timeframe: Timeframe;
+  tokenCount: number;
+  requestedTokenCount?: number;
+  tokens: string[];
+  droppedTokens?: { symbol: string; reason: string }[];
+  seed?: number;
+  purgedWalkForward?: boolean;
+  evaluationMode?: 'RESEARCH_REPLAY' | 'LIVE_RECORDED';
+  verificationStatus?: 'DOĞRULANDI' | 'KÂRLI_DOĞRULANMADI' | 'DOĞRULANMADI';
+  failingCriteria?: string[];
+  isInsufficientSample?: boolean;
+  pooledTrades: number;
+  pooledWins: number;
+  pooledWinRate: number;
+  pooledOutOfSampleWinRate: number;
+  pooledOutOfSampleTrades?: number;
+  pooledProfitFactor: number | null;
+  pooledExpectancyR: number;
+  pooledNetExpectancyR?: number;
+  pooledNetReturnPct: number;
+  deflatedSharpe?: number | null;
+  stabilityScore?: number;
+  calibrationModel?: ProbabilityCalibrationModel | null;
+  legacyBaseline?: {
+    pooledTrades: number;
+    pooledWinRate: number;
+    pooledExpectancyR: number;
+    pooledNetReturnPct: number;
+  };
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  confidenceThreshold: number;
+  tokenResults: TokenCalibrationSummary[];
+}
+
+export type TabKey =
+  | 'DASHBOARD'
+  | 'GRAFİK'
+  | 'TARAYICI'
+  | 'KALİBRASYON'
+  | 'MAKRO'
+  | 'ANALİZ'
+  | 'AI'
+  | 'VERİ_MERKEZİ'
+  | 'AYAR';
+
+export interface AiTemporalItem {
+  horizon: string;
+  bias: 'YUKARI' | 'AŞAĞI' | 'YATAY';
+  title: string;
+  summary: string;
+}
+
+export interface AiAnalysisReport {
+  symbol: string;
+  timeframe: Timeframe;
+  generatedAt: number;
+  priceAtAnalysis: number;
+  change24hAtAnalysis: number | null;
+  model: string;
+  headline: string;
+  overallVerdict: 'GÜÇLÜ AL' | 'AL' | 'BEKLE' | 'SAT' | 'GÜÇLÜ SAT';
+  confidenceScore: number;
+  executiveSummary: string;
+  temporalAnalysis: {
+    shortTerm: AiTemporalItem;
+    mediumTerm: AiTemporalItem;
+    longTerm: AiTemporalItem;
+  };
+  indicatorSynthesis: string;
+  fibonacciAndStructure: string;
+  macroAndWhaleImpact: string;
+  actionPlan: string;
+  riskWarnings: string[];
+  snapshotIndicators: {
+    finalClass: SignalClass;
+    unifiedScore: number;
+    confidence: number;
+    regime: MarketRegime;
+    rsi: number;
+    adx: number;
+    stcValue?: number;
+    qqeHist?: number;
+    mtfSummary: { tf: Timeframe; direction: TrendDirection; score: number; confidence: number }[];
+  };
+}
+
+// =============================================================================
+// NEXUS QE 4.0 — NQ Suite Overlays & Sub-Panels (Strictly Causal)
+// =============================================================================
+
+export interface NqTempoClockPoint {
+  time: number;
+  er: number;
+  qVol: number;
+  velocity: number;
+  speed: number; // 0..1
+  adaptiveLength: number; // smoothed L_t
+}
+
+export interface NqKernelFusionPoint {
+  time: number;
+  base: number;
+  pred: number;
+  upper90: number;
+  lower90: number;
+  upper97: number;
+  lower97: number;
+  z: number;
+  slopeAtr: number;
+  bandWidthPct: number;
+  stretchScore: number; // 0..100
+  reentry: 'BULL' | 'BEAR' | null;
+  expansion: boolean;
+}
+
+export interface NqKernelFusionSummary {
+  series: NqKernelFusionPoint[];
+  currentZ: number;
+  currentStretchScore: number;
+  currentBandWidthPct: number;
+  lastReentry: { type: 'BULL' | 'BEAR'; time: number; price: number } | null;
+}
+
+export interface NqUtFusionXPoint {
+  time: number;
+  fastStop: number;
+  slowStop: number;
+  chandelierLong: number;
+  chandelierShort: number;
+  fastDir: 1 | -1;
+  slowDir: 1 | -1;
+  preSignal: 'PRE_AL' | 'PRE_SAT' | null;
+  confirmedSignal: 'AL' | 'SAT' | null;
+}
+
+export interface NqUtFusionXSummary {
+  series: NqUtFusionXPoint[];
+  fastDir: 1 | -1;
+  slowDir: 1 | -1;
+  flipRatePer100: number;
+  lastConfirmed: { type: 'AL' | 'SAT'; time: number; price: number } | null;
+}
+
+export type NqTrendPhase = 'BAŞLANGIÇ' | 'OLGUN' | 'ZAYIFLAMA' | 'YATAY';
+
+export interface NqVectorTrendPoint {
+  time: number;
+  trendScore: number; // -1..+1
+  slopeAtr: number;
+  pullbackTop: number;
+  pullbackBottom: number;
+  pullbackMid: number;
+  phase: NqTrendPhase;
+  inPullbackZone: boolean;
+}
+
+export interface NqVectorTrendSummary {
+  series: NqVectorTrendPoint[];
+  currentScore: number; // -1..+1
+  currentPhase: NqTrendPhase;
+  inPullbackZone: boolean;
+  distanceAtr: number;
+}
+
+export interface NqConfirmedPivotEvent {
+  kind: 'HIGH' | 'LOW';
+  pivotTime: number;
+  pivotIndex: number;
+  confirmedTime: number;
+  confirmedIndex: number;
+  price: number;
+  lagBars: number;
+}
+
+export interface NqStructureEvent {
+  time: number;
+  barIndex: number;
+  type: 'SWEEP_LOW' | 'SWEEP_HIGH' | 'BOS_UP' | 'BOS_DOWN' | 'CHOCH_UP' | 'CHOCH_DOWN';
+  levelPrice: number;
+  confirmedFromTime: number;
+  label: string;
+}
+
+export interface NqStructureAtlasPoint {
+  time: number;
+  avwap: number | null;
+  activeSupport: number | null;
+  activeResistance: number | null;
+  poc: number | null;
+  vah: number | null;
+  val: number | null;
+}
+
+export interface NqStructureAtlasSummary {
+  series: NqStructureAtlasPoint[];
+  pivots: NqConfirmedPivotEvent[];
+  events: NqStructureEvent[];
+  currentPoc: number | null;
+  currentVah: number | null;
+  currentVal: number | null;
+  currentAvwap: number | null;
+  nearestSupport: number | null;
+  nearestResistance: number | null;
+}
+
+export interface NqCompressionCorridorPoint {
+  time: number;
+  donchianHigh: number; // prior N bars (excl. current)
+  donchianLow: number; // prior N bars (excl. current)
+  donchianMid: number;
+  bbWidthPctRank: number; // 0..1
+  isSqueeze: boolean;
+  squeezeBars: number;
+  state: 'SQUEEZE' | 'BREAKOUT_UP' | 'BREAKOUT_DOWN' | 'FAILED_BREAKOUT_UP' | 'FAILED_BREAKOUT_DOWN' | 'NORMAL';
+}
+
+export interface NqCompressionCorridorSummary {
+  series: NqCompressionCorridorPoint[];
+  isSqueeze: boolean;
+  squeezeBars: number;
+  currentState: NqCompressionCorridorPoint['state'];
+  lastEvent: { type: NqCompressionCorridorPoint['state']; time: number; price: number } | null;
+}
+
+export interface NqReversalMatrixPoint {
+  time: number;
+  topScore: number; // 0..100 raw uncalibrated score
+  bottomScore: number; // 0..100 raw uncalibrated score
+  netBias: number; // bottomScore - topScore
+  signal: 'DİP ADAYI' | 'TEPE ADAYI' | 'GÜÇLÜ DİP' | 'GÜÇLÜ TEPE' | null;
+  countertrendBlocked: boolean;
+  families: {
+    stretch: number;
+    momentum: number;
+    flow: number;
+    structure: number;
+    participation: number;
+  };
+}
+
+export interface NqReversalMatrixSummary {
+  series: NqReversalMatrixPoint[];
+  currentTopScore: number;
+  currentBottomScore: number;
+  countertrendGateThreshold: number; // >= 82 + CHoCH
+  isUncalibratedScore: true;
+  lastCandidate: { type: string; time: number; score: number; price: number } | null;
+}
+
+export interface NqFlowPulsePoint {
+  time: number;
+  deltaBase: number;
+  deltaQuote: number | null;
+  imbalance: number; // -1..+1
+  rollingCvd: number;
+  rvol: number;
+  effort: number;
+  resultAtr: number;
+  absorbLong: number; // 0..1
+  absorbShort: number; // 0..1
+  absorptionTag: 'BULL_ABSORB' | 'BEAR_ABSORB' | null;
+}
+
+export interface NqFlowPulseSummary {
+  series: NqFlowPulsePoint[];
+  currentImbalance: number;
+  currentRvol: number;
+  currentRollingCvd: number;
+  hasRealTakerFlow: boolean;
+  liveL2Imbalance: number | null;
+  liveSpreadBps: number | null;
+  lastAbsorption: { type: 'BULL_ABSORB' | 'BEAR_ABSORB'; time: number; price: number } | null;
+}
+
+export interface NqMomentumVectorPoint {
+  time: number;
+  m: number; // -1..+1 median normalized momentum
+  velocity: number;
+  accel: number;
+  upperBand: number; // rolling p85
+  lowerBand: number; // rolling p15
+  validFeatureCount: number;
+  signal: 'BULL_TURN' | 'BEAR_TURN' | null;
+}
+
+export interface NqMomentumVectorSummary {
+  series: NqMomentumVectorPoint[];
+  currentM: number;
+  currentVelocity: number;
+  currentAccel: number;
+  validFeatureCount: number;
+}
+
+export interface NqDivergenceEvent {
+  id: string;
+  kind: 'REG_BULL' | 'REG_BEAR' | 'HID_BULL' | 'HID_BEAR' | 'CVD_BULL' | 'CVD_BEAR';
+  pivot1Time: number;
+  pivot2Time: number;
+  confirmedTime: number;
+  confirmedBarIndex: number;
+  lagBars: number;
+  price1: number;
+  price2: number;
+  osc1: number;
+  osc2: number;
+  strength: number; // 0..100
+}
+
+export interface NqDivergenceGraphPoint {
+  time: number;
+  m: number;
+  cvdNorm: number;
+  eventKind: NqDivergenceEvent['kind'] | null;
+  lagBars: number | null;
+}
+
+export interface NqDivergenceGraphSummary {
+  series: NqDivergenceGraphPoint[];
+  events: NqDivergenceEvent[];
+  lastEvent: NqDivergenceEvent | null;
+}
+
+export type NqOiPriceRegime =
+  | 'FİYAT↑ / OI↑ (YENİ POZİSYON)'
+  | 'FİYAT↓ / OI↑ (YENİ POZİSYON)'
+  | 'FİYAT↑ / OI↓ (KAPANIŞ)'
+  | 'FİYAT↓ / OI↓ (KAPANIŞ)'
+  | 'VERİ YOK';
+
+export interface NqPressureRadarPoint {
+  time: number;
+  premiumPct: number | null;
+  fundingBps: number | null;
+  oiDeltaLog: number | null;
+  crowdingZ: number | null;
+}
+
+export interface NqPressureRadarSummary {
+  series: NqPressureRadarPoint[];
+  oiPriceRegime: NqOiPriceRegime;
+  fundingRatePct: number | null;
+  basisPct: number | null;
+  fundingZScore: number | null;
+  oiDeltaPct: number | null;
+  takerBuySellRatio: number | null;
+  completenessPct: number; // 0..100 honest live feed completeness
+  missingFields: string[];
+  note: string;
+}
+
+export type NqImpulsePhase = 'SIKIŞMA' | 'İMPULS GENİŞLEMESİ' | 'MOMENTUM YAVAŞLAMASI' | 'BAŞARISIZ KIRILIM' | 'NÖTR';
+
+export interface NqImpulseCompressionPoint {
+  time: number;
+  impulse: number;
+  acc: number;
+  volAccel: number;
+  squeezeSlopeAtr: number;
+  composite: number; // -1..+1
+  phase: NqImpulsePhase;
+}
+
+export interface NqImpulseCompressionSummary {
+  series: NqImpulseCompressionPoint[];
+  currentComposite: number;
+  currentVolAccel: number;
+  currentPhase: NqImpulsePhase;
+}
+
+export interface NqProbabilityCompassPoint {
+  time: number;
+  pNetWin: number | null; // 0..1 or null if insufficient matured samples
+  pTpFirst: number | null; // 0..1 or null
+  sampleCount: number;
+  effectiveSamples: number;
+  isInsufficientSample: boolean;
+}
+
+export interface NqProbabilityCompassSummary {
+  series: NqProbabilityCompassPoint[];
+  currentPNetWin: number | null;
+  currentPTpFirst: number | null;
+  similarSamples: number;
+  effectiveSamples: number;
+  minRequiredSamples: number;
+  isInsufficientSample: boolean;
+  regime: MarketRegime;
+  statusLabel: string; // e.g. "YETERSİZ ÖRNEKLEM (N<25)" or "Ampirik Benzerlik P≈%64 (N=42)"
+}
+
+export interface NqSuiteOutput {
+  tempoClock: NqTempoClockPoint[];
+  kernelFusion: NqKernelFusionSummary;
+  utFusionX: NqUtFusionXSummary;
+  vectorTrend: NqVectorTrendSummary;
+  structureAtlas: NqStructureAtlasSummary;
+  compressionCorridor: NqCompressionCorridorSummary;
+  reversalMatrix: NqReversalMatrixSummary;
+  flowPulse: NqFlowPulseSummary;
+  momentumVector: NqMomentumVectorSummary;
+  divergenceGraph: NqDivergenceGraphSummary;
+  pressureRadar: NqPressureRadarSummary;
+  impulseCompression: NqImpulseCompressionSummary;
+  probabilityCompass: NqProbabilityCompassSummary;
+}
+
+// =============================================================================
+// NEXUS QE 4.0 — DATA BRAIN & NX-OMEGA 2026 Types
+// =============================================================================
+
+export type DataBrainProviderId =
+  | 'binance_spot'
+  | 'binance_futures'
+  | 'bybit_linear'
+  | 'okx_swap'
+  | 'coinbase_spot'
+  | 'coingecko'
+  | 'defillama'
+  | 'alternative_fng'
+  | 'deribit_dvol'
+  | 'fred_macro'
+  | 'binance_vision_archive';
+
+export interface DataBrainProviderHealth {
+  id: DataBrainProviderId;
+  label: string;
+  tier: 'PRIMARY' | 'CROSS_CHECK' | 'MACRO' | 'ARCHIVE';
+  category: 'Borsa' | 'Türev / Opsiyon' | 'Makro / On-Chain' | 'Tarihsel Arşiv';
+  status: 'LIVE' | 'DEGRADED' | 'KEY_REQUIRED' | 'OFFLINE';
+  freePolicy: string;
+  rateLimitNote: string;
+  endpoint: string;
+  wsEndpoint?: string;
+  latencyMs: number | null;
+  checkedAt: number;
+  error?: string;
+}
+
+export interface DataBrainCandle {
+  openMs: number;
+  closeMs: number;
+  availableAtMs: number;
+  fetchedAtMs: number;
+  closed: boolean;
+  quality: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  baseVolume: number;
+  quoteVolume: number | null;
+  takerBuyBase: number | null;
+  source: DataBrainProviderId;
+}
+
+export interface CrossVenueQuote {
+  provider: DataBrainProviderId;
+  label: string;
+  lastClose: number | null;
+  lastClosedTimeMs: number | null;
+  barCount: number;
+  spreadVsMedianBps: number | null;
+  latencyMs: number;
+  status: 'OK' | 'ERR';
+  error?: string;
+}
+
+export interface CrossVenueComparison {
+  symbol: string;
+  timeframe: Timeframe;
+  fetchedAt: number;
+  venues: CrossVenueQuote[];
+  medianClose: number | null;
+  maxDivergenceBps: number | null;
+  sanityStatus: 'UYUMLU' | 'SAPMA_VAR' | 'YETERSİZ';
+}
+
+export interface DatasetAuditSummary {
+  barCount: number;
+  firstOpenMs: number | null;
+  lastCloseMs: number | null;
+  expectedBars: number;
+  missingGaps: number;
+  duplicateBars: number;
+  coveragePct: number;
+  zeroVolumeBars: number;
+}
+
+export interface DatasetManifestRecord {
+  id: string;
+  symbol: string;
+  timeframe: Timeframe;
+  source: DataBrainProviderId | 'CSV_UPLOAD';
+  month: string;
+  kind: 'ARCHIVE_ZIP' | 'REST_PAGINATED' | 'CSV_IMPORT';
+  audit: DatasetAuditSummary;
+  sha256: string;
+  checksumVerified: boolean;
+  fileSizeBytes: number;
+  createdAt: number;
+  sampleHead?: DataBrainCandle[];
+  sampleTail?: DataBrainCandle[];
+}
+
+export interface ChartVisionResult {
+  ok: boolean;
+  model: string;
+  isVisualOnly: true;
+  warningBanner: string;
+  detectedSymbol: string | null;
+  detectedTimeframe: string | null;
+  visualTrend: string;
+  visibleLevels: string[];
+  candlePatternVisual: string;
+  notes: string[];
+  verificationChecklist: string[];
+}
+
+export interface NxCandleDna {
+  barTime: number;
+  bodyPct: number;
+  upperWickPct: number;
+  lowerWickPct: number;
+  closePos: number;
+  rangeAtr: number;
+  volumeRatio: number;
+  takerBuyRatio: number | null;
+  direction: 'BOĞA' | 'AYI' | 'NÖTR';
+  label: string;
+}
+
+export interface NxSequenceWindow {
+  bars: 3 | 5 | 8 | 13 | 21;
+  netReturnPct: number;
+  overlapRatio: number;
+  efficiencyRatio: number;
+  bullBars: number;
+  bearBars: number;
+  flowDiagnosis: 'TEMİZ İMPULS' | 'ZAYIFLAYAN AKIŞ' | 'SIKIŞMA' | 'DAĞITIM / BASKI' | 'DÜZELTME' | 'DENGE';
+}
+
+export interface NxPatternObservation {
+  name: string;
+  direction: TrendDirection;
+  strength: number;
+  barTime: number;
+  barsAgo: number;
+  context: string;
+}
+
+export interface NxTrapShield {
+  trapRiskScore: number; // 0..100
+  chaseVeto: boolean;
+  twoGreenNotBuyBlocked: boolean;
+  btcShockFlag: boolean;
+  flags: string[];
+  invalidationDistAtr: number | null;
+  zScore: number | null;
+}
+
+export type NxOmegaStateLabel =
+  | 'BEKLE'
+  | 'YÜKSELİŞ HAZIRLIĞI'
+  | 'DİPTE TOPARLANIYOR'
+  | 'ERKEN AL'
+  | 'ONAYLI AL'
+  | 'TUZAK RİSKİ'
+  | 'KOVALAMA YOK'
+  | 'YATAY — İŞLEM YOK'
+  | 'İPTAL';
+
+export interface NxOmegaAssessment {
+  stateLabel: NxOmegaStateLabel;
+  isPreview: boolean;
+  candleDna: NxCandleDna;
+  sequences: NxSequenceWindow[];
+  patterns: NxPatternObservation[];
+  cusumEvent: 'UP_SHIFT' | 'DOWN_SHIFT' | 'NONE';
+  cusumScore: number;
+  trapShield: NxTrapShield;
+  decisionCoveragePct: number;
+  availableFamilies: string[];
+  missingFamilies: string[];
+  chartReadNarrative: string;
+  invalidations: string[];
+}
+
+

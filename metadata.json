@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS QE",
+  "description": "Binance USDT-M Vadeli piyasaları için mobil-öncelikli, yeniden boyamasız çok katmanlı quant sinyal ve tarayıcı terminali.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

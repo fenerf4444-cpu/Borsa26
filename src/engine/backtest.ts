@@ -1,0 +1,1060 @@
+import {
+  AppSettings,
+  BacktestResult,
+  BacktestTrade,
+  Candle,
+  GlobalCalibrationSummary,
+  IndicatorParams,
+  LayerWeights,
+  ProbabilityCalibrationModel,
+  Timeframe,
+  TokenCalibrationSummary,
+  TrackedSignalRecord,
+} from '../types/nexus';
+import {
+  CALIBRATED_TRADE_PROFILE,
+  CalibratedConfluenceOutput,
+  computeCalibratedConfluence,
+} from './calibratedCore';
+import { NEXUS_CONFIG } from '../config/nexusConfig';
+import { CalibrationSample, fitProbabilityCalibration } from './adaptiveV3/probabilityModel';
+
+const ROUND_TRIP_COST_PCT = 0.1; // 0.04% * 2 fees + 0.02% slippage
+
+function wilsonLowerBoundPct(wins: number, n: number, z = 1.96): number {
+  if (n <= 0) return 0;
+  const p = wins / n;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = p + z2 / (2 * n);
+  const half = z * Math.sqrt((p * (1 - p) + z2 / (4 * n)) / n);
+  return Math.max(0, ((center - half) / denom) * 100);
+}
+
+function evaluateVerificationGates(params: {
+  totalTrades: number;
+  wins: number;
+  winRate: number;
+  expectancyR: number;
+  profitFactor: number | null;
+  maxDrawdownPct: number;
+  inSampleWinRate: number;
+  outOfSampleWinRate: number;
+}): {
+  verificationStatus: 'DOĞRULANDI' | 'KÂRLI_DOĞRULANMADI' | 'DOĞRULANMADI';
+  failingCriteria: string[];
+  isInsufficientSample: boolean;
+} {
+  const g = NEXUS_CONFIG.nq4.acceptanceGates;
+  const failingCriteria: string[] = [];
+  const isInsufficientSample = params.totalTrades < g.minSampleBadgeTrades;
+  const wilsonLower = wilsonLowerBoundPct(params.wins, params.totalTrades);
+
+  if (isInsufficientSample) {
+    failingCriteria.push(`Yetersiz örneklem (${params.totalTrades} < ${g.minSampleBadgeTrades} işlem)`);
+  } else if (params.totalTrades < g.minTrades) {
+    failingCriteria.push(`İşlem sayısı (${params.totalTrades} < ${g.minTrades})`);
+  }
+  if (params.winRate < g.minWinRatePct) {
+    failingCriteria.push(`Kazanma oranı (%${params.winRate.toFixed(1)} < %${g.minWinRatePct})`);
+  }
+  if (wilsonLower < g.minWilsonLowerPct) {
+    failingCriteria.push(`Wilson %95 alt sınır (%${wilsonLower.toFixed(1)} < %${g.minWilsonLowerPct})`);
+  }
+  if (params.expectancyR < g.minExpectancyR) {
+    failingCriteria.push(`Net Expectancy (${params.expectancyR.toFixed(2)}R < +${g.minExpectancyR.toFixed(2)}R)`);
+  }
+  if (params.profitFactor !== null && params.profitFactor < g.minProfitFactor) {
+    failingCriteria.push(`Profit Factor (${params.profitFactor.toFixed(2)} < ${g.minProfitFactor.toFixed(2)})`);
+  } else if (params.profitFactor === null && params.wins === 0) {
+    failingCriteria.push('Kârlı işlem yok');
+  }
+  if (params.maxDrawdownPct > g.maxDrawdownPct) {
+    failingCriteria.push(`Max DD (%${params.maxDrawdownPct.toFixed(1)} > %${g.maxDrawdownPct})`);
+  }
+  if (Math.abs(params.inSampleWinRate - params.outOfSampleWinRate) > g.maxIsOosGapPct) {
+    failingCriteria.push(
+      `IS/OOS farkı (${Math.abs(params.inSampleWinRate - params.outOfSampleWinRate).toFixed(1)} > ${g.maxIsOosGapPct} puan)`
+    );
+  }
+
+  let verificationStatus: 'DOĞRULANDI' | 'KÂRLI_DOĞRULANMADI' | 'DOĞRULANMADI' = 'DOĞRULANMADI';
+  if (failingCriteria.length === 0) {
+    verificationStatus = 'DOĞRULANDI';
+  } else if (
+    !isInsufficientSample &&
+    params.expectancyR > 0 &&
+    (params.profitFactor === null || params.profitFactor >= 1.15)
+  ) {
+    verificationStatus = 'KÂRLI_DOĞRULANMADI';
+  }
+
+  return { verificationStatus, failingCriteria, isInsufficientSample };
+}
+
+interface InternalSimulationStats {
+  result: BacktestResult;
+  allTrades: BacktestTrade[];
+  grossWinR: number;
+  grossLossAbsR: number;
+  inWins: number;
+  inCount: number;
+  outWins: number;
+  outCount: number;
+}
+
+function simulateTradesInternal(
+  symbol: string,
+  timeframe: Timeframe,
+  candles: Candle[],
+  confluence: CalibratedConfluenceOutput,
+  params: IndicatorParams
+): InternalSimulationStats {
+  const n = candles.length;
+  const { arr } = confluence.series;
+  const { signals } = confluence;
+
+  const trades: BacktestTrade[] = [];
+  const splitIdx = Math.floor(n * NEXUS_CONFIG.calibration.inSampleFraction);
+  const purgeBars = NEXUS_CONFIG.calibration.purgeBars;
+  const embargoBars = NEXUS_CONFIG.calibration.embargoBars;
+
+  const slMult = Math.max(1.5, Math.min(2.6, params.atrMultiplier));
+  const { tp1R, tp2R, tp1CloseFrac, trailArmR, trailLockR, maxHoldBars } = CALIBRATED_TRADE_PROFILE;
+
+  let i = 55;
+  while (i < n - 8) {
+    const sig = signals[i];
+    if (!sig || !candles[i].isClosed) {
+      i++;
+      continue;
+    }
+
+    const dir = sig.direction;
+    const entry = arr.close[i];
+    const atrVal = Math.max(sig.dynamicAtr, entry * 0.0025);
+    const slDist = atrVal * slMult;
+    const tp1Dist = slDist * tp1R;
+    const tp2Dist = slDist * tp2R;
+    const trailArmDist = slDist * trailArmR;
+    const trailLockDist = slDist * trailLockR;
+
+    const initialSl = dir === 'AL' ? entry - slDist : entry + slDist;
+    const tp1 = dir === 'AL' ? entry + tp1Dist : entry - tp1Dist;
+    const tp2 = dir === 'AL' ? entry + tp2Dist : entry - tp2Dist;
+    const beSl = dir === 'AL' ? entry * 1.0014 : entry * 0.9986;
+    const trailSl = dir === 'AL' ? entry + trailLockDist : entry - trailLockDist;
+
+    let tp1Hit = false;
+    let trailArmed = false;
+    let outcome: BacktestTrade['outcome'] = 'TIMEOUT';
+    const maxHorizon = Math.min(n - 2, i + maxHoldBars);
+    let exitIdx = maxHorizon;
+    let weightedExitPrice = arr.close[maxHorizon];
+
+    for (let j = i + 1; j <= maxHorizon; j++) {
+      const activeSl = trailArmed ? trailSl : tp1Hit ? beSl : initialSl;
+
+      if (dir === 'AL') {
+        // Conservative check: stop checked before target on the same candle
+        if (arr.low[j] <= activeSl) {
+          exitIdx = j;
+          if (tp1Hit) {
+            outcome = 'TP1';
+            weightedExitPrice = tp1 * tp1CloseFrac + activeSl * (1 - tp1CloseFrac);
+          } else {
+            outcome = 'SL';
+            weightedExitPrice = activeSl;
+          }
+          break;
+        }
+        if (!tp1Hit && arr.high[j] >= tp1) {
+          tp1Hit = true;
+          if (arr.high[j] >= entry + trailArmDist) trailArmed = true;
+          if (arr.high[j] >= tp2) {
+            outcome = 'TP1';
+            exitIdx = j;
+            weightedExitPrice = tp1 * tp1CloseFrac + tp2 * (1 - tp1CloseFrac);
+            break;
+          }
+        } else if (tp1Hit && arr.high[j] >= tp2) {
+          outcome = 'TP1';
+          exitIdx = j;
+          weightedExitPrice = tp1 * tp1CloseFrac + tp2 * (1 - tp1CloseFrac);
+          break;
+        } else if (tp1Hit && !trailArmed && arr.high[j] >= entry + trailArmDist) {
+          trailArmed = true;
+        }
+      } else {
+        if (arr.high[j] >= activeSl) {
+          exitIdx = j;
+          if (tp1Hit) {
+            outcome = 'TP1';
+            weightedExitPrice = tp1 * tp1CloseFrac + activeSl * (1 - tp1CloseFrac);
+          } else {
+            outcome = 'SL';
+            weightedExitPrice = activeSl;
+          }
+          break;
+        }
+        if (!tp1Hit && arr.low[j] <= tp1) {
+          tp1Hit = true;
+          if (arr.low[j] <= entry - trailArmDist) trailArmed = true;
+          if (arr.low[j] <= tp2) {
+            outcome = 'TP1';
+            exitIdx = j;
+            weightedExitPrice = tp1 * tp1CloseFrac + tp2 * (1 - tp1CloseFrac);
+            break;
+          }
+        } else if (tp1Hit && arr.low[j] <= tp2) {
+          outcome = 'TP1';
+          exitIdx = j;
+          weightedExitPrice = tp1 * tp1CloseFrac + tp2 * (1 - tp1CloseFrac);
+          break;
+        } else if (tp1Hit && !trailArmed && arr.low[j] <= entry - trailArmDist) {
+          trailArmed = true;
+        }
+      }
+
+      if (j === maxHorizon) {
+        weightedExitPrice = tp1Hit
+          ? tp1 * tp1CloseFrac + arr.close[j] * (1 - tp1CloseFrac)
+          : arr.close[j];
+        if (tp1Hit) outcome = 'TP1';
+      }
+    }
+
+    const rawRetPct =
+      dir === 'AL'
+        ? ((weightedExitPrice - entry) / entry) * 100
+        : ((entry - weightedExitPrice) / entry) * 100;
+    const netRetPct = rawRetPct - ROUND_TRIP_COST_PCT;
+    const slPct = (slDist / entry) * 100;
+    const rMultiple = slPct > 0 ? netRetPct / slPct : 0;
+
+    trades.push({
+      entryTime: arr.time[i],
+      exitTime: arr.time[exitIdx],
+      direction: dir,
+      entryPrice: entry,
+      exitPrice: weightedExitPrice,
+      stopLoss: initialSl,
+      tp1,
+      outcome,
+      pnlPct: Number(netRetPct.toFixed(2)),
+      rMultiple: Number(rMultiple.toFixed(2)),
+      confidence: sig.confidence,
+    });
+
+    i = exitIdx + 2; // cooldown after exit
+  }
+
+  let equity = 100;
+  let peak = 100;
+  let maxDd = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let wins = 0;
+  let losses = 0;
+  let sumR = 0;
+  const rets: number[] = [];
+  const equityCurve: { time: number; equity: number }[] = [{ time: arr.time[0], equity: 100 }];
+
+  for (const t of trades) {
+    const riskAllocatedPct = 1.5 * t.rMultiple;
+    equity = equity * (1 + riskAllocatedPct / 100);
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+    equityCurve.push({ time: t.exitTime, equity: Number(equity.toFixed(2)) });
+
+    sumR += t.rMultiple;
+    rets.push(riskAllocatedPct);
+    if (t.rMultiple > 0) {
+      wins++;
+      grossWin += t.rMultiple;
+    } else {
+      losses++;
+      grossLoss += Math.abs(t.rMultiple);
+    }
+  }
+
+  const totalTrades = trades.length;
+  const winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
+  const profitFactor = grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : null;
+  const expectancyR = totalTrades > 0 ? sumR / totalTrades : 0;
+
+  const meanRet = rets.length > 0 ? rets.reduce((a, b) => a + b, 0) / rets.length : 0;
+  const stdRet =
+    rets.length > 1
+      ? Math.sqrt(rets.reduce((a, b) => a + (b - meanRet) * (b - meanRet), 0) / (rets.length - 1))
+      : 0;
+  const sharpeRatio = stdRet > 1e-6 ? (meanRet / stdRet) * Math.sqrt(Math.min(252, totalTrades)) : 0;
+
+  const purgeStartTime = arr.time[Math.max(0, splitIdx - purgeBars)] || 0;
+  const splitTime = arr.time[splitIdx] || 0;
+  const inTrades = trades.filter((t) => t.exitTime <= purgeStartTime);
+  const outTrades = trades.filter((t) => t.entryTime > splitTime);
+  const inWins = inTrades.filter((t) => t.rMultiple > 0).length;
+  const outWins = outTrades.filter((t) => t.rMultiple > 0).length;
+  const inSampleWinRate = inTrades.length > 0 ? (inWins / inTrades.length) * 100 : 0;
+  const outOfSampleWinRate = outTrades.length > 0 ? (outWins / outTrades.length) * 100 : 0;
+
+  const samples: CalibrationSample[] = trades.map((t) => ({
+    strengthScore: t.confidence,
+    won: t.rMultiple > 0,
+  }));
+  const calibrationModel = fitProbabilityCalibration(samples, timeframe);
+
+  const roundedWinRate = Number(winRate.toFixed(1));
+  const roundedExpR = Number(expectancyR.toFixed(2));
+  const roundedMaxDd = Number(maxDd.toFixed(2));
+  const roundedIsWr = Number(inSampleWinRate.toFixed(1));
+  const roundedOosWr = Number(outOfSampleWinRate.toFixed(1));
+
+  const gateEval = evaluateVerificationGates({
+    totalTrades,
+    wins,
+    winRate: roundedWinRate,
+    expectancyR: roundedExpR,
+    profitFactor,
+    maxDrawdownPct: roundedMaxDd,
+    inSampleWinRate: roundedIsWr,
+    outOfSampleWinRate: roundedOosWr,
+  });
+
+  const result: BacktestResult = {
+    symbol,
+    timeframe,
+    totalTrades,
+    wins,
+    losses,
+    winRate: roundedWinRate,
+    profitFactor,
+    expectancyR: roundedExpR,
+    maxDrawdownPct: roundedMaxDd,
+    sharpeRatio: Number(sharpeRatio.toFixed(2)),
+    netReturnPct: Number((equity - 100).toFixed(2)),
+    inSampleWinRate: roundedIsWr,
+    inSampleTrades: inTrades.length,
+    outOfSampleWinRate: roundedOosWr,
+    outOfSampleTrades: outTrades.length,
+    isInsufficientSample: gateEval.isInsufficientSample,
+    evaluationMode: 'RESEARCH_REPLAY',
+    verificationStatus: gateEval.verificationStatus,
+    failingCriteria: gateEval.failingCriteria,
+    purgedWalkForward: true,
+    purgeBars,
+    embargoBars,
+    brierScore: calibrationModel.brierScore,
+    baselineBrier: calibrationModel.baselineBrier,
+    calibrationModel,
+    equityCurve,
+    trades: trades.slice(-40).reverse(),
+  };
+
+  return {
+    result,
+    allTrades: trades,
+    grossWinR: grossWin,
+    grossLossAbsR: grossLoss,
+    inWins,
+    inCount: inTrades.length,
+    outWins,
+    outCount: outTrades.length,
+  };
+}
+
+function simulateTradesFromConfluence(
+  symbol: string,
+  timeframe: Timeframe,
+  candles: Candle[],
+  confluence: CalibratedConfluenceOutput,
+  params: IndicatorParams
+): BacktestResult {
+  return simulateTradesInternal(symbol, timeframe, candles, confluence, params).result;
+}
+
+export function runWalkForwardBacktest(
+  symbol: string,
+  timeframe: Timeframe,
+  candles: Candle[],
+  weights: LayerWeights,
+  params: IndicatorParams,
+  confidenceThreshold: number,
+  macroBiasNorm = 0
+): BacktestResult {
+  const n = candles.length;
+  if (n < 120) {
+    return {
+      symbol,
+      timeframe,
+      totalTrades: 0,
+      wins: 0,
+      losses: 0,
+      winRate: 0,
+      profitFactor: null,
+      expectancyR: 0,
+      maxDrawdownPct: 0,
+      sharpeRatio: 0,
+      netReturnPct: 0,
+      inSampleWinRate: 0,
+      inSampleTrades: 0,
+      outOfSampleWinRate: 0,
+      outOfSampleTrades: 0,
+      isInsufficientSample: true,
+      evaluationMode: 'RESEARCH_REPLAY',
+      verificationStatus: 'DOĞRULANMADI',
+      failingCriteria: ['Yetersiz mum verisi (< 120 mum)'],
+      equityCurve: [],
+      trades: [],
+    };
+  }
+
+  const confluence = computeCalibratedConfluence(
+    candles,
+    weights,
+    params,
+    confidenceThreshold,
+    macroBiasNorm
+  );
+  return simulateTradesFromConfluence(symbol, timeframe, candles, confluence, params);
+}
+
+export interface WalkForwardOptimizationOutput {
+  bestWeights: LayerWeights;
+  bestParams: IndicatorParams;
+  bestThreshold: number;
+  result: BacktestResult;
+}
+
+export function optimizeWeightsWalkForward(
+  symbol: string,
+  timeframe: Timeframe,
+  candles: Candle[],
+  baseWeights: LayerWeights,
+  baseParams: IndicatorParams,
+  baseConfidenceThreshold: number,
+  macroBiasNorm = 0
+): WalkForwardOptimizationOutput {
+  const weightCandidates: Partial<LayerWeights>[] = [
+    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18 },
+    { trendB: 32, momentumC: 32, volumeD: 22, contextF: 18 },
+    { trendB: 26, momentumC: 34, volumeD: 24, contextF: 16 },
+    { trendB: 30, momentumC: 28, volumeD: 24, contextF: 20 },
+  ];
+
+  const nwVariants: { nwBandwidth: number; nwMultiplier: number; bub3Smoothing: number }[] = [
+    { nwBandwidth: 8.0, nwMultiplier: 2.3, bub3Smoothing: 3 },
+    { nwBandwidth: 8.0, nwMultiplier: 2.5, bub3Smoothing: 3 },
+    { nwBandwidth: 10.0, nwMultiplier: 2.6, bub3Smoothing: 4 },
+  ];
+
+  const atrMultipliers = [1.9, 2.0, 2.1, 2.2];
+  const thresholdCandidates = [70, 72, 74, 76, 78];
+
+  const scoreResult = (res: BacktestResult): number => {
+    if (res.totalTrades < 2) return -999;
+    const sampleBonus = res.totalTrades >= 6 ? 12 : res.totalTrades * 1.4;
+    const win70Bonus = res.winRate >= 70 ? 14 : (res.winRate - 70) * 0.6;
+    const oosBonus = res.outOfSampleWinRate >= 70 ? 10 : 0;
+    const overfitPenalty = Math.max(0, res.inSampleWinRate - res.outOfSampleWinRate) * 0.3;
+    const ddPenalty = res.maxDrawdownPct * 0.7;
+    return (
+      res.outOfSampleWinRate * 0.42 +
+      res.winRate * 0.35 +
+      res.expectancyR * 36 +
+      Math.min(res.profitFactor ?? (res.wins > 0 ? 4.5 : 0), 4.5) * 9 +
+      sampleBonus +
+      win70Bonus +
+      oosBonus -
+      overfitPenalty -
+      ddPenalty
+    );
+  };
+
+  // Precompute invariant base indicators once so grid search runs in milliseconds
+  const baseConfluence = computeCalibratedConfluence(
+    candles,
+    baseWeights,
+    baseParams,
+    baseConfidenceThreshold,
+    macroBiasNorm
+  );
+  const {
+    arr,
+    ema21,
+    ema50,
+    ema200,
+    st,
+    ut,
+    adx,
+    chop,
+    atr,
+    dynamicAtr,
+    rsi,
+    crsi,
+    macd,
+    obv,
+    obvEma,
+    cmf,
+    cvd,
+    rvol,
+    wt,
+    sqz,
+    tdiPro,
+    earlyPulse,
+    divEngineRes,
+  } = baseConfluence.series;
+
+  let bestWeights = { ...baseWeights };
+  let bestParams = { ...baseParams };
+  let bestThreshold = baseConfidenceThreshold;
+  let bestResult = simulateTradesFromConfluence(symbol, timeframe, candles, baseConfluence, baseParams);
+  let bestScore = scoreResult(bestResult);
+
+  const invariantPre = {
+    arr,
+    ema21,
+    ema50,
+    ema200,
+    st,
+    ut,
+    adx,
+    chop,
+    atr,
+    dynamicAtr,
+    rsi,
+    crsi,
+    macd,
+    obv,
+    obvEma,
+    cmf,
+    cvd,
+    rvol,
+    wt,
+    sqz,
+    tdiPro,
+    earlyPulse,
+    divEngineRes,
+  };
+
+  for (const nwVar of nwVariants) {
+    for (const wCand of weightCandidates) {
+      const w: LayerWeights = { ...baseWeights, ...wCand };
+      const nwProbeParams: IndicatorParams = {
+        ...baseParams,
+        ...nwVar,
+        minBarsBetweenMarkers: Math.max(6, baseParams.minBarsBetweenMarkers),
+      };
+      for (const th of thresholdCandidates) {
+        const confOut = computeCalibratedConfluence(
+          candles,
+          w,
+          nwProbeParams,
+          th,
+          macroBiasNorm,
+          invariantPre
+        );
+        for (const atrMult of atrMultipliers) {
+          const p: IndicatorParams = {
+            ...nwProbeParams,
+            atrMultiplier: atrMult,
+          };
+          const res = simulateTradesFromConfluence(symbol, timeframe, candles, confOut, p);
+          const sc = scoreResult(res);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestWeights = w;
+            bestParams = p;
+            bestThreshold = th;
+            bestResult = res;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    bestWeights,
+    bestParams,
+    bestThreshold,
+    result: bestResult,
+  };
+}
+
+export function optimizeGlobalAcrossTokens(
+  items: { symbol: string; candles: Candle[] }[],
+  timeframe: Timeframe,
+  baseWeights: LayerWeights,
+  baseParams: IndicatorParams,
+  baseConfidenceThreshold: number,
+  macroBiasNorm = 0
+): GlobalCalibrationSummary {
+  const validItems = items.filter((it) => it.candles.length >= 150);
+  const droppedTokens = items
+    .filter((it) => it.candles.length < 150)
+    .map((it) => ({ symbol: it.symbol, reason: 'Yetersiz mum (<150)' }));
+  const weightCandidates: Partial<LayerWeights>[] = [
+    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18 },
+    { trendB: 32, momentumC: 32, volumeD: 22, contextF: 18 },
+    { trendB: 26, momentumC: 34, volumeD: 24, contextF: 16 },
+    { trendB: 30, momentumC: 28, volumeD: 24, contextF: 20 },
+  ];
+  const nwVariants: { nwBandwidth: number; nwMultiplier: number; bub3Smoothing: number }[] = [
+    { nwBandwidth: 8.0, nwMultiplier: 2.3, bub3Smoothing: 3 },
+    { nwBandwidth: 8.0, nwMultiplier: 2.5, bub3Smoothing: 3 },
+    { nwBandwidth: 10.0, nwMultiplier: 2.6, bub3Smoothing: 4 },
+  ];
+  const atrMultipliers = [1.9, 2.0, 2.1, 2.2];
+  const thresholdCandidates = [70, 72, 74, 76, 78];
+
+  // Precompute invariant indicator series once per token
+  const precomputed = validItems.map((it) => {
+    const baseOut = computeCalibratedConfluence(
+      it.candles,
+      baseWeights,
+      baseParams,
+      baseConfidenceThreshold,
+      macroBiasNorm
+    );
+    const s = baseOut.series;
+    return {
+      symbol: it.symbol,
+      candles: it.candles,
+      invariantPre: {
+        arr: s.arr,
+        ema21: s.ema21,
+        ema50: s.ema50,
+        ema200: s.ema200,
+        st: s.st,
+        ut: s.ut,
+        adx: s.adx,
+        chop: s.chop,
+        atr: s.atr,
+        dynamicAtr: s.dynamicAtr,
+        rsi: s.rsi,
+        crsi: s.crsi,
+        macd: s.macd,
+        obv: s.obv,
+        obvEma: s.obvEma,
+        cmf: s.cmf,
+        cvd: s.cvd,
+        rvol: s.rvol,
+        wt: s.wt,
+        sqz: s.sqz,
+        tdiPro: s.tdiPro,
+        earlyPulse: s.earlyPulse,
+        divEngineRes: s.divEngineRes,
+      },
+    };
+  });
+
+  const evaluateCombo = (
+    w: LayerWeights,
+    p: IndicatorParams,
+    th: number
+  ): { score: number; summary: GlobalCalibrationSummary } => {
+    let pooledTrades = 0;
+    let pooledWins = 0;
+    let oosWinsSum = 0;
+    let oosTradeSum = 0;
+    let isWinsSum = 0;
+    let isTradeSum = 0;
+    let expWeightedSum = 0;
+    let netReturnSum = 0;
+    let maxDdMax = 0;
+    let activeTokens = 0;
+    let tokensAbove70 = 0;
+    let winRTotal = 0;
+    let lossRAbsTotal = 0;
+    const tokenResults: TokenCalibrationSummary[] = [];
+
+    const allPooledSamples: CalibrationSample[] = [];
+    for (const item of precomputed) {
+      const confOut = computeCalibratedConfluence(
+        item.candles,
+        w,
+        p,
+        th,
+        macroBiasNorm,
+        item.invariantPre
+      );
+      const stats = simulateTradesInternal(item.symbol, timeframe, item.candles, confOut, p);
+      const res = stats.result;
+      for (const t of stats.allTrades) {
+        allPooledSamples.push({ strengthScore: t.confidence, won: t.rMultiple > 0 });
+      }
+      pooledTrades += res.totalTrades;
+      pooledWins += res.wins;
+      netReturnSum += res.netReturnPct;
+      if (res.maxDrawdownPct > maxDdMax) maxDdMax = res.maxDrawdownPct;
+
+      if (res.totalTrades > 0) {
+        activeTokens++;
+        if (res.winRate >= 70) tokensAbove70++;
+        expWeightedSum += res.expectancyR * res.totalTrades;
+        oosWinsSum += stats.outWins;
+        oosTradeSum += stats.outCount;
+        isWinsSum += stats.inWins;
+        isTradeSum += stats.inCount;
+        winRTotal += stats.grossWinR;
+        lossRAbsTotal += stats.grossLossAbsR;
+      }
+
+      tokenResults.push({
+        symbol: item.symbol,
+        trades: res.totalTrades,
+        wins: res.wins,
+        winRate: res.winRate,
+        outOfSampleWinRate: res.outOfSampleWinRate,
+        outOfSampleTrades: res.outOfSampleTrades,
+        profitFactor: res.profitFactor,
+        expectancyR: res.expectancyR,
+        netReturnPct: res.netReturnPct,
+        isInsufficientSample: res.isInsufficientSample,
+      });
+    }
+
+    const pooledWinRate = pooledTrades > 0 ? Number(((pooledWins / pooledTrades) * 100).toFixed(1)) : 0;
+    const pooledOosWinRate =
+      oosTradeSum > 0 ? Number(((oosWinsSum / oosTradeSum) * 100).toFixed(1)) : pooledWinRate;
+    const pooledIsWinRate =
+      isTradeSum > 0 ? Number(((isWinsSum / isTradeSum) * 100).toFixed(1)) : pooledWinRate;
+    const pooledExpectancyR = pooledTrades > 0 ? Number((expWeightedSum / pooledTrades).toFixed(2)) : 0;
+    const pooledProfitFactor =
+      lossRAbsTotal > 0 ? Number((winRTotal / lossRAbsTotal).toFixed(2)) : null;
+    const avgNetReturnPct =
+      precomputed.length > 0 ? Number((netReturnSum / precomputed.length).toFixed(2)) : 0;
+
+    let score = -9999;
+    if (pooledTrades >= Math.max(4, Math.floor(precomputed.length * 0.5))) {
+      const sampleBonus = Math.min(20, pooledTrades * 0.45);
+      const consistencyPct = activeTokens > 0 ? (tokensAbove70 / activeTokens) * 100 : 0;
+      const win70Bonus = pooledWinRate >= 70 ? 22 : (pooledWinRate - 70) * 1.1;
+      const oos70Bonus = pooledOosWinRate >= 70 ? 16 : (pooledOosWinRate - 70) * 0.8;
+      const overfitPenalty = Math.max(0, pooledIsWinRate - pooledOosWinRate) * 0.35;
+      const ddPenalty = maxDdMax * 0.45;
+
+      score =
+        pooledOosWinRate * 0.44 +
+        pooledWinRate * 0.36 +
+        pooledExpectancyR * 40 +
+        Math.min(pooledProfitFactor ?? (pooledWins > 0 ? 4.5 : 0), 4.5) * 9 +
+        consistencyPct * 0.18 +
+        sampleBonus +
+        win70Bonus +
+        oos70Bonus -
+        overfitPenalty -
+        ddPenalty;
+    }
+
+    const pooledCalibration = fitProbabilityCalibration(allPooledSamples, timeframe);
+    const gateEval = evaluateVerificationGates({
+      totalTrades: pooledTrades,
+      wins: pooledWins,
+      winRate: pooledWinRate,
+      expectancyR: pooledExpectancyR,
+      profitFactor: pooledProfitFactor,
+      maxDrawdownPct: Number(maxDdMax.toFixed(2)),
+      inSampleWinRate: pooledIsWinRate,
+      outOfSampleWinRate: pooledOosWinRate,
+    });
+
+    return {
+      score,
+      summary: {
+        updatedAt: Date.now(),
+        timeframe,
+        tokenCount: precomputed.length,
+        requestedTokenCount: items.length,
+        tokens: precomputed.map((x) => x.symbol),
+        droppedTokens,
+        purgedWalkForward: true,
+        evaluationMode: 'RESEARCH_REPLAY',
+        verificationStatus: gateEval.verificationStatus,
+        failingCriteria: gateEval.failingCriteria,
+        isInsufficientSample: gateEval.isInsufficientSample,
+        calibrationModel: pooledCalibration,
+        pooledTrades,
+        pooledWins,
+        pooledWinRate,
+        pooledOutOfSampleWinRate: pooledOosWinRate,
+        pooledOutOfSampleTrades: oosTradeSum,
+        pooledProfitFactor,
+        pooledExpectancyR,
+        pooledNetReturnPct: avgNetReturnPct,
+        weights: { ...w },
+        indicatorParams: { ...p },
+        confidenceThreshold: th,
+        tokenResults,
+      },
+    };
+  };
+
+  let best = evaluateCombo(baseWeights, baseParams, baseConfidenceThreshold);
+
+  for (const nwVar of nwVariants) {
+    for (const wCand of weightCandidates) {
+      const w: LayerWeights = { ...baseWeights, ...wCand };
+      const nwProbeParams: IndicatorParams = {
+        ...baseParams,
+        ...nwVar,
+        minBarsBetweenMarkers: Math.max(6, baseParams.minBarsBetweenMarkers),
+      };
+      for (const th of thresholdCandidates) {
+        for (const atrMult of atrMultipliers) {
+          const p: IndicatorParams = {
+            ...nwProbeParams,
+            atrMultiplier: atrMult,
+          };
+          const cand = evaluateCombo(w, p, th);
+          if (cand.score > best.score) {
+            best = cand;
+          }
+        }
+      }
+    }
+  }
+
+  return best.summary;
+}
+
+/**
+ * Fits Platt Probability Calibration Model combining Walk-Forward backtest trades
+ * and real forward-evaluated SignalManager ledger outcomes (weighted 2x for live feedback).
+ */
+export function buildCalibrationModelFromTradesAndLedger(
+  trades: BacktestTrade[],
+  ledger: TrackedSignalRecord[],
+  timeframe: Timeframe
+): ProbabilityCalibrationModel {
+  const samples: CalibrationSample[] = trades.map((t) => ({
+    strengthScore: t.confidence,
+    won: t.rMultiple > 0,
+  }));
+
+  for (const sig of ledger) {
+    const verdict = sig.audit?.verdict;
+    const isResolved =
+      sig.status !== 'AÇIK' || verdict === 'DOĞRU' || verdict === 'HATALI';
+    if (!isResolved) continue;
+    const won =
+      sig.status === 'TP1 VURDU' ||
+      sig.status === 'TP2 VURDU' ||
+      verdict === 'DOĞRU';
+    // Give real historical signals 2x empirical weight in calibration fit
+    samples.push({ strengthScore: sig.confidence, won });
+    samples.push({ strengthScore: sig.confidence, won });
+  }
+
+  return fitProbabilityCalibration(samples, timeframe);
+}
+
+export interface FeedbackCalibrationOutput {
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  confidenceThreshold: number;
+  backtestResult: BacktestResult;
+  calibrationModel: ProbabilityCalibrationModel;
+  adjustments: string[];
+  summaryNote: string;
+}
+
+/**
+ * Hybrid Walk-Forward + Real Historical Signal Audit Calibration:
+ * Optimizes parameters on historical OHLC candles and tunes ATR stop width,
+ * confidence threshold, and layer weights using DOĞRU/KISMİ DOĞRU/HATALI feedback.
+ */
+export function calibrateSettingsFromFeedback(
+  symbol: string,
+  timeframe: Timeframe,
+  candles: Candle[],
+  currentSettings: Pick<AppSettings, 'weights' | 'indicatorParams' | 'confidenceThreshold'>,
+  ledger: TrackedSignalRecord[],
+  macroBiasNorm = 0
+): FeedbackCalibrationOutput {
+  let nextWeights: LayerWeights = { ...currentSettings.weights };
+  let nextParams: IndicatorParams = { ...currentSettings.indicatorParams };
+  let nextThreshold = currentSettings.confidenceThreshold;
+
+  if (candles.length >= 150) {
+    const wf = optimizeWeightsWalkForward(
+      symbol,
+      timeframe,
+      candles,
+      currentSettings.weights,
+      currentSettings.indicatorParams,
+      currentSettings.confidenceThreshold,
+      macroBiasNorm
+    );
+    nextWeights = { ...wf.bestWeights };
+    nextParams = { ...wf.bestParams };
+    nextThreshold = wf.bestThreshold;
+  }
+
+  const adjustments: string[] = [];
+  const decided = ledger.filter(
+    (s) =>
+      s.status !== 'AÇIK' ||
+      s.audit?.verdict === 'DOĞRU' ||
+      s.audit?.verdict === 'KISMİ DOĞRU' ||
+      s.audit?.verdict === 'HATALI'
+  );
+
+  if (decided.length > 0) {
+    let wins = 0;
+    let partialStopOuts = 0;
+    let wrongWithConflicts = 0;
+    let losses = 0;
+
+    const layerStats: Record<keyof LayerWeights, { win: number; loss: number }> = {
+      trendB: { win: 0, loss: 0 },
+      momentumC: { win: 0, loss: 0 },
+      volumeD: { win: 0, loss: 0 },
+      derivativesE: { win: 0, loss: 0 },
+      contextF: { win: 0, loss: 0 },
+      whaleG: { win: 0, loss: 0 },
+      orderFlowH: { win: 0, loss: 0 },
+      onChainI: { win: 0, loss: 0 },
+    };
+
+    for (const sig of decided) {
+      const v = sig.audit?.verdict;
+      const isWin = v === 'DOĞRU' || sig.status === 'TP1 VURDU' || sig.status === 'TP2 VURDU';
+      const isPartial = v === 'KISMİ DOĞRU' || (sig.status === 'SL VURDU' && (sig.audit?.mfeR ?? 0) >= 0.65);
+      const isLoss = !isWin && !isPartial;
+
+      if (isWin) wins++;
+      else if (isPartial) partialStopOuts++;
+      else losses++;
+
+      if (isLoss && (sig.evidenceSnapshot?.conflictingReasons?.length ?? 0) >= 2) {
+        wrongWithConflicts++;
+      }
+
+      const tags = [
+        ...(sig.evidenceSnapshot?.confirmingReasons || []),
+        ...(sig.reasons || []).slice(0, 4),
+      ]
+        .join(' | ')
+        .toLowerCase();
+
+      const recordLayer = (k: keyof LayerWeights) => {
+        if (isWin) layerStats[k].win++;
+        else if (isLoss) layerStats[k].loss++;
+      };
+
+      if (tags.includes('trend') || tags.includes('supertrend') || tags.includes('ut bot') || tags.includes('ema')) {
+        recordLayer('trendB');
+      }
+      if (tags.includes('momentum') || tags.includes('tdi') || tags.includes('bub3') || tags.includes('rsi') || tags.includes('stc') || tags.includes('qqe')) {
+        recordLayer('momentumC');
+      }
+      if (tags.includes('hacim') || tags.includes('obv') || tags.includes('cvd') || tags.includes('cmf') || tags.includes('rvol')) {
+        recordLayer('volumeD');
+      }
+      if (tags.includes('türev') || tags.includes('funding') || tags.includes('emir')) {
+        recordLayer('derivativesE');
+        recordLayer('orderFlowH');
+      }
+      if (tags.includes('htf') || tags.includes('4h') || tags.includes('1d') || tags.includes('makro')) {
+        recordLayer('contextF');
+      }
+      if (tags.includes('balina') || tags.includes('g katman')) {
+        recordLayer('whaleG');
+      }
+    }
+
+    const liveAccuracy = (wins + partialStopOuts * 0.5) / decided.length;
+
+    // 1. ATR stop width tuning when KISMİ DOĞRU (right direction, early stop-out) dominates
+    if (partialStopOuts >= 2 && partialStopOuts >= losses) {
+      const bumpedAtr = Number(Math.min(2.5, nextParams.atrMultiplier + 0.1).toFixed(1));
+      if (bumpedAtr > nextParams.atrMultiplier) {
+        nextParams.atrMultiplier = bumpedAtr;
+        adjustments.push(`ATR Stop ×${bumpedAtr} (+0.1 erken stop koruması)`);
+      }
+    }
+
+    // 2. Confidence threshold tuning based on live accuracy & ignored conflicts
+    if (decided.length >= 3 && (liveAccuracy < 0.55 || wrongWithConflicts >= 2)) {
+      const bumpedTh = Math.min(84, Math.max(nextThreshold + 2, 74));
+      if (bumpedTh > nextThreshold) {
+        nextThreshold = bumpedTh;
+        adjustments.push(`Güven Eşiği %${bumpedTh} (hatalı/çelişkili sinyal filtresi)`);
+      }
+    } else if (decided.length >= 5 && liveAccuracy >= 0.76 && nextThreshold > 74) {
+      nextThreshold = Math.max(72, nextThreshold - 1);
+      adjustments.push(`Güven Eşiği %${nextThreshold} (yüksek canlı doğruluk uyumu)`);
+    }
+
+    // 3. Per-layer weight adaptation bounded safely
+    const clampWeight = (k: keyof LayerWeights, val: number): number => {
+      const maxMap: Record<keyof LayerWeights, number> = {
+        trendB: 40,
+        momentumC: 45,
+        volumeD: 35,
+        derivativesE: 30,
+        contextF: 30,
+        whaleG: 25,
+        orderFlowH: 25,
+        onChainI: 20,
+      };
+      return Math.max(6, Math.min(maxMap[k], Math.round(val)));
+    };
+
+    (Object.keys(layerStats) as Array<keyof LayerWeights>).forEach((k) => {
+      const st = layerStats[k];
+      const total = st.win + st.loss;
+      if (total < 2) return;
+      const wr = st.win / total;
+      if (wr >= 0.7) {
+        const updated = clampWeight(k, nextWeights[k] + 2);
+        if (updated !== nextWeights[k]) {
+          nextWeights[k] = updated;
+          adjustments.push(`${k}: +2 ağırlık (%${Math.round(wr * 100)} canlı isabet)`);
+        }
+      } else if (wr <= 0.35) {
+        const updated = clampWeight(k, nextWeights[k] - 2);
+        if (updated !== nextWeights[k]) {
+          nextWeights[k] = updated;
+          adjustments.push(`${k}: -2 ağırlık (%${Math.round(wr * 100)} düşük isabet)`);
+        }
+      }
+    });
+  }
+
+  const finalBacktest = runWalkForwardBacktest(
+    symbol,
+    timeframe,
+    candles,
+    nextWeights,
+    nextParams,
+    nextThreshold,
+    macroBiasNorm
+  );
+  const calibrationModel = buildCalibrationModelFromTradesAndLedger(
+    finalBacktest.trades,
+    ledger,
+    timeframe
+  );
+  finalBacktest.calibrationModel = calibrationModel;
+  finalBacktest.brierScore = calibrationModel.brierScore;
+  finalBacktest.baselineBrier = calibrationModel.baselineBrier;
+
+  const summaryNote =
+    adjustments.length > 0
+      ? `Geçmiş ${decided.length} sinyal + Walk-Forward hibrit kalibrasyon uygulandı: ${adjustments.join(' · ')}`
+      : `Walk-Forward + ${decided.length} canlı sinyal ile Platt olasılık modeli güncellendi (Brier ${calibrationModel.brierScore.toFixed(4)}).`;
+
+  return {
+    weights: nextWeights,
+    indicatorParams: nextParams,
+    confidenceThreshold: nextThreshold,
+    backtestResult: finalBacktest,
+    calibrationModel,
+    adjustments,
+    summaryNote,
+  };
+}

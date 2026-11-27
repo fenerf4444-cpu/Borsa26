@@ -1,0 +1,1085 @@
+import {
+  Candle,
+  HorizonComparisonFactor,
+  HorizonTimeframeKey,
+  MacroAssetKey,
+  MacroAssetTechnicals,
+  MacroData,
+  MacroIntelligence,
+  MacroMarketSeriesBundle,
+  MacroRegimeCode,
+  MarketHorizonDiagnosis,
+  MarketHorizonDirection,
+  MarketHorizonVerdict,
+  OnChainWhaleData,
+  ScannerCoinRow,
+} from '../types/nexus';
+import type { MarketHorizonCandlesBundle } from '../services/marketData';
+import { computeBub3 } from './bub3';
+import { computeAutoChartGeometry } from './chartGeometry';
+import {
+  calcADX,
+  calcAnchoredSwingVWAP,
+  calcATR,
+  calcCMF,
+  calcEMA,
+  calcMACD,
+  calcMcGinley,
+  calcOBV,
+  calcRSI,
+  calcSupertrend,
+  calcUTBot,
+  candlesToArrays,
+} from './indicators';
+import {
+  computeCompositeReversalOscillator,
+  computeQQEMod,
+  computeSchaffTrendCycle,
+} from './quantumOscillators';
+
+function interpretAssetSignal(key: MacroAssetKey, trend: 'YÜKSELİŞ' | 'DÜŞÜŞ' | 'YATAY', bub3Val: number): string {
+  if (key === 'BTCDOM') {
+    if (trend === 'DÜŞÜŞ') {
+      return bub3Val <= -32
+        ? 'BTC.D düşüyor (dip bölgesine yaklaşıyor) — altcoin rotasyonu aktif.'
+        : 'BTC.D düşüş trendinde — sermaye BTC’den altcoinlere akıyor (Altcoin AL destekli).';
+    }
+    if (trend === 'YÜKSELİŞ') {
+      return bub3Val >= 32
+        ? 'BTC.D yükseliyor (tepe bölgesi) — altcoinlerde kısa vadeli baskı, yakında rotasyon olabilir.'
+        : 'BTC.D yükseliş trendinde — sermaye Bitcoin’de yoğunlaşıyor.';
+    }
+    return 'BTC.D yatay — BTC ve altcoin performansı dengede.';
+  }
+
+  if (key === 'BTC') {
+    if (trend === 'YÜKSELİŞ') return 'BTC ana trendi yükselişte — tüm kripto piyasası için risk iştahı pozitif.';
+    if (trend === 'DÜŞÜŞ') return 'BTC ana trendi düşüşte — altcoin long pozisyonlarda ekstra temkin gerekir.';
+    return 'BTC yatay konsolidasyonda — altcoinlerde seçici hareket beklenir.';
+  }
+
+  if (key === 'USDTD') {
+    if (trend === 'DÜŞÜŞ') return 'USDT.D düşüyor — stablecoin’den coinlere nakit girişi (Boğa / AL teyidi).';
+    if (trend === 'YÜKSELİŞ') return 'USDT.D yükseliyor — nakde kaçış artıyor (Risk-Off / SAT baskısı).';
+    return 'USDT.D dengede — likidite akışı nötr.';
+  }
+
+  if (key === 'OTHERSD') {
+    if (trend === 'YÜKSELİŞ') return 'OTHERS.D yükseliyor — piyasa dışı majör altcoinlere güçlü sermaye girişi.';
+    if (trend === 'DÜŞÜŞ') return 'OTHERS.D zayıflıyor — altcoin pazar payı geriliyor.';
+    return 'OTHERS.D yatay — altcoin rotasyonu beklemede.';
+  }
+
+  // DXY
+  if (trend === 'DÜŞÜŞ') return 'DXY zayıflıyor — küresel dolar baskısı azalıyor, kripto için Risk-On desteği.';
+  if (trend === 'YÜKSELİŞ') return 'DXY güçleniyor — güçlü dolar kripto ve riskli varlıklara satış baskısı yaratır.';
+  return 'DXY yatay seyrediyor — makro kur etkisi nötr.';
+}
+
+export function analyzeMacroAsset(
+  key: MacroAssetKey,
+  title: string,
+  subtitle: string,
+  unit: string,
+  candles: Candle[],
+  source: string
+): MacroAssetTechnicals | null {
+  if (!candles || candles.length < 35) return null;
+  const arr = candlesToArrays(candles);
+  const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
+  const ut = calcUTBot(arr.high, arr.low, arr.close, 1.8, 10);
+  const ema21 = calcEMA(arr.close, 21);
+  const ema50 = calcEMA(arr.close, 50);
+  const rsi = calcRSI(arr.close, 14);
+  const bub3 = computeBub3(candles, arr, 3, 6);
+
+  const idx = candles.length - 1;
+  const lastClose = arr.close[idx];
+
+  // Approximate 24h & 7d bar lookback using median bar delta
+  const dt = idx >= 2 ? Math.max(60, arr.time[idx] - arr.time[idx - 1]) : 14400;
+  const bars24h = Math.max(1, Math.min(idx, Math.round(86400 / dt)));
+  const bars7d = Math.max(1, Math.min(idx, Math.round((86400 * 7) / dt)));
+
+  const prev24h = arr.close[Math.max(0, idx - bars24h)];
+  const prev7d = arr.close[Math.max(0, idx - bars7d)];
+  const changePct24h = prev24h > 0 ? Number((((lastClose - prev24h) / prev24h) * 100).toFixed(2)) : 0;
+  const changePct7d = prev7d > 0 ? Number((((lastClose - prev7d) / prev7d) * 100).toFixed(2)) : 0;
+
+  const stDir: 1 | -1 = st.direction[idx] === 1 ? 1 : -1;
+  const utDir: 1 | -1 = ut.direction[idx] === 1 ? 1 : -1;
+  const emaBull = lastClose > ema21[idx] && ema21[idx] >= ema50[idx] * 0.999;
+  const emaBear = lastClose < ema21[idx] && ema21[idx] <= ema50[idx] * 1.001;
+  const emaAligned: 'BOĞA' | 'AYI' | 'NÖTR' = emaBull ? 'BOĞA' : emaBear ? 'AYI' : 'NÖTR';
+
+  const bullVotes =
+    (stDir === 1 ? 1 : -1) +
+    (utDir === 1 ? 1 : -1) +
+    (emaBull ? 1 : emaBear ? -1 : 0) +
+    (changePct7d >= 0.4 ? 1 : changePct7d <= -0.4 ? -1 : 0);
+
+  const trend: 'YÜKSELİŞ' | 'DÜŞÜŞ' | 'YATAY' =
+    bullVotes >= 2 ? 'YÜKSELİŞ' : bullVotes <= -2 ? 'DÜŞÜŞ' : 'YATAY';
+
+  return {
+    key,
+    title,
+    subtitle,
+    unit,
+    source,
+    lastValue: Number(lastClose.toFixed(unit === '%' ? 2 : 2)),
+    changePct24h,
+    changePct7d,
+    trend,
+    supertrendDir: stDir,
+    utBotDir: utDir,
+    emaAligned,
+    rsi: candles.length >= 20 && Number.isFinite(rsi[idx]) ? Number(rsi[idx].toFixed(1)) : null,
+    bub3Value: bub3.currentValue,
+    bub3State: bub3.stateLabel,
+    lastAlertType: bub3.lastAlert?.type ?? null,
+    lastAlertTime: bub3.lastAlert?.time ?? null,
+    signalInterpretation: interpretAssetSignal(key, trend, bub3.currentValue),
+  };
+}
+
+function interpolateCloseAt(candles: Candle[], targetTime: number): number | null {
+  if (!candles || candles.length === 0) return null;
+  if (targetTime <= candles[0].time) return candles[0].close;
+  if (targetTime >= candles[candles.length - 1].time) return candles[candles.length - 1].close;
+  let lo = 0;
+  let hi = candles.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time <= targetTime) lo = mid;
+    else hi = mid;
+  }
+  const c0 = candles[lo];
+  const c1 = candles[hi];
+  const dt = c1.time - c0.time;
+  if (dt <= 0) return c0.close;
+  return c0.close + ((c1.close - c0.close) * (targetTime - c0.time)) / dt;
+}
+
+function calcAlignedCorrelation(
+  a?: Candle[],
+  b?: Candle[],
+  windowDays = 14
+): { r: number; n: number } {
+  if (!a || !b || a.length < 10 || b.length < 6) return { r: 0, n: 0 };
+  const sA = [...a].sort((x, y) => x.time - y.time);
+  const sB = [...b].sort((x, y) => x.time - y.time);
+  const endTs = Math.min(sA[sA.length - 1].time, sB[sB.length - 1].time + 86400);
+  const startTs = endTs - windowDays * 86400;
+  const subA = sA.filter((c) => c.time >= startTs && c.time <= endTs);
+  if (subA.length < 7) return { r: 0, n: 0 };
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 1; i < subA.length; i++) {
+    const curA = subA[i].close;
+    const prevA = subA[i - 1].close;
+    const curB = interpolateCloseAt(sB, subA[i].time);
+    const prevB = interpolateCloseAt(sB, subA[i - 1].time);
+    if (
+      curA <= 0 ||
+      prevA <= 0 ||
+      curB === null ||
+      prevB === null ||
+      curB <= 0 ||
+      prevB <= 0 ||
+      !Number.isFinite(curB) ||
+      !Number.isFinite(prevB)
+    ) {
+      continue;
+    }
+    xs.push(Math.log(curA / prevA));
+    ys.push(Math.log(curB / prevB));
+  }
+  const n = xs.length;
+  if (n < 6) return { r: 0, n };
+  const mx = xs.reduce((p, c) => p + c, 0) / n;
+  const my = ys.reduce((p, c) => p + c, 0) / n;
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    const vx = xs[i] - mx;
+    const vy = ys[i] - my;
+    num += vx * vy;
+    dx += vx * vx;
+    dy += vy * vy;
+  }
+  const den = Math.sqrt(dx * dy);
+  return { r: den > 1e-12 ? Number((num / den).toFixed(2)) : 0, n };
+}
+
+interface HorizonComparisonContext {
+  macro: MacroData | null;
+  macroScore: number;
+  macroTone: MacroIntelligence['marketTone'];
+  assets: Partial<Record<MacroAssetKey, MacroAssetTechnicals>>;
+  scannerRows?: ScannerCoinRow[];
+  onChain?: OnChainWhaleData | null;
+}
+
+function evaluateSingleHorizon(
+  horizon: HorizonTimeframeKey,
+  label: MarketHorizonVerdict['label'],
+  btcCandles: Candle[] | null | undefined,
+  ethCandles: Candle[] | null | undefined,
+  ctx: HorizonComparisonContext
+): MarketHorizonVerdict {
+  const { macro, macroScore, macroTone, assets, scannerRows, onChain } = ctx;
+
+  if (!btcCandles || btcCandles.length < 20) {
+    return {
+      horizon,
+      label,
+      direction: 'YATAY / GEÇİŞ',
+      bias: 'NÖTR',
+      score: 50,
+      confidence: 0,
+      directionScore: 50,
+      isUncalibratedScore: true,
+      stance: 'Veri Bekleniyor',
+      summary: `${label} mum verisi eksik — en az 20 kapanmış mum gereklidir.`,
+      keyLevels: { support: null, pivot: null, resistance: null },
+      rsi: null,
+      trendTag: 'VERİ YOK',
+      consensusLabel: 'Veri Bekleniyor',
+      factors: [],
+    };
+  }
+
+  // Always include the latest live bar (prevents 1M/1W from showing stale prior-period close prices)
+  const workingCandles = btcCandles.map((c) => ({ ...c }));
+  const liveTickerPrice = macro?.btcTicker?.lastPrice;
+  if (liveTickerPrice && Number.isFinite(liveTickerPrice) && liveTickerPrice > 0) {
+    const tail = workingCandles[workingCandles.length - 1];
+    workingCandles[workingCandles.length - 1] = {
+      ...tail,
+      close: liveTickerPrice,
+      high: Math.max(tail.high, liveTickerPrice),
+      low: Math.min(tail.low, liveTickerPrice),
+    };
+  }
+
+  const arr = candlesToArrays(workingCandles);
+  const n = arr.n;
+  const evalIdx = n - 1;
+
+  const ema21 = calcEMA(arr.close, Math.min(21, Math.max(8, n - 2)));
+  const ema50 = calcEMA(arr.close, Math.min(50, Math.max(15, n - 2)));
+  const ema200 = n >= 90 ? calcEMA(arr.close, Math.min(200, n - 3)) : null;
+  const mcGinley = calcMcGinley(arr.close, 14);
+  const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
+  const ut = calcUTBot(arr.high, arr.low, arr.close, 1.8, 10, 3);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
+  const rsi = calcRSI(arr.close, 14);
+  const macd = calcMACD(arr.close, 12, 26, 9);
+  const atr = calcATR(arr.high, arr.low, arr.close, 14);
+  const obv = calcOBV(arr.close, arr.volume);
+  const obvEma = calcEMA(obv, 10);
+  const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
+  const avwap = calcAnchoredSwingVWAP(arr.high, arr.low, arr.close, arr.volume, Math.min(140, n));
+  const comp = computeCompositeReversalOscillator(workingCandles, arr, (macroScore - 50) / 50);
+  const stc = computeSchaffTrendCycle(workingCandles, arr);
+  const qqe = computeQQEMod(workingCandles, arr);
+
+  const lastClose = arr.close[evalIdx];
+  const prevClose = arr.close[Math.max(0, evalIdx - 1)] || lastClose;
+  const barChangePct = prevClose > 0 ? ((lastClose - prevClose) / prevClose) * 100 : 0;
+
+  const stDir = st.direction[evalIdx] === 1 ? 1 : -1;
+  const utDir = ut.direction[evalIdx] === 1 ? 1 : -1;
+  const adxVal = Number((adxRes.adx[evalIdx] || 18).toFixed(1));
+  const diPlus = adxRes.diPlus[evalIdx] || 20;
+  const diMinus = adxRes.diMinus[evalIdx] || 20;
+  const rsiVal = Number((rsi[evalIdx] || 50).toFixed(1));
+  const macdHist = macd.hist[evalIdx] || 0;
+  const macdPrev = macd.hist[Math.max(0, evalIdx - 1)] || 0;
+
+  const factors: HorizonComparisonFactor[] = [];
+  let score = 50;
+
+  // 1. Trend & Moving Averages + ADX/DI (max ±20)
+  let trendScore = 0;
+  trendScore += stDir * 6;
+  trendScore += utDir * 5;
+  trendScore += lastClose > ema21[evalIdx] ? 4 : -4;
+  trendScore += ema21[evalIdx] > ema50[evalIdx] ? 3 : -3;
+  if (ema200) trendScore += lastClose > ema200[evalIdx] ? 3 : -3;
+  trendScore += lastClose > mcGinley[evalIdx] ? 2 : -2;
+  if (adxVal >= 20) {
+    trendScore += diPlus > diMinus ? 3 : -3;
+  }
+  trendScore = Math.max(-20, Math.min(20, trendScore));
+  score += trendScore;
+  factors.push({
+    label: 'Trend (ST·UT·EMA)',
+    vote: trendScore >= 5 ? 'AL' : trendScore <= -5 ? 'SAT' : 'NÖTR',
+    valueText: `ST:${stDir === 1 ? 'AL' : 'SAT'} · UT:${utDir === 1 ? 'AL' : 'SAT'} · ADX ${adxVal.toFixed(0)}`,
+  });
+
+  // 2. Multi-Oscillator Momentum: STC + QQE Mod + MACD + RSI + Composite (max ±16)
+  let momScore = 0;
+  if (macdHist > 0 && macdHist >= macdPrev) momScore += 4;
+  else if (macdHist < 0 && macdHist <= macdPrev) momScore -= 4;
+  else if (macdHist > macdPrev) momScore += 1.5;
+  else if (macdHist < macdPrev) momScore -= 1.5;
+
+  if (rsiVal >= 54 && rsiVal <= 74) momScore += 3;
+  else if (rsiVal <= 46 && rsiVal >= 26) momScore -= 3;
+  else if (rsiVal < 26) momScore -= 2; // Strong downtrend pressure unless reversal confirmed
+
+  if (stc.currentStc >= 55 || stc.lastSignal?.type === 'STC AL') momScore += 3.5;
+  else if (stc.currentStc <= 45 || stc.lastSignal?.type === 'STC SAT') momScore -= 3.5;
+
+  if (qqe.currentHist > 1.5) momScore += 3;
+  else if (qqe.currentHist < -1.5) momScore -= 3;
+
+  const compVal = comp.currentComposite;
+  const compSig = comp.lastSignal && comp.lastSignal.barsAgo <= 2 ? comp.lastSignal.type : null;
+  if (compSig === 'DİP AL' || compVal > comp.currentSignalLine + 4) momScore += 3;
+  else if (compSig === 'TEPE SAT' || compVal < comp.currentSignalLine - 4) momScore -= 3;
+
+  momScore = Math.max(-16, Math.min(16, Math.round(momScore)));
+  score += momScore;
+  factors.push({
+    label: 'Momentum (STC·QQE)',
+    vote: momScore >= 4 ? 'AL' : momScore <= -4 ? 'SAT' : 'NÖTR',
+    valueText: `STC ${stc.currentStc.toFixed(0)} · QQE ${qqe.currentHist >= 0 ? '+' : ''}${qqe.currentHist.toFixed(1)} · RSI ${rsiVal.toFixed(0)}`,
+  });
+
+  // 3. Volume, Institutional Cost (Oto Swing AVWAP) & Money Flow (CMF + OBV) (max ±11)
+  let flowScore = 0;
+  const aboveHighAvwap = avwap.currentHigh > 0 && lastClose > avwap.currentHigh;
+  const belowLowAvwap = avwap.currentLow > 0 && lastClose < avwap.currentLow;
+  if (aboveHighAvwap) flowScore += 4;
+  else if (belowLowAvwap) flowScore -= 4;
+  else if (avwap.currentLow > 0 && lastClose > avwap.currentLow) flowScore += 1.5;
+  else flowScore -= 1.5;
+
+  const cmfVal = cmf[evalIdx] || 0;
+  if (cmfVal >= 0.06) flowScore += 4;
+  else if (cmfVal <= -0.06) flowScore -= 4;
+
+  const obvUp = obv[evalIdx] > obvEma[evalIdx];
+  flowScore += obvUp ? 3 : -3;
+
+  flowScore = Math.max(-11, Math.min(11, Math.round(flowScore)));
+  score += flowScore;
+  const avwapPos = aboveHighAvwap ? 'Tepe AVWAP Üstü' : belowLowAvwap ? 'Dip AVWAP Altı' : 'AVWAP Kanalı';
+  factors.push({
+    label: 'Hacim & AVWAP',
+    vote: flowScore >= 3 ? 'AL' : flowScore <= -3 ? 'SAT' : 'NÖTR',
+    valueText: `${avwapPos} · CMF ${cmfVal >= 0 ? '+' : ''}${cmfVal.toFixed(2)}`,
+  });
+
+  // 4. Cross-Asset Confirmation: ETH + Altcoin Basket (OTHERS.D) (max ±7)
+  let ethBasketScore = 0;
+  let ethLabel = 'ETH Nötr';
+  if (ethCandles && ethCandles.length >= 25) {
+    const eArr = candlesToArrays(ethCandles);
+    const eIdx = eArr.n - 1;
+    const eEma21 = calcEMA(eArr.close, 21);
+    const eSt = calcSupertrend(eArr.high, eArr.low, eArr.close, 10, 3);
+    const ethBull = eArr.close[eIdx] > eEma21[eIdx] && eSt.direction[eIdx] === 1;
+    const ethBear = eArr.close[eIdx] < eEma21[eIdx] && eSt.direction[eIdx] === -1;
+    if (ethBull) {
+      ethBasketScore += 5;
+      ethLabel = 'ETH AL';
+    } else if (ethBear) {
+      ethBasketScore -= 5;
+      ethLabel = 'ETH SAT';
+    }
+  } else if (macro?.ethTicker) {
+    const ep = macro.ethTicker.priceChangePercent;
+    if (ep >= 1.5) {
+      ethBasketScore += 3;
+      ethLabel = `ETH +${ep.toFixed(1)}%`;
+    } else if (ep <= -1.5) {
+      ethBasketScore -= 3;
+      ethLabel = `ETH ${ep.toFixed(1)}%`;
+    }
+  }
+  const othersTrend = assets.OTHERSD?.trend;
+  if (othersTrend === 'YÜKSELİŞ') ethBasketScore += 2;
+  else if (othersTrend === 'DÜŞÜŞ') ethBasketScore -= 2;
+
+  ethBasketScore = Math.max(-7, Math.min(7, ethBasketScore));
+  score += ethBasketScore;
+  factors.push({
+    label: 'ETH & Sepet',
+    vote: ethBasketScore >= 2 ? 'AL' : ethBasketScore <= -2 ? 'SAT' : 'NÖTR',
+    valueText: `${ethLabel}${othersTrend ? ` · OTHERS ${othersTrend === 'YÜKSELİŞ' ? '↑' : othersTrend === 'DÜŞÜŞ' ? '↓' : '→'}` : ''}`,
+  });
+
+  // 5. Derivatives Pressure: Funding Rate, OI 24h Delta, Taker Ratio, L/S (max ±7)
+  let derivScore = 0;
+  const oiDelta = macro?.btcOpenInterestDeltaPct ?? null;
+  const taker = macro?.btcTakerRatio ?? null;
+  const funding = macro?.btcFunding ?? null;
+  const lsRatio = macro?.btcLongShort ?? null;
+
+  if (taker !== null) {
+    if (taker >= 1.06) derivScore += 3;
+    else if (taker <= 0.94) derivScore -= 3;
+  }
+  if (oiDelta !== null) {
+    if (oiDelta >= 1.5 && barChangePct > 0.3) derivScore += 2.5;
+    else if (oiDelta >= 1.5 && barChangePct < -0.3) derivScore -= 2.5;
+    else if (oiDelta <= -2.0 && barChangePct < 0) derivScore -= 1.5;
+  }
+  if (funding !== null) {
+    if (funding < -0.0001 && barChangePct < -1) derivScore -= 1.5;
+    else if (funding > 0.00035 && lsRatio !== null && lsRatio > 2.2) derivScore -= 2; // Crowded longs
+  }
+  derivScore = Math.max(-7, Math.min(7, Math.round(derivScore)));
+  score += derivScore;
+  factors.push({
+    label: 'Türev (OI·Taker)',
+    vote: derivScore >= 2 ? 'AL' : derivScore <= -2 ? 'SAT' : 'NÖTR',
+    valueText: `OI ${oiDelta !== null ? `${oiDelta >= 0 ? '+' : ''}${oiDelta.toFixed(1)}%` : '—'} · Taker ${taker !== null ? taker.toFixed(2) : '—'}`,
+  });
+
+  // 6. Macro Liquidity & Sentiment: USDT.D, DXY, BTC.D, Fear & Greed (max ±8)
+  let liqScore = 0;
+  const usdtTrend = assets.USDTD?.trend;
+  const dxyTrend = assets.DXY?.trend;
+  if (usdtTrend === 'DÜŞÜŞ') liqScore += 3.5;
+  else if (usdtTrend === 'YÜKSELİŞ') liqScore -= 3.5;
+  if (dxyTrend === 'DÜŞÜŞ') liqScore += 2.5;
+  else if (dxyTrend === 'YÜKSELİŞ') liqScore -= 2.5;
+  liqScore += Math.max(-3, Math.min(3, Math.round((macroScore - 50) * 0.08)));
+  liqScore = Math.max(-8, Math.min(8, Math.round(liqScore)));
+  score += liqScore;
+  factors.push({
+    label: 'Likidite (USDT.D·DXY)',
+    vote: liqScore >= 2 ? 'AL' : liqScore <= -2 ? 'SAT' : 'NÖTR',
+    valueText: `Makro ${macroScore}/100${macro?.fearGreedValue !== null && macro?.fearGreedValue !== undefined ? ` · F&G ${macro.fearGreedValue}` : ''}`,
+  });
+
+  // 7. Scanner Breadth (1D/1W) + On-Chain / Whale Cycle Layer (1D/1W/1M) (max ±9)
+  let chainBreadthScore = 0;
+  let breadthNote = '';
+  const factorParts: string[] = [];
+
+  if (horizon !== '1M' && scannerRows && scannerRows.length >= 15) {
+    const buys = scannerRows.filter((r) => r.primaryScore >= 58).length;
+    const sells = scannerRows.filter((r) => r.primaryScore <= 42).length;
+    const htfBull = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore >= 56).length;
+    const htfBear = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore <= 44).length;
+    const netPct = ((buys - sells) / scannerRows.length) * 100;
+    if (netPct >= 14) chainBreadthScore += 4.5;
+    else if (netPct <= -14) chainBreadthScore -= 4.5;
+    else if (netPct >= 6) chainBreadthScore += 2;
+    else if (netPct <= -6) chainBreadthScore -= 2;
+
+    if (htfBull > htfBear + 8) chainBreadthScore += 1.5;
+    else if (htfBear > htfBull + 8) chainBreadthScore -= 1.5;
+
+    breadthNote = ` · Tarayıcı: ${buys} AL / ${sells} SAT`;
+    factorParts.push(`${buys}A/${sells}S`);
+  }
+
+  if (onChain) {
+    if (onChain.realizedPrice && onChain.realizedPrice > 0) {
+      if (lastClose > onChain.realizedPrice * 1.03) {
+        chainBreadthScore += horizon === '1M' ? 3.5 : 1.5;
+        factorParts.push('RP Üstü');
+      } else if (lastClose < onChain.realizedPrice * 0.98) {
+        chainBreadthScore -= horizon === '1M' ? 3.5 : 1.5;
+        factorParts.push('RP Altı');
+      }
+    }
+    if (onChain.sopr !== undefined) {
+      if (onChain.sopr >= 1.02) chainBreadthScore += 1.5;
+      else if (onChain.sopr <= 0.98) chainBreadthScore -= 2;
+      factorParts.push(`SOPR ${onChain.sopr.toFixed(2)}`);
+    }
+    if (onChain.whaleNetflowBias === 'BİRİKİM') {
+      chainBreadthScore += 2;
+      factorParts.push('Balina +');
+    } else if (onChain.whaleNetflowBias === 'DAĞITIM') {
+      chainBreadthScore -= 2;
+      factorParts.push('Balina -');
+    }
+  }
+  if (horizon === '1M' && macro?.fearGreed30dTrend !== null && macro?.fearGreed30dTrend !== undefined) {
+    if (macro.fearGreed30dTrend >= 12) chainBreadthScore += 2;
+    else if (macro.fearGreed30dTrend <= -12) chainBreadthScore -= 2;
+    factorParts.push(`F&G 30g ${macro.fearGreed30dTrend >= 0 ? '+' : ''}${macro.fearGreed30dTrend}`);
+  }
+
+  chainBreadthScore = Math.max(-9, Math.min(9, Math.round(chainBreadthScore)));
+  score += chainBreadthScore;
+  factors.push({
+    label: horizon === '1M' ? 'On-Chain & Döngü' : 'Tarayıcı & On-Chain',
+    vote: chainBreadthScore >= 2 ? 'AL' : chainBreadthScore <= -2 ? 'SAT' : 'NÖTR',
+    valueText: factorParts.length > 0 ? factorParts.slice(0, 2).join(' · ') : 'Nötr',
+  });
+
+  score = Math.round(Math.max(4, Math.min(96, score)));
+
+  // Key S/R + AutoFib geometry levels
+  const geo = computeAutoChartGeometry(
+    workingCandles,
+    horizon === '1M' ? '1w' : horizon,
+    null
+  );
+  const supportZone = geo?.srZones.find((z) => z.kind === 'SUPPORT');
+  const resZone = geo?.srZones.find((z) => z.kind === 'RESISTANCE');
+  const support = supportZone?.mid ?? geo?.s1Price ?? Math.round(lastClose - (atr[evalIdx] || lastClose * 0.03) * 1.5);
+  const resistance = resZone?.mid ?? geo?.r1Price ?? Math.round(lastClose + (atr[evalIdx] || lastClose * 0.03) * 1.5);
+  const pivot = geo?.pivotPrice ?? Math.round((support + resistance) * 0.5);
+
+  const direction: MarketHorizonDirection =
+    score >= 70
+      ? 'GÜÇLÜ YUKARI EĞİLİM'
+      : score >= 57
+      ? 'YÜKSELİŞ'
+      : score <= 30
+      ? 'GÜÇLÜ AŞAĞI EĞİLİM'
+      : score <= 43
+      ? 'DÜŞÜŞ'
+      : 'YATAY / GEÇİŞ';
+
+  const bias: MarketHorizonVerdict['bias'] =
+    score >= 57 ? 'AL' : score <= 43 ? 'SAT' : 'NÖTR';
+
+  const bullFactors = factors.filter((f) => f.vote === 'AL').length;
+  const bearFactors = factors.filter((f) => f.vote === 'SAT').length;
+  const dominantFactors = Math.max(bullFactors, bearFactors);
+  const consensusLabel =
+    bullFactors > bearFactors
+      ? `${bullFactors}/${factors.length} Boğa Uyumu`
+      : bearFactors > bullFactors
+      ? `${bearFactors}/${factors.length} Ayı Uyumu`
+      : `${bullFactors} Boğa · ${bearFactors} Ayı`;
+
+  const confidence = Math.round(
+    Math.max(
+      48,
+      Math.min(97, 50 + Math.abs(score - 50) * 0.78 + (dominantFactors >= 5 ? 9 : dominantFactors >= 4 ? 5 : 0))
+    )
+  );
+
+  const stance =
+    direction === 'GÜÇLÜ YUKARI EĞİLİM'
+      ? 'Ana Trend Long Odaklı'
+      : direction === 'YÜKSELİŞ'
+      ? 'Pozitif Eğilim · Geri Çekilme AL'
+      : direction === 'GÜÇLÜ AŞAĞI EĞİLİM'
+      ? 'Güçlü Ayı · Defansif / Short'
+      : direction === 'DÜŞÜŞ'
+      ? 'Satış Baskısı · Tepki Short'
+      : 'Kararsız Bant · Seçici İşlem';
+
+  const trendTag = `ST:${stDir === 1 ? 'AL' : 'SAT'} · STC:${stc.currentStc.toFixed(0)} · ${macroTone}`;
+  const inGolden = Boolean(
+    geo?.fib && lastClose >= geo.fib.goldenZoneBottom * 0.996 && lastClose <= geo.fib.goldenZoneTop * 1.004
+  );
+  const fibPart = geo?.fib?.nearestLevel
+    ? ` · AutoFib %${Math.round(geo.fib.nearestLevel.ratio * 100)} (${
+        inGolden ? 'Altın Bölge' : geo.fib.direction === 'RETRACE_DOWN' ? 'Boğa Bacağı' : 'Ayı Bacağı'
+      })`
+    : '';
+  const summary = `${label} yapıda BTC $${Math.round(lastClose).toLocaleString('en-US')} (${
+    barChangePct >= 0 ? '+' : ''
+  }${barChangePct.toFixed(1)}%) · EMA21 ${lastClose > ema21[evalIdx] ? 'üstünde' : 'altında'} · ${avwapPos} · STC ${stc.currentStc.toFixed(
+    0
+  )}${fibPart}${breadthNote}.`;
+
+  return {
+    horizon,
+    label,
+    direction,
+    bias,
+    score,
+    confidence,
+    directionScore: score,
+    isUncalibratedScore: true,
+    stance,
+    summary,
+    keyLevels: {
+      support: Number(support.toFixed(2)),
+      pivot: Number(pivot.toFixed(2)),
+      resistance: Number(resistance.toFixed(2)),
+    },
+    rsi: rsiVal,
+    trendTag,
+    consensusLabel,
+    factors,
+  };
+}
+
+export function computeMarketHorizonDiagnosis(
+  macroScore: number,
+  marketTone: MacroIntelligence['marketTone'],
+  series: MacroMarketSeriesBundle | null,
+  assets: Partial<Record<MacroAssetKey, MacroAssetTechnicals>>,
+  macro: MacroData | null,
+  horizonCandles?: MarketHorizonCandlesBundle | null,
+  scannerRows?: ScannerCoinRow[],
+  onChain?: OnChainWhaleData | null
+): MarketHorizonDiagnosis {
+  const ctx: HorizonComparisonContext = {
+    macro,
+    macroScore,
+    macroTone: marketTone,
+    assets,
+    scannerRows,
+    onChain,
+  };
+
+  const daily = evaluateSingleHorizon(
+    '1d',
+    'GÜNLÜK (1D)',
+    horizonCandles?.btc1d ?? series?.btc?.candles,
+    horizonCandles?.eth1d,
+    ctx
+  );
+  const weekly = evaluateSingleHorizon(
+    '1w',
+    'HAFTALIK (1W)',
+    horizonCandles?.btc1w,
+    horizonCandles?.eth1w,
+    ctx
+  );
+  const monthly = evaluateSingleHorizon(
+    '1M',
+    'AYLIK (1M)',
+    horizonCandles?.btc1M ?? horizonCandles?.btc1w,
+    null,
+    ctx
+  );
+
+  const bulls = [daily, weekly, monthly].filter((v) => v.bias === 'AL').length;
+  const bears = [daily, weekly, monthly].filter((v) => v.bias === 'SAT').length;
+
+  let alignmentTitle = 'Çoklu Zaman Karışık (Seçici Piyasa)';
+  let actionDirective =
+    'Günlük, haftalık ve aylık yapılar farklı fazda — yalnızca yüksek onaylı (≥82%) ve AutoFib destek/direnç hizalı kurulumlara odaklanın.';
+
+  if (bulls === 3) {
+    alignmentTitle = 'Tam Boğa Konsensüsü (1D · 1W · 1M YUKARI)';
+    actionDirective =
+      'Günlük, haftalık ve aylık trendler aynı anda AL yönünde hizalı — geri çekilmelerde LONG ağırlığı artırılabilir, SHORT işlemler sınırlandırılmalı.';
+  } else if (bears === 3) {
+    alignmentTitle = 'Tam Ayı Konsensüsü (1D · 1W · 1M AŞAĞI)';
+    actionDirective =
+      'Tüm ana zaman dilimlerinde düşüş yapısı hakim — sermaye koruması ve direnç/AutoFib tepkilerinde SHORT kurulumları öncelikli.';
+  } else if (weekly.bias === 'AL' && monthly.bias === 'AL' && daily.bias === 'SAT') {
+    alignmentTitle = 'Ana Boğa İçinde Günlük Düzeltme (1W/1M↑ · 1D↓)';
+    actionDirective =
+      'Haftalık ve aylık yön yukarı, günlükte düzeltme yaşanıyor — destek / AutoFib 0.50–0.618 altın bölgesinde Bileşik DİP AL teyidi beklenmeli.';
+  } else if (weekly.bias === 'SAT' && monthly.bias === 'SAT' && daily.bias === 'AL') {
+    alignmentTitle = 'Ana Ayı İçinde Günlük Tepki (1W/1M↓ · 1D↑)';
+    actionDirective =
+      'Günlük tepki yükselişi haftalık/aylık ana düşüşe karşı çalışıyor — direnç bölgelerinde kâr realizasyonu ve TEPE SAT sinyali takip edilmeli.';
+  } else if (daily.bias === 'AL' && (weekly.bias === 'AL' || monthly.bias === 'AL')) {
+    alignmentTitle = 'Pozitif Çoklu Zaman Uyumu (1D + HTF AL)';
+    actionDirective =
+      'Günlük momentum üst zaman dilimiyle uyumlu — kırılım ve geri çekilme AL sinyalleri makro destekle önceliklendirilir.';
+  } else if (daily.bias === 'SAT' && (weekly.bias === 'SAT' || monthly.bias === 'SAT')) {
+    alignmentTitle = 'Negatif Çoklu Zaman Baskısı (1D + HTF SAT)';
+    actionDirective =
+      'Günlük ve üst zaman dilimi satış baskısında — kaldıraç düşürülmeli, yalnızca güçlü tepki SAT sinyalleri izlenmeli.';
+  }
+
+  return {
+    daily,
+    weekly,
+    monthly,
+    alignmentTitle,
+    actionDirective,
+    dataSourcesCount: 7,
+    updatedAt: Date.now(),
+  };
+}
+
+export function analyzeMacroRegime(
+  macro: MacroData | null,
+  series: MacroMarketSeriesBundle | null,
+  horizonCandles?: MarketHorizonCandlesBundle | null,
+  scannerRows?: ScannerCoinRow[],
+  onChain?: OnChainWhaleData | null
+): MacroIntelligence {
+  const assets: Partial<Record<MacroAssetKey, MacroAssetTechnicals>> = {};
+
+  if (series?.btcdom) {
+    const a = analyzeMacroAsset(
+      'BTCDOM',
+      'BTCDOM Endeksi (Vadeli)',
+      'BTCDOMUSDT Vadeli Endeks · Spot % için BTC.D · 4H',
+      '',
+      series.btcdom.candles,
+      series.btcdom.source
+    );
+    if (a) assets.BTCDOM = a;
+  }
+
+  if (series?.btc) {
+    const a = analyzeMacroAsset(
+      'BTC',
+      'BTC/USDT (Piyasa Lideri)',
+      'BTCUSDT · 4H · Supertrend + UT Bot + EMA21/50',
+      '$',
+      series.btc.candles,
+      series.btc.source
+    );
+    if (a) assets.BTC = a;
+  }
+
+  if (series?.usdtd) {
+    const a = analyzeMacroAsset(
+      'USDTD',
+      'USDT.D (Stablecoin Payı)',
+      'Stablecoin / Toplam Piyasa Değeri (%)',
+      '%',
+      series.usdtd.candles,
+      series.usdtd.source
+    );
+    if (a) assets.USDTD = a;
+  }
+
+  if (series?.othersd) {
+    const a = analyzeMacroAsset(
+      'OTHERSD',
+      'OTHERS.D (Altcoin Payı)',
+      'Majör Altcoin Rotasyon Endeksi (%)',
+      '%',
+      series.othersd.candles,
+      series.othersd.source
+    );
+    if (a) assets.OTHERSD = a;
+  }
+
+  if (series?.dxy) {
+    const a = analyzeMacroAsset(
+      'DXY',
+      'DXY (ABD Dolar Endeksi)',
+      'DX-Y.NYB · Küresel Likidite Göstergesi',
+      '',
+      series.dxy.candles,
+      series.dxy.source
+    );
+    if (a) assets.DXY = a;
+  }
+
+  const btcdomTrend = assets.BTCDOM?.trend ?? 'YATAY';
+  const btcTrend = assets.BTC?.trend ?? (macro?.btcTicker && macro.btcTicker.priceChangePercent >= 1.5 ? 'YÜKSELİŞ' : macro?.btcTicker && macro.btcTicker.priceChangePercent <= -1.5 ? 'DÜŞÜŞ' : 'YATAY');
+  const usdtdTrend = assets.USDTD?.trend ?? 'YATAY';
+  const othersTrend = assets.OTHERSD?.trend ?? 'YATAY';
+  const dxyTrend = assets.DXY?.trend ?? 'YATAY';
+
+  // Aligned temporal log-return correlations (14d window)
+  const corrResBtcUsdtD = calcAlignedCorrelation(series?.btc?.candles, series?.usdtd?.candles, 14);
+  const corrResBtcDomUsdtD = calcAlignedCorrelation(series?.btcdom?.candles, series?.usdtd?.candles, 14);
+  const corrResOthersBtcDom = calcAlignedCorrelation(series?.othersd?.candles, series?.btcdom?.candles, 14);
+  const corrResBtcDxy = calcAlignedCorrelation(series?.btc?.candles, series?.dxy?.candles, 14);
+  const corrBtcUsdtD = corrResBtcUsdtD.r;
+  const corrBtcDomUsdtD = corrResBtcDomUsdtD.r;
+  const corrOthersBtcDom = corrResOthersBtcDom.r;
+  const corrBtcDxy = corrResBtcDxy.r;
+
+  let altBuyBoost = 0;
+  let altSellBoost = 0;
+  let btcBuyBoost = 0;
+  let btcSellBoost = 0;
+  let macroScore = 50;
+
+  let regimeCode: MacroRegimeCode = 'MIXED';
+  let regimeTitle = 'Karışık Makro Rotasyon';
+  let marketTone: MacroIntelligence['marketTone'] = 'NÖTR';
+  let commentaryHeadline = 'Makro varlıklarda net yönlü konsensüs bekleniyor.';
+
+  // Core Cross-Asset Matrix Rules
+  if (btcdomTrend === 'DÜŞÜŞ' && btcTrend === 'YÜKSELİŞ') {
+    regimeCode = 'ALTCOIN_RALLY';
+    regimeTitle = 'Altcoin Ralli Penceresi (BTC↑ + BTC.D↓)';
+    marketTone = 'ALTCOİN ROTASYONU';
+    altBuyBoost += 11;
+    btcBuyBoost += 7;
+    altSellBoost -= 8;
+    macroScore += 22;
+    commentaryHeadline =
+      'BTC yükselirken BTC Dominansı düşüyor — Altcoinlerde en güçlü AL sinyalleri için ideal ortam.';
+  } else if (btcTrend === 'YÜKSELİŞ' && btcdomTrend === 'YÜKSELİŞ') {
+    regimeCode = 'BTC_LED_BULL';
+    regimeTitle = 'BTC Liderliğinde Yükseliş (BTC↑ + BTC.D↑)';
+    marketTone = 'BTC LİDERLİĞİ';
+    btcBuyBoost += 9;
+    altBuyBoost += 2;
+    macroScore += 14;
+    commentaryHeadline =
+      'BTC güçlü yükselirken dominansı da çekiyor — BTC AL sinyalleri öncelikli, altcoinlerde seçici olunmalı.';
+  } else if (btcdomTrend === 'DÜŞÜŞ' && btcTrend === 'YATAY') {
+    regimeCode = 'ROTATION_BUILDUP';
+    regimeTitle = 'Altcoin Birikim Rotasyonu (BTC Yatay + BTC.D↓)';
+    marketTone = 'ALTCOİN ROTASYONU';
+    altBuyBoost += 7;
+    altSellBoost -= 4;
+    macroScore += 10;
+    commentaryHeadline =
+      'BTC yatay tutunurken BTC.D gevşiyor — güçlü teknik yapıya sahip altcoinlerde AL fırsatları artıyor.';
+  } else if (btcTrend === 'DÜŞÜŞ' && btcdomTrend === 'YÜKSELİŞ') {
+    regimeCode = 'FLIGHT_TO_SAFETY';
+    regimeTitle = 'Altcoinlerden Kaçış (BTC↓ + BTC.D↑)';
+    marketTone = 'RİSK-OFF';
+    altSellBoost += 11;
+    altBuyBoost -= 12;
+    btcSellBoost += 7;
+    btcBuyBoost -= 8;
+    macroScore -= 22;
+    commentaryHeadline =
+      'BTC zayıflarken BTC.D yükseliyor — altcoinlerde sermaye çıkışı hızlanıyor, AL sinyalleri kısıtlanmalı.';
+  } else if (btcTrend === 'DÜŞÜŞ') {
+    regimeCode = 'RISK_OFF';
+    regimeTitle = 'Piyasa Satış Baskısı (BTC↓)';
+    marketTone = 'RİSK-OFF';
+    altSellBoost += 8;
+    btcSellBoost += 8;
+    altBuyBoost -= 9;
+    btcBuyBoost -= 8;
+    macroScore -= 16;
+    commentaryHeadline =
+      'BTC düşüş trendinde — genel kripto piyasasında risk-off baskısı hakim, SAT sinyalleri öne çıkıyor.';
+  }
+
+  // USDT.D confirmation (inverse to crypto liquidity)
+  if (usdtdTrend === 'DÜŞÜŞ') {
+    altBuyBoost += 4;
+    btcBuyBoost += 4;
+    altSellBoost -= 3;
+    macroScore += 9;
+  } else if (usdtdTrend === 'YÜKSELİŞ') {
+    altSellBoost += 5;
+    btcSellBoost += 5;
+    altBuyBoost -= 6;
+    btcBuyBoost -= 5;
+    macroScore -= 11;
+    if (regimeCode === 'MIXED') {
+      regimeCode = 'RISK_OFF';
+      regimeTitle = 'Stablecoin’e Kaçış (USDT.D↑)';
+      marketTone = 'RİSK-OFF';
+      commentaryHeadline = 'USDT.D yükseliyor — piyasadan nakde çıkış var, AL sinyallerinde temkinli olun.';
+    }
+  }
+
+  // OTHERS.D confirmation (altcoin breadth)
+  if (othersTrend === 'YÜKSELİŞ') {
+    altBuyBoost += 4;
+    altSellBoost -= 3;
+    macroScore += 7;
+  } else if (othersTrend === 'DÜŞÜŞ') {
+    altSellBoost += 3;
+    altBuyBoost -= 4;
+    macroScore -= 6;
+  }
+
+  // DXY confirmation (inverse to global liquidity)
+  if (dxyTrend === 'DÜŞÜŞ') {
+    altBuyBoost += 3;
+    btcBuyBoost += 3;
+    macroScore += 6;
+    if (marketTone === 'NÖTR') marketTone = 'RİSK-ON';
+  } else if (dxyTrend === 'YÜKSELİŞ') {
+    altSellBoost += 4;
+    btcSellBoost += 4;
+    altBuyBoost -= 4;
+    btcBuyBoost -= 4;
+    macroScore -= 7;
+  }
+
+  // Temporal Lead-Lag Divergence Steering (BTC.D vs OTHERS.D / USDT.D)
+  let leadLagNote = 'BTC.D, USDT.D ve OTHERS.D zamansal korelasyonu dengeli seyrediyor.';
+  if (corrBtcUsdtD <= -0.55 && usdtdTrend === 'YÜKSELİŞ') {
+    leadLagNote = `Kuvvetli ters likidite bağı (BTC↔USDT.D r=${corrBtcUsdtD}): USDT.D artışı BTC ve altcoinlerde satış dalgasını tetikliyor.`;
+    altSellBoost += 2;
+    btcSellBoost += 2;
+    macroScore -= 4;
+  } else if (corrOthersBtcDom <= -0.45 && btcdomTrend === 'DÜŞÜŞ' && othersTrend === 'YÜKSELİŞ') {
+    leadLagNote = `Net altcoin rotasyonu (OTHERS.D↔BTC.D r=${corrOthersBtcDom}): BTC.D gevşerken sermaye doğrudan altcoinlere kayıyor.`;
+    altBuyBoost += 3;
+    macroScore += 4;
+  } else if (corrBtcDxy <= -0.45 && dxyTrend === 'YÜKSELİŞ') {
+    leadLagNote = `Küresel dolar sıkılaşması (BTC↔DXY r=${corrBtcDxy}): DXY yükselişi kripto risk iştahını baskılıyor.`;
+    btcBuyBoost -= 2;
+    altBuyBoost -= 2;
+  } else if (assets.BTCDOM?.bub3Value !== undefined && assets.BTCDOM.bub3Value >= 32 && assets.USDTD?.trend !== 'YÜKSELİŞ') {
+    leadLagNote = 'BTC.D aşırı alım tepe bölgesine yaklaşıyor — kısa süre içinde altcoin rotasyonu başlayabilir.';
+  }
+
+  // Fear & Greed context nudge
+  if (macro?.fearGreedValue !== null && macro?.fearGreedValue !== undefined) {
+    if (macro.fearGreedValue <= 24) {
+      macroScore += usdtdTrend === 'DÜŞÜŞ' ? 4 : -2;
+    } else if (macro.fearGreedValue >= 78 && dxyTrend === 'YÜKSELİŞ') {
+      macroScore -= 4;
+    }
+  }
+
+  macroScore = Math.round(Math.max(0, Math.min(100, macroScore)));
+  altBuyBoost = Math.round(Math.max(-18, Math.min(16, altBuyBoost)));
+  altSellBoost = Math.round(Math.max(-14, Math.min(16, altSellBoost)));
+  btcBuyBoost = Math.round(Math.max(-14, Math.min(14, btcBuyBoost)));
+  btcSellBoost = Math.round(Math.max(-14, Math.min(14, btcSellBoost)));
+
+  const bullets: string[] = [];
+  if (assets.BTCDOM) {
+    bullets.push(
+      `BTC.D (${assets.BTCDOM.lastValue}): ${assets.BTCDOM.trend} · ST:${assets.BTCDOM.supertrendDir === 1 ? 'AL' : 'SAT'} · UT:${assets.BTCDOM.utBotDir === 1 ? 'AL' : 'SAT'} · BUB3 ${assets.BTCDOM.bub3Value}`
+    );
+  }
+  if (assets.BTC) {
+    bullets.push(
+      `BTC (${assets.BTC.trend}): $${assets.BTC.lastValue.toLocaleString('en-US')} · 7g ${assets.BTC.changePct7d >= 0 ? '+' : ''}${assets.BTC.changePct7d}% · RSI ${assets.BTC.rsi !== null ? assets.BTC.rsi : 'VERİ YOK'}`
+    );
+  }
+  if (assets.USDTD) {
+    bullets.push(
+      `USDT.D (${assets.USDTD.trend}): %${assets.USDTD.lastValue.toFixed(2)} · 7g ${assets.USDTD.changePct7d >= 0 ? '+' : ''}${assets.USDTD.changePct7d}% (${assets.USDTD.trend === 'DÜŞÜŞ' ? 'Nakit piyasaya giriyor' : assets.USDTD.trend === 'YÜKSELİŞ' ? 'Nakde kaçış' : 'Dengeli'})`
+    );
+  }
+  if (assets.OTHERSD) {
+    bullets.push(
+      `OTHERS.D (${assets.OTHERSD.trend}): %${assets.OTHERSD.lastValue.toFixed(2)} · 7g ${assets.OTHERSD.changePct7d >= 0 ? '+' : ''}${assets.OTHERSD.changePct7d}%`
+    );
+  }
+  if (assets.DXY) {
+    bullets.push(
+      `DXY (${assets.DXY.trend}): ${assets.DXY.lastValue.toFixed(2)} · 7g ${assets.DXY.changePct7d >= 0 ? '+' : ''}${assets.DXY.changePct7d}% (${assets.DXY.trend === 'DÜŞÜŞ' ? 'Risk-On' : assets.DXY.trend === 'YÜKSELİŞ' ? 'Dolar Baskısı' : 'Nötr'})`
+    );
+  }
+
+  const btcEffectNote =
+    btcBuyBoost >= 5
+      ? `BTC AL Sinyalleri Güçlendirildi (+${btcBuyBoost} çarpan): BTC trendi, USDT.D ve DXY uyumu pozitif.`
+      : btcSellBoost >= 5
+      ? `BTC SAT Sinyalleri Güçlendirildi (+${btcSellBoost} çarpan): Makro dolar/stablecoin baskısı yükselişte.`
+      : 'BTC sinyalleri nötr makro ağırlık ile teknik teyide göre filtreleniyor.';
+
+  const altcoinEffectNote =
+    altBuyBoost >= 8
+      ? `Altcoin AL Sinyalleri Güçlendirildi (+${altBuyBoost}): BTC.D düşüşü + BTC/OTHERS.D desteği altcoin kırılımlarını kuvvetlendiriyor.`
+      : altSellBoost >= 8
+      ? `Altcoin SAT Sinyalleri Güçlendirildi (+${altSellBoost}): BTC.D/USDT.D yükselişi altcoinlerde likidite çekilmesine işaret ediyor.`
+      : altBuyBoost <= -6
+      ? `Altcoin AL Sinyalleri Kısıtlandı (${altBuyBoost}): Makro rüzgar ters, yalnızca yüksek onaylı setup izlenmeli.`
+      : 'Altcoinlerde seçici makro filtre devrede — sektör ve göreli güç (RS vs BTC) belirleyici.';
+
+  const corrSummaryText = `14g Log-Getiri Korelasyonları: BTC↔USDT.D r=${corrBtcUsdtD >= 0 ? '+' : ''}${corrBtcUsdtD} (n=${corrResBtcUsdtD.n}) · BTCDOM↔USDT.D r=${corrBtcDomUsdtD >= 0 ? '+' : ''}${corrBtcDomUsdtD} (n=${corrResBtcDomUsdtD.n}) · OTHERS.D↔BTCDOM r=${corrOthersBtcDom >= 0 ? '+' : ''}${corrOthersBtcDom} (n=${corrResOthersBtcDom.n}) · BTC↔DXY r=${corrBtcDxy >= 0 ? '+' : ''}${corrBtcDxy} (n=${corrResBtcDxy.n})`;
+  const commentarySummary = `${regimeTitle} · Makro Risk İştah Skoru ${macroScore}/100. ${altcoinEffectNote}`;
+
+  // Liquidity Pulse (-100..+100): combines USDT.D inverse flow + DXY inverse pressure + BTC impulse
+  let liqRaw = 0;
+  if (usdtdTrend === 'DÜŞÜŞ') liqRaw += 38;
+  else if (usdtdTrend === 'YÜKSELİŞ') liqRaw -= 40;
+  if (dxyTrend === 'DÜŞÜŞ') liqRaw += 26;
+  else if (dxyTrend === 'YÜKSELİŞ') liqRaw -= 28;
+  if (btcTrend === 'YÜKSELİŞ') liqRaw += 22;
+  else if (btcTrend === 'DÜŞÜŞ') liqRaw -= 22;
+  if (othersTrend === 'YÜKSELİŞ') liqRaw += 14;
+  else if (othersTrend === 'DÜŞÜŞ') liqRaw -= 12;
+  liqRaw = Math.max(-100, Math.min(100, Math.round(liqRaw)));
+
+  const liquidityPulse: MacroIntelligence['liquidityPulse'] = {
+    score: liqRaw,
+    label:
+      liqRaw >= 45
+        ? 'GÜÇLÜ GİRİŞ'
+        : liqRaw >= 15
+        ? 'ILIMLI GİRİŞ'
+        : liqRaw <= -45
+        ? 'NAKDE KAÇIŞ'
+        : liqRaw <= -15
+        ? 'ÇIKIŞ BASKISI'
+        : 'NÖTR',
+    detail:
+      liqRaw >= 20
+        ? 'Stablecoin (USDT.D) & dolar baskısı gevşiyor — spot ve vadeli risk iştahı genişliyor.'
+        : liqRaw <= -20
+        ? 'USDT.D ve/veya DXY yükselerek riskli varlıklardan nakde çekilmeyi tetikliyor.'
+        : 'Likidite akışı dengede — hacim kırılımları seçici takip edilmeli.',
+  };
+
+  const altcoinExposure: NonNullable<MacroIntelligence['rotationPhase']>['altcoinExposure'] =
+    regimeCode === 'ALTCOIN_RALLY' || (altBuyBoost >= 7 && liqRaw >= 15)
+      ? 'YÜKSEK'
+      : regimeCode === 'ROTATION_BUILDUP' || regimeCode === 'BTC_LED_BULL' || macroScore >= 52
+      ? 'SEÇİCİ'
+      : macroScore <= 38 || regimeCode === 'FLIGHT_TO_SAFETY'
+      ? 'DEFANSİF'
+      : 'DÜŞÜK';
+
+  const rotationPhase: MacroIntelligence['rotationPhase'] = {
+    label:
+      regimeCode === 'ALTCOIN_RALLY'
+        ? 'Faz 3 · Altcoin Rotasyonu'
+        : regimeCode === 'BTC_LED_BULL'
+        ? 'Faz 1 · BTC Dominans Liderliği'
+        : regimeCode === 'ROTATION_BUILDUP'
+        ? 'Faz 2 · Erken Altcoin Birikimi'
+        : regimeCode === 'FLIGHT_TO_SAFETY' || regimeCode === 'RISK_OFF'
+        ? 'Faz 4 · Risk-Off / Savunma'
+        : 'Geçiş Fazı · Dengeli Piyasa',
+    altcoinExposure,
+    actionBias:
+      altcoinExposure === 'YÜKSEK'
+        ? 'BTC.D düşerken güçlü altcoinlerde trend yönlü LONG ağırlığı artırılabilir.'
+        : altcoinExposure === 'SEÇİCİ'
+        ? 'Yalnızca yüksek RS ve pozitif CMF/OBV teyitli lider paritelerde işlem açılmalı.'
+        : altcoinExposure === 'DEFANSİF'
+        ? 'Sermaye koruması öncelikli — düşük kaldıraç, sıkı stop veya SHORT kurulumları öne alınmalı.'
+        : 'Yatay rotasyon — yüksek güven skoru (≥85) dışı girişler elenmeli.',
+  };
+
+  const horizonDiagnosis = computeMarketHorizonDiagnosis(
+    macroScore,
+    marketTone,
+    series,
+    assets,
+    macro,
+    horizonCandles,
+    scannerRows,
+    onChain
+  );
+
+  return {
+    regimeCode,
+    regimeTitle,
+    marketTone,
+    macroScore,
+    altBuyBoost,
+    altSellBoost,
+    btcBuyBoost,
+    btcSellBoost,
+    commentaryHeadline,
+    commentarySummary,
+    commentaryBullets: bullets,
+    btcEffectNote,
+    altcoinEffectNote,
+    assets,
+    correlations: {
+      btcVsUsdtD: corrBtcUsdtD,
+      btcDomVsUsdtD: corrBtcDomUsdtD,
+      othersVsBtcDom: corrOthersBtcDom,
+      btcVsDxy: corrBtcDxy,
+      sampleCounts: {
+        btcVsUsdtD: corrResBtcUsdtD.n,
+        btcDomVsUsdtD: corrResBtcDomUsdtD.n,
+        othersVsBtcDom: corrResOthersBtcDom.n,
+        btcVsDxy: corrResBtcDxy.n,
+      },
+      isLogReturn: true,
+      leadLagNote,
+      summaryText: corrSummaryText,
+    },
+    liquidityPulse,
+    rotationPhase,
+    horizonDiagnosis,
+    updatedAt: Date.now(),
+  };
+}
