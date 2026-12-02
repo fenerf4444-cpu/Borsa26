@@ -1,4 +1,9 @@
-import { Candle } from '../types/nexus';
+import {
+  Candle,
+  NqIchimokuFusionSummary,
+  SubPanelConfluenceSummary,
+  UtNadarayaComboSummary,
+} from '../types/nexus';
 import {
   SeriesArrays,
   calcADX,
@@ -128,22 +133,40 @@ export function computeSmartFlowOscillator(
     let sig: 'BİRİKİM' | 'DAĞITIM' | null = null;
     let str = 0;
 
-    if (isClosed && i >= 22 && i - lastSigIdx >= 14) {
+    if (isClosed && i >= 24 && i - lastSigIdx >= 16) {
+      const flowSlope2 = i >= 2 ? flow - flowSmooth[i - 2] : flow - prevFlow;
+      const volOk = (rvol[i] || 1) >= 0.85;
       const bullHook =
-        flow > prevFlow + 3.5 &&
-        ((prevFlow <= -24 && cmf[i] > prevCmf) || (cmf[i] >= 0.04 && prevCmf < 0.04 && mfi[i] <= 62)) &&
+        volOk &&
+        flow > prevFlow + 3.8 &&
+        flowSlope2 > 4.2 &&
+        ((prevFlow <= -22 && cmf[i] > prevCmf) || (cmf[i] >= 0.045 && prevCmf < 0.045 && mfi[i] <= 62)) &&
         cvdPulseArr[i] > 0;
       const bearHook =
-        flow < prevFlow - 3.5 &&
-        ((prevFlow >= 24 && cmf[i] < prevCmf) || (cmf[i] <= -0.04 && prevCmf > -0.04 && mfi[i] >= 38)) &&
+        volOk &&
+        flow < prevFlow - 3.8 &&
+        flowSlope2 < -4.2 &&
+        ((prevFlow >= 22 && cmf[i] < prevCmf) || (cmf[i] <= -0.045 && prevCmf > -0.045 && mfi[i] >= 38)) &&
         cvdPulseArr[i] < 0;
 
-      if (bullHook && (lastSigType !== 'BİRİKİM' || i - lastSigIdx >= 20)) {
+      if (bullHook && (lastSigType !== 'BİRİKİM' || i - lastSigIdx >= 22)) {
         sig = 'BİRİKİM';
-        str = Math.min(97, Math.round(68 + Math.min(18, Math.abs(cmf[i]) * 85) + (rvol[i] >= 1.15 ? 7 : 0)));
-      } else if (bearHook && (lastSigType !== 'DAĞITIM' || i - lastSigIdx >= 20)) {
+        str = Math.round(
+          clamp(
+            62 + Math.min(16, Math.abs(cmf[i]) * 78) + Math.min(10, Math.abs(flow - prevFlow) * 0.8) + (rvol[i] >= 1.15 ? 6 : 0),
+            62,
+            95
+          )
+        );
+      } else if (bearHook && (lastSigType !== 'DAĞITIM' || i - lastSigIdx >= 22)) {
         sig = 'DAĞITIM';
-        str = Math.min(97, Math.round(68 + Math.min(18, Math.abs(cmf[i]) * 85) + (rvol[i] >= 1.15 ? 7 : 0)));
+        str = Math.round(
+          clamp(
+            62 + Math.min(16, Math.abs(cmf[i]) * 78) + Math.min(10, Math.abs(flow - prevFlow) * 0.8) + (rvol[i] >= 1.15 ? 6 : 0),
+            62,
+            95
+          )
+        );
       }
     }
 
@@ -209,6 +232,7 @@ export function computeQuantumTrendOscillator(
   const sqz = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
   const vix = calcVixFix(arr.low, arr.close, 22);
   const ifr = calcInverseFisherRSI(arr.close, 5, 9);
+  const rvol = calcRVOL(arr.volume, 20);
 
   // Normalize squeeze histogram proportionally to recent amplitude so it overlays cleanly on -100..+100 WaveTrend scale
   let maxSqz = 1e-9;
@@ -228,22 +252,26 @@ export function computeQuantumTrendOscillator(
     const sqzScaled = clamp((sqz.momentum[i] / maxSqz) * 52, -65, 65);
     const squeezeOn = sqz.squeezeOn[i] === 1;
     const vixSpike = vix[i] >= 12;
-    const prevSqueeze = i > 0 ? sqz.squeezeOn[i - 1] === 1 : false;
+    const twoBarPriorSqueeze =
+      i >= 2 && sqz.squeezeOn[i - 1] === 1 && sqz.squeezeOn[i - 2] === 1;
 
     let sig: QuantumTrendPoint['signal'] = null;
-    if (isClosed && i >= 24 && i - lastSigIdx >= 12) {
+    if (isClosed && i >= 26 && i - lastSigIdx >= 15) {
       const wtCrossUp = i > 0 && wt.wt1[i - 1] <= wt.wt2[i - 1] && wt1 > wt2;
       const wtCrossDown = i > 0 && wt.wt1[i - 1] >= wt.wt2[i - 1] && wt1 < wt2;
+      const volOk = (rvol[i] || 1) >= 0.85;
+      const sqzExpandingUp = sqz.momentum[i] > 0 && sqz.momentum[i] > sqz.momentum[Math.max(0, i - 1)];
+      const sqzExpandingDown = sqz.momentum[i] < 0 && sqz.momentum[i] < sqz.momentum[Math.max(0, i - 1)];
 
-      if (prevSqueeze && !squeezeOn && sqz.momentum[i] > 0 && wt1 >= wt2 - 3) {
+      if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingUp && wt1 >= wt2 - 2) {
         sig = 'PATLAMA ↑';
-      } else if (prevSqueeze && !squeezeOn && sqz.momentum[i] < 0 && wt1 <= wt2 + 3) {
+      } else if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingDown && wt1 <= wt2 + 2) {
         sig = 'PATLAMA ↓';
-      } else if (vixSpike && wtCrossUp && wt1 <= -25) {
+      } else if (vixSpike && wtCrossUp && wt1 <= -28 && (ifr[i] <= -0.35 || wt1 <= -45)) {
         sig = 'VİX DİP';
-      } else if (wtCrossUp && wt1 <= -45) {
+      } else if (wtCrossUp && wt1 <= -48 && ifr[i] <= -0.35) {
         sig = 'VİX DİP';
-      } else if (wtCrossDown && wt1 >= 53 && sqz.momentum[i] < sqz.momentum[i - 1]) {
+      } else if (wtCrossDown && wt1 >= 55 && sqzExpandingDown && volOk) {
         sig = 'PATLAMA ↓';
       }
     }
@@ -572,6 +600,7 @@ export function computeQQEMod(
 
   const rsiRaw = calcRsiFast(arr.close, rsiPeriod);
   const rsiMa = calcEMA(rsiRaw, sf);
+  const rvol = calcRVOL(arr.volume, 20);
 
   const atrRsi = new Float64Array(n);
   for (let i = 1; i < n; i++) {
@@ -623,38 +652,53 @@ export function computeQQEMod(
       variance += d * d;
     }
     const stdev = Math.sqrt(variance / Math.max(1, count));
-    const dev = Math.max(1.8, bbMult * stdev);
+    const dev = Math.max(1.9, bbMult * stdev);
     const bbUpper = mean + dev;
     const bbLower = mean - dev;
 
     const hist = clamp(rsiMa[i] - 50, -48, 48);
+    const prevHist = i > 0 ? clamp(rsiMa[i - 1] - 50, -48, 48) : hist;
     const qqeLine = clamp(qqeCentered[i], -48, 48);
 
     const zone: QQEModPoint['zone'] =
-      hist > bbUpper && hist > 1.5
+      hist > bbUpper + 0.4 && hist > 1.8
         ? 'BULL_BREAKOUT'
-        : hist < bbLower && hist < -1.5
+        : hist < bbLower - 0.4 && hist < -1.8
         ? 'BEAR_BREAKOUT'
         : 'CHOP';
 
     const prevZone = i > 0 ? series[i - 1].zone : 'CHOP';
     const isClosed = candles[i]?.isClosed ?? true;
+    const volOk = (rvol[i] || 1) >= 0.8;
 
     let signal: QQEModPoint['signal'] = null;
     let strength = 0;
 
-    if (isClosed && i >= 24 && i - lastSigIdx >= 10) {
-      if (zone === 'BULL_BREAKOUT' && prevZone !== 'BULL_BREAKOUT' && qqeLine <= hist + 2 && lastSigType !== 'QQE AL') {
+    if (isClosed && i >= 26 && i - lastSigIdx >= 12 && volOk) {
+      if (
+        zone === 'BULL_BREAKOUT' &&
+        prevZone !== 'BULL_BREAKOUT' &&
+        hist > prevHist + 0.8 &&
+        qqeLine <= hist + 2 &&
+        lastSigType !== 'QQE AL'
+      ) {
         signal = 'QQE AL';
-        strength = Math.round(clamp(70 + (hist - bbUpper) * 1.4, 65, 96));
+        const depth = Math.max(0, hist - bbUpper);
+        const spread = Math.max(0, hist - qqeLine);
+        const volBonus = rvol[i] >= 1.2 ? 6 : rvol[i] >= 0.95 ? 2 : 0;
+        strength = Math.round(clamp(62 + Math.min(18, depth * 1.6) + Math.min(9, spread * 0.7) + volBonus, 60, 95));
       } else if (
         zone === 'BEAR_BREAKOUT' &&
         prevZone !== 'BEAR_BREAKOUT' &&
+        hist < prevHist - 0.8 &&
         qqeLine >= hist - 2 &&
         lastSigType !== 'QQE SAT'
       ) {
         signal = 'QQE SAT';
-        strength = Math.round(clamp(70 + (bbLower - hist) * 1.4, 65, 96));
+        const depth = Math.max(0, bbLower - hist);
+        const spread = Math.max(0, qqeLine - hist);
+        const volBonus = rvol[i] >= 1.2 ? 6 : rvol[i] >= 0.95 ? 2 : 0;
+        strength = Math.round(clamp(62 + Math.min(18, depth * 1.6) + Math.min(9, spread * 0.7) + volBonus, 60, 95));
       }
     }
 
@@ -778,17 +822,23 @@ export function computeSchaffTrendCycle(
   for (let i = 0; i < n; i++) {
     const cur = stcArr[i];
     const prev = i > 0 ? stcArr[i - 1] : cur;
+    const macdCur = macd[i];
+    const macdPrev = i > 0 ? macd[i - 1] : macdCur;
     const isClosed = candles[i]?.isClosed ?? true;
     let signal: SchaffTrendCyclePoint['signal'] = null;
     let strength = 0;
 
-    if (isClosed && i >= 24 && i - lastSigIdx >= 6) {
-      if (prev <= 25 && cur > 25 && cur > prev && lastSigType !== 'STC AL') {
+    if (isClosed && i >= 26 && i - lastSigIdx >= 10) {
+      const turnSpeed = Math.abs(cur - prev);
+      const macdSlopeBonus = Math.abs(macdCur - macdPrev) > Math.abs(macdCur) * 0.08 ? 6 : 2;
+      const distBonus = Math.min(10, Math.abs(cur - 50) * 0.25);
+
+      if (prev <= 25 && cur > 25 && cur > prev && macdCur >= macdPrev && lastSigType !== 'STC AL') {
         signal = 'STC AL';
-        strength = Math.round(clamp(70 + (cur - prev) * 1.4, 66, 96));
-      } else if (prev >= 75 && cur < 75 && cur < prev && lastSigType !== 'STC SAT') {
+        strength = Math.round(clamp(58 + Math.min(20, turnSpeed * 0.85) + macdSlopeBonus + distBonus, 58, 95));
+      } else if (prev >= 75 && cur < 75 && cur < prev && macdCur <= macdPrev && lastSigType !== 'STC SAT') {
         signal = 'STC SAT';
-        strength = Math.round(clamp(70 + (prev - cur) * 1.4, 66, 96));
+        strength = Math.round(clamp(58 + Math.min(20, turnSpeed * 0.85) + macdSlopeBonus + distBonus, 58, 95));
       }
     }
 
@@ -827,4 +877,223 @@ export function computeSchaffTrendCycle(
     lastSignal,
   };
 }
+
+/**
+ * Cross-panel closed-bar confluence engine: aggregates WaveTrend/Squeeze, SmartFlow,
+ * CompositeReversal, QQE Mod, STC, ADX/Chop Regime, and Macro Bias into a unified subpanel context.
+ */
+export function computeSubPanelConfluence(params: {
+  candles: Candle[];
+  compositeReversal: CompositeReversalSummary;
+  quantumTrend: QuantumTrendSummary;
+  smartFlow: SmartFlowSummary;
+  qqeMod: QQEModSummary;
+  stcSummary: SchaffTrendCycleSummary;
+  marketRegimeSub: MarketRegimeSubPoint[];
+  macroBiasNorm?: number;
+  ichimokuFusion?: NqIchimokuFusionSummary | null;
+  utNadarayaCombo?: UtNadarayaComboSummary | null;
+  scannerBreadthNorm?: number;
+}): SubPanelConfluenceSummary {
+  const {
+    candles,
+    compositeReversal,
+    quantumTrend,
+    smartFlow,
+    qqeMod,
+    stcSummary,
+    marketRegimeSub,
+    macroBiasNorm = 0,
+    ichimokuFusion = null,
+    utNadarayaCombo = null,
+    scannerBreadthNorm = 0,
+  } = params;
+
+  let evalIdx = candles.length - 1;
+  while (evalIdx > 0 && candles[evalIdx]?.isClosed === false) evalIdx--;
+
+  const tags: SubPanelConfluenceSummary['tags'] = [];
+  const pushTag = (name: string, vote: 'AL' | 'SAT' | 'NÖTR', detail: string) => {
+    tags.push({ name, vote, detail });
+  };
+
+  // 1. Composite Reversal
+  const compPt = compositeReversal.series[evalIdx];
+  const compVal = compPt?.composite ?? compositeReversal.currentComposite;
+  const compSl = compPt?.signalLine ?? compositeReversal.currentSignalLine;
+  const compVote: 'AL' | 'SAT' | 'NÖTR' =
+    compPt?.signal === 'DİP AL' || (compVal > compSl + 2.5 && compVal <= 50)
+      ? 'AL'
+      : compPt?.signal === 'TEPE SAT' || (compVal < compSl - 2.5 && compVal >= -50)
+      ? 'SAT'
+      : 'NÖTR';
+  pushTag('Bileşik', compVote, `${compVal >= 0 ? '+' : ''}${Math.round(compVal)}`);
+
+  // 2. Quantum Trend (WaveTrend + Squeeze)
+  const qtPt = quantumTrend.series[evalIdx];
+  const qtVote: 'AL' | 'SAT' | 'NÖTR' =
+    qtPt?.signal === 'PATLAMA ↑' || qtPt?.signal === 'VİX DİP' || (qtPt && qtPt.wt1 > qtPt.wt2 + 1.5 && qtPt.sqzHist > 4)
+      ? 'AL'
+      : qtPt?.signal === 'PATLAMA ↓' || (qtPt && qtPt.wt1 < qtPt.wt2 - 1.5 && qtPt.sqzHist < -4)
+      ? 'SAT'
+      : 'NÖTR';
+  pushTag(
+    'Kuantum',
+    qtVote,
+    qtPt?.squeezeOn ? 'Sıkışma' : `WT ${Math.round(qtPt?.wt1 ?? 0)}`
+  );
+
+  // 3. SmartFlow (CMF + MFI + CVD)
+  const sfPt = smartFlow.series[evalIdx];
+  const sfVote: 'AL' | 'SAT' | 'NÖTR' =
+    sfPt && sfPt.flowLine >= 12
+      ? 'AL'
+      : sfPt && sfPt.flowLine <= -12
+      ? 'SAT'
+      : 'NÖTR';
+  pushTag('Para Akışı', sfVote, `Akış ${Math.round(sfPt?.flowLine ?? 0)}`);
+
+  // 4. QQE Mod
+  const qqePt = qqeMod.series[evalIdx];
+  const qqeVote: 'AL' | 'SAT' | 'NÖTR' =
+    qqePt?.zone === 'BULL_BREAKOUT' ? 'AL' : qqePt?.zone === 'BEAR_BREAKOUT' ? 'SAT' : 'NÖTR';
+  pushTag(
+    'QQE Mod',
+    qqeVote,
+    qqeVote === 'NÖTR' ? 'Sıkışma' : `${(qqePt?.hist ?? 0) >= 0 ? '+' : ''}${Math.round(qqePt?.hist ?? 0)}`
+  );
+
+  // 5. STC
+  const stcPt = stcSummary.series[evalIdx];
+  const stcPrev = evalIdx > 0 ? stcSummary.series[evalIdx - 1] : stcPt;
+  const stcVal = stcPt?.stc ?? stcSummary.currentStc;
+  const stcVote: 'AL' | 'SAT' | 'NÖTR' =
+    stcPt?.signal === 'STC AL' || (stcPt && stcPrev && stcVal > stcPrev.stc + 1.5 && stcVal < 78) || stcVal >= 62
+      ? 'AL'
+      : stcPt?.signal === 'STC SAT' || (stcPt && stcPrev && stcVal < stcPrev.stc - 1.5 && stcVal > 22) || stcVal <= 38
+      ? 'SAT'
+      : 'NÖTR';
+  pushTag('STC', stcVote, `${Math.round(stcVal)}`);
+
+  // 6. Regime (ADX / Chop)
+  const regPt = marketRegimeSub[evalIdx];
+  const regAdx = regPt?.adx ?? 18;
+  const regChop = regPt?.chop ?? 50;
+  const regVote: 'AL' | 'SAT' | 'NÖTR' =
+    regPt && regAdx >= 18.5 && regChop < 58
+      ? regPt.diPlus >= regPt.diMinus
+        ? 'AL'
+        : 'SAT'
+      : 'NÖTR';
+  pushTag('Rejim', regVote, `ADX ${regAdx.toFixed(0)} · CHOP ${regChop.toFixed(0)}`);
+
+  // 7. Macro + Tarayıcı Context alignment
+  const combinedCtxBias = clamp(macroBiasNorm * 0.72 + scannerBreadthNorm * 0.28, -1, 1);
+  const macroVote: 'AL' | 'SAT' | 'NÖTR' =
+    combinedCtxBias >= 0.18 ? 'AL' : combinedCtxBias <= -0.18 ? 'SAT' : 'NÖTR';
+  pushTag('Makro', macroVote, macroVote === 'AL' ? 'Destek' : macroVote === 'SAT' ? 'Baskı' : 'Nötr');
+
+  // 8. UT Bot + Nadaraya-Watson cross-talk (primary early reversal + band fusion)
+  if (utNadarayaCombo) {
+    const utSig = utNadarayaCombo.latestSignal;
+    const isFresh = Boolean(utSig && evalIdx - utSig.barIndex <= 5);
+    const utNwVote: 'AL' | 'SAT' | 'NÖTR' = isFresh
+      ? utSig!.direction
+      : utNadarayaCombo.currentDirection;
+    pushTag(
+      'UT+NW',
+      utNwVote,
+      isFresh ? `${utSig!.label} %${utSig!.confidence}` : utNadarayaCombo.currentZone
+    );
+  }
+
+  // 9. Optional NQ-Ichimoku-Fusion (Kumo + TTM Squeeze) cross-talk
+  if (ichimokuFusion) {
+    const icPt = ichimokuFusion.series[evalIdx];
+    const icVote: 'AL' | 'SAT' | 'NÖTR' =
+      icPt?.event === 'ENTRY_LONG' || (icPt?.cloudPos === 'BULUT ÜSTÜ' && icPt?.momentumDir === 'BULL')
+        ? 'AL'
+        : icPt?.event === 'ENTRY_SHORT' || (icPt?.cloudPos === 'BULUT ALTI' && icPt?.momentumDir === 'BEAR')
+        ? 'SAT'
+        : 'NÖTR';
+    pushTag(
+      'Kumo+TTM',
+      icVote,
+      icVote !== 'NÖTR' ? `${icVote} · ${icPt?.ttmColor ?? ''}` : icPt?.cloudPos ?? 'Nötr'
+    );
+  }
+
+  const buyCount = tags.filter((t) => t.vote === 'AL').length;
+  const sellCount = tags.filter((t) => t.vote === 'SAT').length;
+  const totalCount = tags.length;
+
+  let rawScore = 0;
+  // Base 7 weights: Bileşik(20), Kuantum(15), ParaAkışı(16), QQE(14), STC(10), Rejim(9), Makro(6)
+  // Dynamic extra tags: UT+NW (18), Kumo+TTM (8)
+  const baseWeights = [20, 15, 16, 14, 10, 9, 6];
+  if (utNadarayaCombo) baseWeights.push(18);
+  if (ichimokuFusion) baseWeights.push(8);
+  const weightSum = baseWeights.reduce((a, b) => a + b, 0) || 100;
+  tags.forEach((t, idx) => {
+    const w = ((baseWeights[idx] ?? 10) / weightSum) * 100;
+    if (t.vote === 'AL') rawScore += w;
+    else if (t.vote === 'SAT') rawScore -= w;
+  });
+
+  const netScore = Math.round(clamp(rawScore, -100, 100));
+  const direction: SubPanelConfluenceSummary['direction'] =
+    netScore >= 20 && buyCount > sellCount
+      ? 'AL'
+      : netScore <= -20 && sellCount > buyCount
+      ? 'SAT'
+      : 'NÖTR';
+
+  const alignedCount = direction === 'AL' ? buyCount : direction === 'SAT' ? sellCount : Math.max(buyCount, sellCount);
+  const macroAligned =
+    direction === 'NÖTR' || macroVote === 'NÖTR' || direction === macroVote;
+
+  const squeezeActive = Boolean(qtPt?.squeezeOn || qqeVote === 'NÖTR');
+  let consensus: SubPanelConfluenceSummary['consensus'] = 'ÇELİŞKİLİ / YATAY';
+  if (direction === 'AL') {
+    consensus = alignedCount >= 5 && netScore >= 52 ? 'GÜÇLÜ ALIM BAĞLAMI' : 'TOPLAMA / ERKEN AL';
+  } else if (direction === 'SAT') {
+    consensus = alignedCount >= 5 && netScore <= -52 ? 'GÜÇLÜ SATIŞ BAĞLAMI' : 'DAĞITIM / SATIŞ BASKISI';
+  } else if (squeezeActive && regChop < 62) {
+    consensus = 'SIKIŞMA / PATLAMA HAZIRLIĞI';
+  }
+
+  const confidencePct = Math.round(
+    clamp(
+      38 + Math.abs(netScore) * 0.45 + alignedCount * 3.2 - (macroAligned ? 0 : 8),
+      30,
+      96
+    )
+  );
+
+  const activeNames = tags
+    .filter((t) => (direction !== 'NÖTR' ? t.vote === direction : t.vote !== 'NÖTR'))
+    .map((t) => `${t.name} (${t.detail})`)
+    .slice(0, 3);
+  const summary =
+    direction !== 'NÖTR'
+      ? `${alignedCount}/${totalCount} alt panel ${direction} yönünde hizalı${
+          activeNames.length ? `: ${activeNames.join(' · ')}` : ''
+        }${macroVote !== 'NÖTR' ? ` · Makro ${macroAligned ? 'uyumlu' : 'karşı rüzgar'}` : ''}.`
+      : squeezeActive
+      ? `Volatilite sıkışması (Squeeze / QQE yatay) izleniyor; ${buyCount} AL vs ${sellCount} SAT paneli patlama eşiğinde.`
+      : `Alt paneller kararsız (${buyCount} AL / ${sellCount} SAT); net konsensüs bekleniyor.`;
+
+  return {
+    direction,
+    netScore,
+    confidencePct,
+    alignedCount,
+    totalCount,
+    macroAligned,
+    consensus,
+    summary,
+    tags,
+  };
+}
+
 

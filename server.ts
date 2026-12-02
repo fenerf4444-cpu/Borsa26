@@ -7,8 +7,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { NEXUS_CONFIG } from './src/config/nexusConfig';
-import { applySecurityHeaders, loadAuthRuntimeConfig, setupAuthGate } from './server/auth/gate';
-import { registerAiCommanderRoutes } from './server/ai/routes';
+import { INVARIANT_CORE_HASH } from './server/intelligence/invariantCore';
+import {
+  DeterministicAction,
+  validateCommanderLlmResponse,
+} from './server/intelligence/commanderValidator';
 import {
   ArchiveIngestRequestSchema,
   ChartVisionRequestSchema,
@@ -50,14 +53,11 @@ export const ALLOWED_HOSTS = new Set([
   'api.llama.fi',
   'stablecoins.llama.fi',
   'www.deribit.com',
-  'api.stlouisfed.org',
   'api.bgeometrics.com',
   'bitcoin-data.com',
   'mempool.space',
   'blockstream.info',
   'api.etherscan.io',
-  'api.deepbluealpha.io',
-  'deepbluealpha.io',
   'query1.finance.yahoo.com',
   'query2.finance.yahoo.com',
 ]);
@@ -80,14 +80,11 @@ export const ALLOWED_PATH_PREFIXES: Record<string, string[]> = {
   'api.llama.fi': ['/v2/', '/protocols'],
   'stablecoins.llama.fi': ['/stablecoins'],
   'www.deribit.com': ['/api/v2/public/'],
-  'api.stlouisfed.org': ['/fred/'],
   'api.bgeometrics.com': ['/v1/'],
   'bitcoin-data.com': ['/v1/'],
   'mempool.space': ['/api/v1/'],
   'blockstream.info': ['/api/'],
   'api.etherscan.io': ['/api'],
-  'api.deepbluealpha.io': ['/'],
-  'deepbluealpha.io': ['/'],
   'query1.finance.yahoo.com': ['/v8/finance/chart/'],
   'query2.finance.yahoo.com': ['/v8/finance/chart/'],
 };
@@ -213,7 +210,6 @@ function getTtlMs(urlObj: URL): number {
     urlObj.hostname.includes('bgeometrics') ||
     urlObj.hostname.includes('coinpaprika') ||
     urlObj.hostname.includes('coinlore') ||
-    urlObj.hostname.includes('deepbluealpha') ||
     urlObj.hostname.includes('yahoo.com')
   ) {
     return 5 * 60 * 1000;
@@ -272,9 +268,6 @@ async function fetchUpstreamCached(target: URL, rawUrl: string): Promise<{ entry
       Accept: 'application/json',
       'User-Agent': 'NEXUS-QE-Terminal/4.0',
     };
-    if (host === 'api.coingecko.com' && process.env.COINGECKO_DEMO_API_KEY) {
-      upstreamHeaders['x-cg-demo-api-key'] = process.env.COINGECKO_DEMO_API_KEY;
-    }
 
     const upstream = await fetch(target.toString(), {
       method: 'GET',
@@ -359,14 +352,18 @@ export async function startServer() {
   }, 60 * 1000).unref();
 
   const app = express();
-  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
-  applySecurityHeaders(app);
 
-  const authConfig = loadAuthRuntimeConfig();
-  const { requireAuth } = setupAuthGate(app, authConfig);
-  app.use(requireAuth);
-  registerAiCommanderRoutes(app);
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      uptime: Math.floor(process.uptime()),
+      cacheEntries: responseCache.size,
+      activeUpstreamCount,
+      strategyVersion: NEXUS_CONFIG.strategyVersion,
+      timestamp: Date.now(),
+    });
+  });
 
   app.post('/api/gemini/trade-summary', async (req, res) => {
     const body = req.body;
@@ -389,10 +386,44 @@ export async function startServer() {
     const macro = body.macro && typeof body.macro === 'object' ? body.macro : {};
     const metrics = body.keyMetrics && typeof body.keyMetrics === 'object' ? body.keyMetrics : {};
     const layerG = body.layerG && typeof body.layerG === 'object' ? body.layerG : {};
+    const commanderV3 = body.commanderV3 && typeof body.commanderV3 === 'object' ? body.commanderV3 : null;
+    const chartReadout = body.chartReadout && typeof body.chartReadout === 'object' ? body.chartReadout : null;
+    const scoreboard = body.scoreboard && typeof body.scoreboard === 'object' ? body.scoreboard : null;
+
+    const dirRaw = String(tradePlan.direction || '').toUpperCase();
+    const deterministicAction: DeterministicAction =
+      dirRaw === 'LONG' || (finalClass.includes('AL') && !finalClass.includes('BEKLE'))
+        ? 'AL'
+        : dirRaw === 'SHORT' || (finalClass.includes('SAT') && !finalClass.includes('BEKLE'))
+        ? 'SAT'
+        : 'BEKLE';
+
+    const gateSummary = Array.isArray(commanderV3?.gates)
+      ? commanderV3.gates
+          .slice(0, 12)
+          .map((g: { id?: unknown; passed?: unknown; detail?: unknown }) =>
+            `${String(g.id || '')}=${g.passed ? 'GEÇTİ' : 'KALDI'}(${String(g.detail || '').slice(0, 60)})`
+          )
+          .join(' | ')
+      : 'Yok';
+
+    const readoutLine = chartReadout
+      ? `ChartReadout (${String(chartReadout.status || '—')}): Yapı=${String(chartReadout.structure?.state || '—')}, Faz=${String(chartReadout.trend?.phase || '—')}, Volatilite=${String(chartReadout.volatility?.regime || '—')}, GeçerliFormasyon=${Array.isArray(chartReadout.candles) ? chartReadout.candles.filter((c: { validContext?: unknown }) => Boolean(c.validContext)).map((c: { pattern?: unknown }) => String(c.pattern || '')).join(',') || 'Yok' : 'Yok'}`
+      : 'ChartReadout: Gönderilmedi';
+
+    const scoreboardLine = scoreboard
+      ? `Canlı Scoreboard: Çözülen=${Number(scoreboard.resolvedCount || 0)}, Kazanma=%${Number(scoreboard.winRatePct || 0)}, Beklenti=${Number(scoreboard.expectancyR || 0)}R, Shadow=${Boolean(scoreboard.shadowModeActive)}, Drift=${Boolean(scoreboard.driftAlert)}`
+      : 'Canlı Scoreboard: Veri yok';
 
     const promptText = [
       `Sembol: ${symbol} (${timeframe}) | Fiyat: $${price}`,
-      `Ana Karar: ${finalClass} (Skor/Güven: ${confidence}) | Rejim: ${regime}`,
+      `Deterministik Aksiyon: ${deterministicAction} | Karar Sınıfı: ${finalClass} (Güven: %${confidence}) | Rejim: ${regime}`,
+      commanderV3
+        ? `V3 Komutan Dosyası: Durum=${String(commanderV3.statusLabel || '—')}, Aile=${String(commanderV3.setupFamily || 'NONE')}, Kalibrasyon=${String(commanderV3.calibrationLabel || 'KALİBRASYON YOK')}, Net R:R=${Number(commanderV3.netRR ?? tradePlan.riskReward ?? 0)}x, INVARIANT_CORE=${commanderV3.invariantPassed ? 'TEMİZ' : 'VETO'} [${String(commanderV3.invariantCoreHash || INVARIANT_CORE_HASH)}]`
+        : `INVARIANT_CORE Hash: ${INVARIANT_CORE_HASH}`,
+      `Kapılar (G0-G10): ${gateSummary}`,
+      readoutLine,
+      scoreboardLine,
       `Trend Göstergeleri: Supertrend=${supertrend}, UT Bot=${utBot}`,
       `İşlem Planı: Yön=${String(tradePlan.direction || 'BEKLE')}, Giriş=$${Number(tradePlan.entry || 0)}, SL=$${Number(tradePlan.stopLoss || 0)}, TP1=$${Number(tradePlan.tp1 || 0)}, TP2=$${Number(tradePlan.tp2 || 0)}, R:R=${Number(tradePlan.riskReward || 0)}`,
       `Teknik Metrikler: RSI=${metrics.rsi ?? '—'}, ADX=${metrics.adx ?? '—'}, Choppiness=${metrics.choppiness ?? '—'}, RVOL=${metrics.rvol ?? '—'}x, OBV=${metrics.obvSlope ?? '—'}, TDI VB=${metrics.tdiVbQuality ?? '—'}, 5P Diverjans=${metrics.rsiDivergence5P?.detail || 'Yok'}`,
@@ -400,6 +431,27 @@ export async function startServer() {
       `Makro Koşullar: Ton=${macro.marketTone || 'NÖTR'}, Makro Skor=${macro.macroScore ?? '—'}/100, Rejim=${macro.regimeTitle || 'Veri yok'}, BTC.D=${macro.btcDominance ?? '—'}%, USDT.D=${macro.usdtDominance ?? '—'}%, F&G=${macro.fearGreedValue ?? '—'}, Makro Not=${macro.note || macro.altcoinEffectNote || 'Yok'}, Korelasyon=${macro.corrSummary || 'Yok'}`,
       `Sinyal Gerekçeleri: ${reasons.join('; ') || 'Belirgin tetikleyici yok'}`,
     ].join('\n');
+
+    const commanderSummarySchema = {
+      type: Type.OBJECT,
+      properties: {
+        summary: { type: Type.STRING },
+        bullCase: { type: Type.ARRAY, items: { type: Type.STRING } },
+        bearCase: { type: Type.ARRAY, items: { type: Type.STRING } },
+        weakestAssumption: { type: Type.STRING },
+        whatWouldChangeMyMind: { type: Type.STRING },
+        downgradeRecommended: { type: Type.BOOLEAN },
+        downgradeReason: { type: Type.STRING },
+      },
+      required: [
+        'summary',
+        'bullCase',
+        'bearCase',
+        'weakestAssumption',
+        'whatWouldChangeMyMind',
+        'downgradeRecommended',
+      ],
+    };
 
     let lastErr: unknown = null;
     const candidateModels = [
@@ -416,7 +468,9 @@ export async function startServer() {
           contents: promptText,
           config: {
             systemInstruction:
-              'Sen NEXUS QE kripto vadeli işlem terminalinin kıdemli kantitatif analistisin. Sana verilen teknik göstergeler, işlem planı (Giriş/SL/TP) ve makro piyasa verilerini (BTC.D, USDT.D, korelasyonlar, risk rejimi) birleştirerek Türkçe, doğal ve profesyonel 3-4 cümlelik net bir özet yaz. Teknik sinyaller ile makro ortam arasındaki etkileşimi (uyum mu var yoksa makro rüzgar ters mi) somut gerekçelerle açıkla. Madde işareti veya markdown başlığı kullanma, doğrudan akıcı bir paragraf yaz.',
+              'Sen NEXUS QE V3 Baş Komutan sentezleyicisisin. KURAL: ASİMETRİK (SADECE DÜŞÜRME / DOWNGRADE-ONLY). Deterministik aksiyon BEKLE ise ASLA AL veya SAT önerme; deterministik aksiyon AL veya SAT ise ancak veri kalitesi, makro rüzgar, likidite veya karşıt kanıt kritik risk taşıyorsa downgradeRecommended=true ve somut downgradeReason vererek BEKLE/İZLE seviyesine düşürebilirsin. KALİBRASYON YOK veya SHADOW aktifse bunu dürüstçe belirt, asla uydurma kazanma olasılığı üretme. Yanıtı yalnızca istenen JSON şemasında Türkçe olarak üret.',
+            responseMimeType: 'application/json',
+            responseSchema: commanderSummarySchema,
             ...(modelId === NEXUS_CONFIG.aiModels.primary
               ? {
                   thinkingConfig: {
@@ -435,9 +489,30 @@ export async function startServer() {
           throw Object.assign(new Error('Gemini boş yanıt döndürdü.'), { statusCode: 500 });
         }
 
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(text);
+        } catch {
+          throw Object.assign(new Error('AI V3 JSON yanıtı ayrıştırılamadı.'), { statusCode: 502 });
+        }
+
+        const hashToVerify = String(commanderV3?.invariantCoreHash || INVARIANT_CORE_HASH);
+        const validated = validateCommanderLlmResponse(parsedJson, deterministicAction, hashToVerify);
+        if (!validated.ok || !validated.data) {
+          throw Object.assign(new Error(validated.error || 'V3 güvenlik doğrulaması başarısız.'), {
+            statusCode: 502,
+          });
+        }
+
         return res.json({
           ok: true,
-          summary: text,
+          summary: validated.data.summary,
+          commander: {
+            validatedAction: validated.validatedAction,
+            downgraded: validated.downgraded,
+            invariantCoreHash: validated.invariantCoreHash,
+            ...validated.data,
+          },
           model: modelId,
           generatedAt: Date.now(),
         });
@@ -518,6 +593,10 @@ export async function startServer() {
     const metrics = body.keyMetrics && typeof body.keyMetrics === 'object' ? body.keyMetrics : {};
     const oscillators = body.oscillators && typeof body.oscillators === 'object' ? body.oscillators : {};
     const geometry = body.geometry && typeof body.geometry === 'object' ? body.geometry : {};
+    const formations = Array.isArray(body.formations) ? body.formations.slice(0, 6) : [];
+    const subPanel = body.subPanelConfluence && typeof body.subPanelConfluence === 'object' ? body.subPanelConfluence : {};
+    const ichimokuFusion = body.ichimokuFusion && typeof body.ichimokuFusion === 'object' ? body.ichimokuFusion : {};
+    const quantDesk = body.quantDesk && typeof body.quantDesk === 'object' ? body.quantDesk : {};
     const derivatives = body.derivatives && typeof body.derivatives === 'object' ? body.derivatives : {};
     const layerG = body.layerG && typeof body.layerG === 'object' ? body.layerG : {};
     const macro = body.macro && typeof body.macro === 'object' ? body.macro : {};
@@ -540,18 +619,30 @@ export async function startServer() {
       )
       .join('\n  - ');
 
+    const formationLines = formations
+      .map(
+        (f: { name?: string; stage?: string; predictedDirection?: string; confidence?: number; triggerPrice?: number | null; targetPrice?: number | null }) =>
+          `${String(f.name || '')} [${String(f.stage || '')}, Yön=${String(f.predictedDirection || '')} %${Number(f.confidence || 0)}, Tetik=${f.triggerPrice ?? '—'}, Hedef=${f.targetPrice ?? '—'}]`
+      )
+      .join(' | ');
+
+    const skepticList = Array.isArray(quantDesk.skepticObjections)
+      ? quantDesk.skepticObjections.slice(0, 4).map((s: unknown) => String(s)).join(' ; ')
+      : 'Yok';
+
     const promptText = [
       `Sembol: ${symbol} | Aktif Zaman Dilimi: ${timeframe} | Fiyat: $${price}${change24h !== null ? ` (${change24h >= 0 ? '+' : ''}${change24h.toFixed(2)}% 24s)` : ''}`,
+      `Quant Desk Ön Değerlendirme: RejimModu=${quantDesk.regimeMode || 'YEŞİL'} (${quantDesk.sizeMultiplier ?? 1}x) | DeskSkor=${quantDesk.deskScore ?? unifiedScore}/100 | Deterministik=${quantDesk.deterministicVerdict || finalClass} | SkepticVeto=${quantDesk.skepticVeto ? 'EVET' : 'HAYIR'}`,
+      `Skeptic Karşıt İtirazları: ${skepticList}`,
       `Motor Ana Kararı: ${finalClass} | Unified Skor: ${unifiedScore}/100 | Güç/Skor: ${confidence} | Rejim: ${regime} | HTF Uyum: ${htfAlignmentLabel}`,
       `Çoklu Zaman Dilimi (MTF) Matrisi: ${mtfLines || 'Veri yok'}`,
       `İndikatör Oylamaları:\n  - ${voteLines || 'Yok'}`,
-      `Temel & Kuantum Osilatörler: RSI(14)=${metrics.rsi ?? '—'}, ADX=${metrics.adx ?? '—'}, Chop=${metrics.choppiness ?? '—'}, RVOL=${metrics.rvol ?? '—'}x, OBV=${metrics.obvSlope ?? '—'}, CVD=${metrics.cvdDelta ?? '—'}, STC(23,50,10)=${oscillators.stcValue ?? '—'} (${oscillators.stcZone ?? '—'}), QQE Mod Hist=${oscillators.qqeHist ?? '—'} (${oscillators.qqeZone ?? '—'}), TDI VB=${metrics.tdiVbQuality ?? '—'}, 5P Diverjans=${metrics.rsiDivergence5P?.detail || 'Yok'}`,
-      `AutoFib & Yapısal Geometri: Formasyon=${geometry.patternLabel || '—'}, Fib Durumu=${geometry.fibStatus || '—'}, Fib Altın Bölge=$${geometry.goldenZoneBottom ?? '—'} - $${geometry.goldenZoneTop ?? '—'}, Pivot=$${geometry.pivotPrice ?? '—'}, R1=$${geometry.r1Price ?? '—'}, S1=$${geometry.s1Price ?? '—'}, Teyit/Çelişki=${geometry.confirmCount ?? 0}/${geometry.conflictCount ?? 0}`,
-      `Türev & Emir Defteri: FundingZ=${derivatives.fundingZScore ?? '—'}, OI Delta=${derivatives.oiDeltaPct ?? '—'}%, L/S=${derivatives.longShortRatio ?? '—'}, Taker=${derivatives.takerRatio ?? '—'}, Imbalance=${derivatives.imbalanceScore ?? '—'}`,
-      `Balina/On-Chain (G-Katmanı): ${layerG.status || 'NÖTR'} (×${layerG.multiplier ?? 1}) · ${layerG.detail || 'Yok'}`,
-      `Makro Görünüm: Rejim=${macro.regimeTitle || '—'}, Ton=${macro.marketTone || 'NÖTR'}, Skor=${macro.macroScore ?? '—'}/100, BTC.D=${macro.btcDominance ?? '—'}%, USDT.D=${macro.usdtDominance ?? '—'}%, DXY=${macro.dxyPrice ?? '—'}, F&G=${macro.fearGreedValue ?? '—'}, 1D/1W/1M Makro Yön=${macro.horizonSummary || 'Yok'}`,
-      `Motor İşlem Planı: Yön=${String(tradePlan.direction || 'BEKLE')}, Giriş=$${Number(tradePlan.entry || 0)}, SL=$${Number(tradePlan.stopLoss || 0)}, TP1=$${Number(tradePlan.tp1 || 0)}, TP2=$${Number(tradePlan.tp2 || 0)}, R:R=${Number(tradePlan.riskReward || 0)}`,
-      `Öne Çıkan Motor Gerekçeleri: ${reasons.join('; ') || 'Yok'}`,
+      `Grafik İndikatörleri & Alt Panel Konsensüsü: AltPanel=${subPanel.consensus || '—'} (${subPanel.alignedCount ?? 0}/${subPanel.totalCount ?? 8}), Ichimoku-Fusion=${ichimokuFusion.cloudPos || '—'}/${ichimokuFusion.ttmColor || '—'}, RSI(14)=${metrics.rsi ?? '—'}, ADX=${metrics.adx ?? '—'}, Chop=${metrics.choppiness ?? '—'}, RVOL=${metrics.rvol ?? '—'}x, OBV=${metrics.obvSlope ?? '—'}, CVD=${metrics.cvdDelta ?? '—'}, STC=${oscillators.stcValue ?? '—'} (${oscillators.stcZone ?? '—'}), QQE=${oscillators.qqeHist ?? '—'} (${oscillators.qqeZone ?? '—'}), TDI VB=${metrics.tdiVbQuality ?? '—'}, 5P Diverjans=${metrics.rsiDivergence5P?.detail || 'Yok'}`,
+      `Formasyonlar & AutoFib/S&R: Aktif Formasyonlar=[${formationLines || 'Yok'}] | Ana=${geometry.patternLabel || '—'}, Fib=${geometry.fibStatus || '—'}, AltınBölge=$${geometry.goldenZoneBottom ?? '—'}-$${geometry.goldenZoneTop ?? '—'}, Pivot=$${geometry.pivotPrice ?? '—'}, R1=$${geometry.r1Price ?? '—'}, S1=$${geometry.s1Price ?? '—'}, Teyit/Çelişki=${geometry.confirmCount ?? 0}/${geometry.conflictCount ?? 0}`,
+      `Türev & Balina (G-Katmanı): FundingZ=${derivatives.fundingZScore ?? '—'}, OI Delta=${derivatives.oiDeltaPct ?? '—'}%, L/S=${derivatives.longShortRatio ?? '—'}, Taker=${derivatives.takerRatio ?? '—'}, Imbalance=${derivatives.imbalanceScore ?? '—'} | Balina=${layerG.status || 'NÖTR'} (×${layerG.multiplier ?? 1})`,
+      `Makro Görünüm: Rejim=${macro.regimeTitle || '—'}, Ton=${macro.marketTone || 'NÖTR'}, Skor=${macro.macroScore ?? '—'}/100, BTC.D=${macro.btcDominance ?? '—'}%, USDT.D=${macro.usdtDominance ?? '—'}%, DXY=${macro.dxyPrice ?? '—'}, F&G=${macro.fearGreedValue ?? '—'}, 1D/1W/1M=${macro.horizonSummary || 'Yok'}`,
+      `Hesaplanan İşlem Planı: Yön=${String(tradePlan.direction || 'BEKLE')}, Giriş=$${Number(tradePlan.entry || 0)}, SL=$${Number(tradePlan.stopLoss || 0)}, TP1=$${Number(tradePlan.tp1 || 0)}, TP2=$${Number(tradePlan.tp2 || 0)}, R:R=${Number(tradePlan.riskReward || 0)}`,
+      `Motor Gerekçeleri: ${reasons.join('; ') || 'Yok'}`,
     ].join('\n');
 
     const analysisSchema = {
@@ -638,7 +729,7 @@ export async function startServer() {
           contents: promptText,
           config: {
             systemInstruction:
-              'Sen NEXUS QE kripto vadeli işlem ve teknik analiz platformunun baş kantitatif stratejistisin. Kullanıcı rakamsal değerlerde ve uzun teorik açıklamalarda boğulmak istemiyor; KESİN, NET ve ZAMANSAL YÖNLENDİRİCİ konuş. Her alanda en fazla 2-3 kısa cümle kullan. Özellikle şunları net belirt: 1) Kısa vadede (15m-1h) aktif AL/SAT imkanı var mı, yoksa hangi Destek bölgesinden AL veya hangi Direnç bölgesinden SAT denenebilir (tahmini zaman penceresi dahil). 2) Orta vade (4h) ve Uzun vade (1D-1W) ana yönü + net iptal (stop) seviyesi. İndikatörleri tek tek sayı yığını olarak sıralama, yalnız kararı destekleyen özeti ve kritik fiyat seviyelerini ver. riskWarnings alanında tam 3 net iptal/risk maddesi ver.',
+              'Sen NEXUS QE Baş Kantitatif Masası (Chief + Analyst + Skeptic + Guard) stratejistisin. Görevin: Grafikteki TÜM indikatörleri (Ichimoku-Fusion, UT Bot, Supertrend, QQE, STC, TDI, Alt Panel Konsensüsü), aktif formasyonları ve makro veriyi sentezleyip kullanıcıyı rakam yığınında BOĞMADAN net, yüksek doğruluklu AL / SAT / BEKLE kararı üretmek. KURALLAR: 1) SkepticVeto=EVET veya RejimModu=PANİK ise kesinlikle agresif piyasa AL/SAT önerme; BEKLE verip sadece net koşullu kırılım tetik fiyatını yaz. 2) Her alanı en fazla 2 kısa, net Türkçe cümleyle yaz (sıfır gevezelik). 3) executiveSummary doğrudan şimdi ne yapılacağını söylesin. 4) actionPlan alanında giriş/tetik, stop-loss, TP1 (%50 kâr al) ve TP2 seviyelerini net yaz. 5) riskWarnings alanında tam 3 kısa iptal/karşıt risk maddesi ver.',
             ...(modelId === NEXUS_CONFIG.aiModels.primary
               ? {
                   thinkingConfig: {
@@ -723,9 +814,6 @@ export async function startServer() {
     if (!check.ok) {
       return res.status(check.status).json({ ok: false, error: check.error });
     }
-    if (check.url.hostname.toLowerCase() === 'api.stlouisfed.org') {
-      return res.status(403).json({ ok: false, error: 'FRED için /api/v1/series kullanın' });
-    }
 
     try {
       const { entry, cacheState } = await fetchUpstreamCached(check.url, rawUrl);
@@ -761,7 +849,7 @@ export async function startServer() {
   app.get('/api/v1/instruments', (_req, res) => {
     res.json({
       ok: true,
-      freeOnly: process.env.FREE_ONLY !== 'false',
+      freeOnly: true,
       providers: PROVIDER_REGISTRY.map((p) => ({
         id: p.id,
         label: p.label,
@@ -1003,6 +1091,474 @@ export async function startServer() {
       }
     }
   );
+
+  // Integrated Interactive AI Quant Bot endpoint (live multi-turn chart, pattern, subpanel & macro synthesis)
+  app.post('/api/gemini/bot-chat', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || body.messages.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Geçersiz sohbet isteği gönderildi.' });
+    }
+
+    const sanitizedMessages = body.messages
+      .slice(-10)
+      .map((m: { role?: unknown; text?: unknown }) => ({
+        role: m.role === 'model' ? 'model' : 'user',
+        text: typeof m.text === 'string' ? m.text.trim().slice(0, 1200) : '',
+      }))
+      .filter((m: { role: string; text: string }) => m.text.length > 0);
+
+    if (sanitizedMessages.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Soru metni boş olamaz.' });
+    }
+
+    const ctx = body.context && typeof body.context === 'object' ? body.context : {};
+    const symbol = String(ctx.symbol || 'BTCUSDT').slice(0, 24);
+    const timeframe = String(ctx.timeframe || '4h').slice(0, 10);
+    const price = Number.isFinite(Number(ctx.price)) ? Number(ctx.price) : 0;
+    const change24h = ctx.change24h !== null && ctx.change24h !== undefined ? Number(ctx.change24h) : null;
+    const finalClass = String(ctx.finalClass || 'NÖTR').slice(0, 24);
+    const confidence = Number(ctx.confidence) || 0;
+    const regime = String(ctx.regime || 'RANGE').slice(0, 24);
+    const htf = String(ctx.htfAlignmentLabel || 'Bilinmiyor').slice(0, 60);
+    const tradePlan = ctx.tradePlan && typeof ctx.tradePlan === 'object' ? ctx.tradePlan : {};
+    const macro = ctx.macro && typeof ctx.macro === 'object' ? ctx.macro : {};
+    const layerG = ctx.layerG && typeof ctx.layerG === 'object' ? ctx.layerG : {};
+    const derivatives = ctx.derivatives && typeof ctx.derivatives === 'object' ? ctx.derivatives : {};
+    const subPanel = ctx.subPanelConfluence && typeof ctx.subPanelConfluence === 'object' ? ctx.subPanelConfluence : {};
+    const structureForecast = ctx.structureForecast && typeof ctx.structureForecast === 'object' ? ctx.structureForecast : {};
+    const formations = Array.isArray(ctx.formations) ? ctx.formations.slice(0, 5) : [];
+    const indicators = ctx.indicators && typeof ctx.indicators === 'object' ? ctx.indicators : {};
+    const indicatorCharts = ctx.indicatorCharts && typeof ctx.indicatorCharts === 'object' ? ctx.indicatorCharts : {};
+    const activeOverlays = Array.isArray(ctx.activeOverlays) ? ctx.activeOverlays.slice(0, 16) : [];
+    const srLevels = ctx.srLevels && typeof ctx.srLevels === 'object' ? ctx.srLevels : {};
+    const evidenceSummary = String(ctx.evidenceSummary || '').slice(0, 500);
+    const commanderV3 = ctx.commanderV3 && typeof ctx.commanderV3 === 'object' ? ctx.commanderV3 : null;
+    const chartReadout = ctx.chartReadout && typeof ctx.chartReadout === 'object' ? ctx.chartReadout : null;
+    const scoreboard = ctx.scoreboard && typeof ctx.scoreboard === 'object' ? ctx.scoreboard : null;
+
+    const formationLines = formations
+      .map(
+        (f: { name?: unknown; stage?: unknown; predictedDirection?: unknown; confidence?: unknown; triggerPrice?: unknown; targetPrice?: unknown; commentary?: unknown }) =>
+          `- ${String(f.name || '')} [${String(f.stage || '')}, Yön=${String(f.predictedDirection || '')} %${Number(f.confidence || 0)}, Tetik=${f.triggerPrice ?? '—'}, Hedef=${f.targetPrice ?? '—'}]: ${String(f.commentary || '').slice(0, 200)}`
+      )
+      .join('\n');
+
+    const v3GatesLine = Array.isArray(commanderV3?.gates)
+      ? commanderV3.gates
+          .slice(0, 11)
+          .map((g: { id?: unknown; passed?: unknown }) => `${String(g.id || '')}:${g.passed ? 'OK' : 'X'}`)
+          .join(' ')
+      : 'Yok';
+
+    const subTagsLine = Array.isArray(subPanel.tags)
+      ? subPanel.tags
+          .map((t: { name?: unknown; vote?: unknown; detail?: unknown }) => `${String(t.name || '')}=${String(t.vote || 'NÖTR')}(${String(t.detail || '').slice(0, 40)})`)
+          .join(' | ')
+      : '';
+
+    const macroAssetsLine = macro.assets && typeof macro.assets === 'object'
+      ? Object.entries(macro.assets as Record<string, { trend?: unknown; price?: unknown; change24hPct?: unknown; rsi14?: unknown; structure?: unknown }>)
+          .map(([k, a]) => `${k}:${String(a?.trend ?? '—')}(${a?.price ?? '—'}, 24s=${a?.change24hPct ?? '—'}%, RSI=${a?.rsi14 ?? '—'})`)
+          .join(' | ')
+      : 'Yok';
+
+    const liveContextBlock = [
+      `1. ÖNCELİKLİ MAKRO VERİLER (TAM SET):`,
+      `- Makro Ton & Rejim: ${String(macro.marketTone || 'NÖTR')} | Makro Skor: ${macro.macroScore ?? '—'}/100 | Rejim: ${String(macro.regimeTitle || '—')} | Çarpan: ×${macro.multiplier ?? '1.00'} (${String(macro.status || 'NÖTR')})`,
+      `- Hakimiyet & Endeksler: BTC.D=${macro.btcDominance ?? '—'}% | USDT.D=${macro.usdtDominance ?? '—'}% | ETH/BTC=${macro.ethBtcRatio ?? '—'} | Altcoin Sezonu=${macro.altcoinSeasonIndex ?? '—'} | F&G=${macro.fearGreedValue ?? '—'} (${String(macro.fearGreedLabel || '—')}, 7g=${macro.fearGreed7dTrend ?? '—'})`,
+      `- Likidite Nabzı & Rotasyon: ${String(macro.liquidityPulse || 'NÖTR')} (Skor=${macro.liquidityScore ?? '—'}) | Rotasyon=${String(macro.rotationPhase || '—')} (Altcoin Maruziyeti=${String(macro.altcoinExposure || '—')}) | Tavsiye=${String(macro.actionBias || '—')}`,
+      `- Makro Horizon (1D/1W/1M): 1D=${String(macro.horizonDaily || '—')} | 1W=${String(macro.horizonWeekly || '—')} | 1M=${String(macro.horizonMonthly || '—')} | Hiza=${String(macro.horizonAlignment || '—')}`,
+      `- Makro Korelasyon & Varlık Trendleri: BTC-USDT.D Corr=${macro.usdtCorr ?? '—'} | BTC-DXY Corr=${macro.dxyCorr ?? '—'} | Lead-Lag=${String(macro.leadLagNote || '—')}`,
+      `- Makro Varlık Matrisi: ${macroAssetsLine}`,
+      `- Balina (G-Katmanı) & Türev: ${String(layerG.status || 'NÖTR')} (×${Number(layerG.multiplier ?? 1).toFixed(2)}) · ${String(layerG.detail || '')} | FundingZ=${derivatives.fundingZScore ?? '—'} | OI Delta=${derivatives.oiDeltaPct ?? '—'}% | Orderbook Imbalance=${derivatives.imbalanceScore ?? '—'}`,
+      ``,
+      `2. FİYAT GRAFİĞİ İNDİKATÖR VERİLERİ (${symbol} · ${timeframe}):`,
+      `- Canlı Fiyat: $${price}${change24h !== null ? ` (${change24h >= 0 ? '+' : ''}${change24h.toFixed(2)}% 24s)` : ''} | Deterministik Karar: ${finalClass} | Güven: %${confidence} | Rejim: ${regime} | HTF: ${htf}`,
+      `- Aktif Grafik Katmanları: ${activeOverlays.length > 0 ? activeOverlays.join(', ') : 'Temiz (Sadece Fiyat)'}`,
+      `- Ana İndikatörler: RSI=${indicators.rsi ?? '—'} | ADX=${indicators.adx ?? '—'} | Chop=${indicators.choppiness ?? '—'} | RVOL=${indicators.rvol ?? '—'}x | Supertrend=${indicators.supertrend ?? '—'} | UTBot=${indicators.utBot ?? '—'} | Hull=${indicators.hull ?? '—'} | EMA21/50/200=${indicators.ema21 ?? '—'}/${indicators.ema50 ?? '—'}/${indicators.ema200 ?? '—'}`,
+      `- NQ-Ichimoku-Fusion (Kumo+TTM+QQE): Konum=${indicators.kumoPos ?? '—'} | TTM=${indicators.ttmColor ?? '—'} (${indicators.ttmVal ?? '—'}, Squeeze=${indicators.squeezeOn ? 'AÇIK' : 'KAPALI'}) | Durum=${indicators.ichimokuPoz ?? '—'} | Son=${indicators.ichimokuLatest ?? 'Yok'}`,
+      `- NQ Yapı & Destek/Direnç: POC=${srLevels.poc ?? '—'} | VAH=${srLevels.vah ?? '—'} | VAL=${srLevels.val ?? '—'} | En Yakın Destek=${srLevels.supports ?? '—'} | En Yakın Direnç=${srLevels.resistances ?? '—'}`,
+      `- Yapı Kırılımı & ChartReadout: ${String(structureForecast.headline || 'Beklemede')} (Tahmin=${String(structureForecast.predictedDirection || 'KARARSIZ')} %${Number(structureForecast.strengthPct || 0)}) | Yapı=${String(chartReadout?.structure?.state || '—')} | Faz=${String(chartReadout?.trend?.phase || '—')} | İptal=${Array.isArray(chartReadout?.invalidations) && chartReadout.invalidations[0] ? `$${chartReadout.invalidations[0].level}` : '—'}`,
+      ``,
+      `3. ALT İNDİKATÖR GRAFİKLERİ & OSİLATÖR PANELLERİ:`,
+      `- Alt Panel Konsensüsü: ${String(subPanel.consensus || 'Belirsiz')} (Net=${Number(subPanel.netScore ?? 0)}, Uyum=${Number(subPanel.alignedCount ?? 0)}/${Number(subPanel.totalCount ?? 8)}, Makro Uyum=${subPanel.macroAligned ? 'Evet' : 'Hayır'}) — ${String(subPanel.summary || '')}`,
+      subTagsLine ? `- 8 Alt Motor Oyu: ${subTagsLine}` : '',
+      `- Bileşik Dönüş (Tepe/Dip): Değer=${indicatorCharts.composite ?? '—'} / Sinyal=${indicatorCharts.compositeSignal ?? '—'} | Son İşaret=${indicatorCharts.compositeLast ?? '—'}`,
+      `- TDI Pro: RSI=${indicatorCharts.tdiRsi ?? '—'} / MBL=${indicatorCharts.tdiMbl ?? '—'} | Son=${indicatorCharts.tdiLast ?? '—'} | Uyumsuzluk=${indicatorCharts.tdiDiv ?? 'Yok'}`,
+      `- QQE Mod & STC: QQE=${indicatorCharts.qqeZone ?? '—'} (Hist=${indicatorCharts.qqeHist ?? '—'}) | STC=${indicatorCharts.stc ?? '—'} (${indicatorCharts.stcZone ?? '—'}, Son=${indicatorCharts.stcLast ?? '—'})`,
+      `- Smart Flow & FlowPulse: CMF=${indicatorCharts.cmf ?? '—'} | Imbalance=${indicatorCharts.flowImbalance ?? '—'} | Absorpsiyon=${indicatorCharts.flowAbsorption ?? 'Yok'} | QuantumTrend=${indicatorCharts.quantumTrend ?? '—'} | ReversalMatrix=${indicatorCharts.reversalMatrixLast ?? '—'}`,
+      ``,
+      `4. 100+ MUM FORMASYONLARI & KOMUTAN KAPILARI:`,
+      formationLines || '- Belirgin çoklu mum formasyonu yok.',
+      commanderV3
+        ? `- V3 Komutan Kapıları: ${String(commanderV3.statusLabel || '—')} | Kalibrasyon=${String(commanderV3.calibrationLabel || 'KALİBRASYON YOK')} | Net R:R=${Number(commanderV3.netRR ?? 0)}x | INVARIANT=${commanderV3.invariantPassed ? 'TEMİZ' : 'VETO'} | Kapılar=[${v3GatesLine}]`
+        : `- INVARIANT_CORE: ${INVARIANT_CORE_HASH}`,
+      scoreboard
+        ? `- Canlı Scoreboard: Çözülen=${Number(scoreboard.resolvedCount || 0)}, Win=%${Number(scoreboard.winRatePct || 0)}, Beklenti=${Number(scoreboard.expectancyR || 0)}R`
+        : '',
+      `- Kanıt Özeti: ${evidenceSummary || 'Yok'}`,
+      ``,
+      `5. HESAPLANMIŞ İŞLEM SEVİYELERİ:`,
+      `- Yön: ${String(tradePlan.direction || 'BEKLE')} | Giriş: $${Number(tradePlan.entry || price)} (Retest Bölgesi: $${Number(tradePlan.retestZoneLow || 0)} - $${Number(tradePlan.retestZoneHigh || 0)}) | TP1: $${Number(tradePlan.tp1 || 0)} | TP2: $${Number(tradePlan.tp2 || 0)} | TP3: $${Number(tradePlan.tp3 || 0)} | İptal(SL): $${Number(tradePlan.stopLoss || 0)} | R:R=${Number(tradePlan.riskReward || 0)}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const conversationTranscript = sanitizedMessages
+      .map((m: { role: string; text: string }) => `${m.role === 'user' ? 'KULLANICI' : 'NEXUS BOT'}: ${m.text}`)
+      .join('\n\n');
+
+    const fullPrompt = `${liveContextBlock}\n\nSOHBET GEÇMİŞİ VE SORU:\n${conversationTranscript}\n\nNEXUS BOT olarak yukarıdaki sıraya göre önce tüm makro verileri, sonra indikatör ve alt indikatör grafiklerini profesyonel trader bakışıyla yorumla ve sonunda SADECE net Giriş, TP1, TP2 ve TP3 seviyelerini ver:`;
+
+    let lastErr: unknown = null;
+    const candidateModels = [
+      NEXUS_CONFIG.aiModels.primary,
+      NEXUS_CONFIG.aiModels.primary,
+      NEXUS_CONFIG.aiModels.fallback,
+    ];
+
+    for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+      const modelId = candidateModels[attempt];
+      try {
+        const ai = getGeminiClient();
+        const response = await ai.models.generateContent({
+          model: modelId,
+          contents: fullPrompt,
+          config: {
+            systemInstruction:
+              'Sen kurumsal düzeyde eğitilmiş profesyonel bir kripto vadeli işlem quant trader ve NEXUS QE AI Botusun. HER YANITINDA KESİNLİKLE ŞU SIRA VE DİSİPLİNİ İZLE:\n' +
+              '1) ÖNCE MAKRO OKUMA: Tüm makro verileri (BTC.D, USDT.D, DXY, Likidite Nabzı, Rotasyon Fazı, Horizon 1D/1W/1M, Korelasyonlar, Balina/Türev akışı) okuyup piyasanın risk iştahını ve sermaye yönünü 1-2 keskin cümlede özetle.\n' +
+              '2) SONRA İNDİKATÖR VE ALT GRAFİK OKUMASI: Fiyat grafiğindeki ana göstergeleri (Ichimoku Kumo + TTM Squeeze + QQE, UT Bot/Supertrend, POC/Destek-Direnç, 100+ mum formasyonları) ve alt indikatör grafiklerini (Composite Reversal tepe/dip, TDI Pro uyumsuzluk, STC, Smart Flow/CVD, FlowPulse) çapraz okuyup profesyonel trader gözüyle kaliteli, çelişki/teyitleri yakalayan 2-3 kısa teknik tespit yaz.\n' +
+              '3) SONUÇ BÖLÜMÜ (SADECE SEVİYELER): Yorumun sonunda gereksiz uzatma, dolgu paragrafı veya ekstra kalabalık olmadan SADECE şu 4 satırlık net planı ver:\n' +
+              'Durum/Yön: [AL / SAT veya BEKLE (Koşullu Tetik)]\n' +
+              'Giriş: $...\n' +
+              'TP1: $...\n' +
+              'TP2: $...\n' +
+              'TP3: $...\n' +
+              'ASİMETRİK GÜVENLİK KURALI: Deterministik karar BEKLE iken asla aktif piyasa AL veya SAT emri uydurma; giriş satırında "Koşullu Tetik ($...)" yazarak teknik tetik seviyesini ve TP1/TP2/TP3 hedeflerini paylaş. KALİBRASYON YOK ise uydurma kazanma yüzdesi yazma. Türkçe, net, sıfır gevezelik ve profesyonel trader tonuyla yanıt ver.',
+            ...(modelId === NEXUS_CONFIG.aiModels.primary
+              ? {
+                  thinkingConfig: {
+                    thinkingLevel: ThinkingLevel.LOW,
+                  },
+                }
+              : {}),
+          },
+        });
+        const reply = response.text?.trim();
+        if (!reply) throw new Error('Bot boş yanıt döndürdü.');
+        return res.json({ ok: true, reply, model: modelId });
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const status =
+          typeof (err as { status?: number; statusCode?: number })?.statusCode === 'number'
+            ? (err as { statusCode: number }).statusCode
+            : typeof (err as { status?: number })?.status === 'number'
+            ? (err as { status: number }).status
+            : 0;
+        const isTransient =
+          status === 503 || status === 502 || status === 429 || /UNAVAILABLE|high demand|network|timeout|ECONNRESET/i.test(msg);
+        if (attempt < candidateModels.length - 1 && isTransient) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 450 : 250));
+          continue;
+        }
+        break;
+      }
+    }
+
+    const errMsg = lastErr instanceof Error ? lastErr.message : 'AI Bot yanıt veremedi.';
+    const explicitCode =
+      typeof (lastErr as { statusCode?: number })?.statusCode === 'number'
+        ? (lastErr as { statusCode: number }).statusCode
+        : typeof (lastErr as { status?: number })?.status === 'number'
+        ? (lastErr as { status: number }).status
+        : 500;
+    if (explicitCode === 403 || explicitCode === 400 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(errMsg)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Gemini API anahtarı geçersiz veya yetkisiz. Lütfen Settings > Secrets panelinden kontrol edin.',
+      });
+    }
+    if (explicitCode === 429 || /RESOURCE_EXHAUSTED|quota/i.test(errMsg)) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Gemini API kullanım kotasına ulaşıldı. Kısa süre sonra tekrar deneyin.',
+      });
+    }
+    return res.status(explicitCode === 503 ? 503 : 500).json({
+      ok: false,
+      error: /UNAVAILABLE|high demand|503/i.test(errMsg)
+        ? 'AI modeli şu an yoğun. Birkaç saniye sonra tekrar deneyin.'
+        : errMsg,
+    });
+  });
+
+  // In-memory LRU cache by inputHash for NEXUS AGENT decisions (prevents burning quota on unchanged closed bars)
+  const agentSynthesisCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+  app.post('/api/gemini/agent-synthesize', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || !Array.isArray(body.candidates) || body.candidates.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Geçersiz ajan aday paketi.' });
+    }
+
+    const candidates = body.candidates.slice(0, 8);
+    const cacheKey = String(body.inputHash || candidates.map((c: { inputHash?: unknown }) => String(c?.inputHash || '')).join('|')).slice(0, 200);
+    const cached = cacheKey ? agentSynthesisCache.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json({ ...cached.payload, cached: true });
+    }
+
+    interface CompactCandidate {
+      symbol: string;
+      timeframe: string;
+      side: string;
+      mode: 'SCALP' | 'SWING';
+      state: string;
+      score: number;
+      netRR: number;
+      leverage: number;
+      entryPrice: number;
+      stop: number;
+      tp1: number;
+      tp2: number;
+      regime: string;
+      htfBias: string;
+      nEff: number;
+      vetoReasons: string[];
+      reasons: string[];
+      conflicts: string[];
+    }
+
+    const compactPack: CompactCandidate[] = candidates.map((c: Record<string, unknown>) => ({
+      symbol: String(c.symbol || ''),
+      timeframe: String(c.timeframe || ''),
+      side: String(c.side || 'BEKLE'),
+      mode: c.mode === 'SCALP' ? 'SCALP' : 'SWING',
+      state: String(c.state || 'İZLE'),
+      score: Number(c.score || 50),
+      netRR: Number(c.netRR || 0),
+      leverage: Number(c.leverage || 0),
+      entryPrice: Number(c.entryPrice || 0),
+      stop: Number(c.stop || 0),
+      tp1: Number(c.tp1 || 0),
+      tp2: Number(c.tp2 || 0),
+      regime: String(c.regime || 'RANGE'),
+      htfBias: String(c.htfBias || ''),
+      nEff: Number(c.nEff || 0),
+      vetoReasons: Array.isArray(c.vetoReasons) ? c.vetoReasons.slice(0, 3).map(String) : [],
+      reasons: Array.isArray(c.reasons) ? c.reasons.slice(0, 3).map(String) : [],
+      conflicts: Array.isArray(c.conflicts) ? c.conflicts.slice(0, 3).map(String) : [],
+    }));
+
+    const agentSchema = {
+      type: Type.OBJECT,
+      properties: {
+        picks: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              symbol: { type: Type.STRING },
+              verdict: { type: Type.STRING, enum: ['AL', 'BEKLE', 'ATLA'] },
+              mode: { type: Type.STRING, enum: ['SCALP', 'SWING'] },
+              entryPrice: { type: Type.NUMBER },
+              stop: { type: Type.NUMBER },
+              tp1: { type: Type.NUMBER },
+              reasons: { type: Type.ARRAY, items: { type: Type.STRING } },
+              risks: { type: Type.ARRAY, items: { type: Type.STRING } },
+              conflictNote: { type: Type.STRING },
+            },
+            required: ['symbol', 'verdict', 'mode', 'entryPrice', 'stop', 'tp1', 'reasons', 'risks'],
+          },
+        },
+      },
+      required: ['picks'],
+    };
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: NEXUS_CONFIG.aiModels.primary,
+        contents: `Aşağıdaki MarketState adaylarını incele ve en fazla 3 seçimi doğrulanabilir araç sayılarıyla döndür:\n${JSON.stringify(compactPack)}`,
+        config: {
+          systemInstruction:
+            'Sen NEXUS AGENT’sın: kripto vadeli işlem karar ajanı.\n' +
+            'Kurallar:\n' +
+            '1. Sayıları yalnızca araç çıktılarından kopyala; kendin hesaplama veya tahmin yazma.\n' +
+            '2. vetoReasons doluysa veya side=BEKLE ise verdict mutlaka BEKLE veya ATLA olmalı; asla AL verme.\n' +
+            '3. Kanıt çelişkiliyse BEKLE de, zorla yön verme.\n' +
+            '4. Her kararda 3 kısa gerekçe, 2 risk ve varsa çelişki notu yaz.\n' +
+            '5. Garantili kazanç dili kullanma; tamamen Türkçe ve sade yaz.',
+          responseMimeType: 'application/json',
+          responseSchema: agentSchema,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const parsed = JSON.parse((response.text || '{}').trim()) as {
+        picks?: {
+          symbol: string;
+          verdict: 'AL' | 'BEKLE' | 'ATLA';
+          mode: 'SCALP' | 'SWING';
+          entryPrice: number;
+          stop: number;
+          tp1: number;
+          reasons: string[];
+          risks: string[];
+          conflictNote?: string;
+        }[];
+      };
+
+      const rawPicks = Array.isArray(parsed.picks) ? parsed.picks.slice(0, 3) : [];
+      // Strict ±0.05% validator against tool values (§3.2 & §14.3)
+      const validatedPicks = rawPicks.map((p) => {
+        const ref = compactPack.find((c: CompactCandidate) => c.symbol === p.symbol);
+        if (!ref) return null;
+        const withinTol = (a: number, b: number) =>
+          b > 0 ? Math.abs(a - b) / b <= 0.0005 : a === b;
+        const pricesValid =
+          withinTol(Number(p.entryPrice), ref.entryPrice) &&
+          withinTol(Number(p.stop), ref.stop) &&
+          withinTol(Number(p.tp1), ref.tp1);
+        const vetoBlocked = ref.vetoReasons.length > 0 || ref.side === 'BEKLE';
+        return {
+          symbol: ref.symbol,
+          verdict: vetoBlocked ? 'BEKLE' : p.verdict,
+          mode: ref.mode,
+          entryPrice: ref.entryPrice,
+          stop: ref.stop,
+          tp1: ref.tp1,
+          priceValidated: pricesValid,
+          reasons: (Array.isArray(p.reasons) && p.reasons.length > 0 ? p.reasons : ref.reasons).slice(0, 3),
+          risks: (Array.isArray(p.risks) && p.risks.length > 0 ? p.risks : ['Stop ihlalinde plan geçersizdir.']).slice(0, 2),
+          conflictNote: pricesValid
+            ? String(p.conflictNote || '').slice(0, 220)
+            : 'Doğrulayıcı uyarısı: LLM fiyat sapması reddedildi, deterministik araç değerleri korundu.',
+        };
+      }).filter(Boolean);
+
+      const out = {
+        ok: true,
+        aiOnline: true,
+        model: NEXUS_CONFIG.aiModels.primary,
+        picks: validatedPicks,
+      };
+      if (cacheKey) {
+        if (agentSynthesisCache.size >= 80) {
+          const oldest = agentSynthesisCache.keys().next().value;
+          if (oldest) agentSynthesisCache.delete(oldest);
+        }
+        agentSynthesisCache.set(cacheKey, { expiresAt: Date.now() + 5 * 60_000, payload: out });
+      }
+      return res.json(out);
+    } catch {
+      // §1 Rule-based fallback when LLM is offline/busy
+      return res.json({
+        ok: true,
+        aiOnline: false,
+        model: 'deterministic-fallback',
+        picks: compactPack.slice(0, 3).map((ref: CompactCandidate) => ({
+          symbol: ref.symbol,
+          verdict: ref.vetoReasons.length > 0 || ref.side === 'BEKLE' ? 'BEKLE' : 'AL',
+          mode: ref.mode,
+          entryPrice: ref.entryPrice,
+          stop: ref.stop,
+          tp1: ref.tp1,
+          priceValidated: true,
+          reasons: ref.reasons,
+          risks: ['AI çevrimdışı — kural tabanlı deterministik motor kararı gösteriliyor.'],
+          conflictNote: ref.conflicts[0] || '',
+        })),
+      });
+    }
+  });
+
+  // §2.1 Visual Second Opinion: Secondary confirmation against deterministic detector (NEVER standalone signal)
+  app.post('/api/gemini/visual-second-opinion', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.imageBase64 !== 'string') {
+      return res.status(400).json({ ok: false, error: 'Geçersiz grafik görseli.' });
+    }
+    const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(body.imageBase64);
+    if (!match || match[2].length > 2_000_000) {
+      return res.status(400).json({ ok: false, error: 'Yalnızca 2MB altı PNG/JPEG grafik desteklenir.' });
+    }
+    const mimeType = match[1];
+    const data = match[2];
+    const symbol = String(body.symbol || 'BTCUSDT').slice(0, 24);
+    const timeframe = String(body.timeframe || '1h').slice(0, 10);
+    const detectorPatterns = Array.isArray(body.detectorPatterns)
+      ? body.detectorPatterns.slice(0, 5).map((p: { name?: unknown; direction?: unknown; qScore?: unknown }) => ({
+          name: String(p?.name || ''),
+          direction: String(p?.direction || ''),
+          qScore: Number(p?.qScore || 0),
+        }))
+      : [];
+
+    const visionSchema = {
+      type: Type.OBJECT,
+      properties: {
+        detectedNames: { type: Type.ARRAY, items: { type: Type.STRING } },
+        verdict: { type: Type.STRING, enum: ['UYUŞUYOR', 'ÇELİŞİYOR', 'BELİRSİZ'] },
+        note: { type: Type.STRING },
+      },
+      required: ['detectedNames', 'verdict', 'note'],
+    };
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: NEXUS_CONFIG.aiModels.primary,
+        contents: {
+          parts: [
+            { inlineData: { mimeType, data } },
+            {
+              text:
+                `Sembol: ${symbol} (${timeframe}). Deterministik formasyon dedektörü çıktısı: ${JSON.stringify(detectorPatterns)}. ` +
+                `Sadece görseldeki mum yapısına bakarak hangi formasyonu gördüğünü söyle ve dedektörle uyuşup uyuşmadığını değerlendir. Tek başına al/sat sinyali verme.`,
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'Sen teknik analiz görsel ikinci görüş doğrulayıcısısın. Yalnızca sade mum grafiğine bakarak gördüğün formasyon adını ve deterministik dedektörle uyumunu (UYUŞUYOR / ÇELİŞİYOR / BELİRSİZ) Türkçe 1-2 cümlede yaz. Asla tek başına al/sat emri verme.',
+          responseMimeType: 'application/json',
+          responseSchema: visionSchema,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const parsed = JSON.parse((response.text || '{}').trim()) as {
+        detectedNames?: string[];
+        verdict?: 'UYUŞUYOR' | 'ÇELİŞİYOR' | 'BELİRSİZ';
+        note?: string;
+      };
+
+      return res.json({
+        ok: true,
+        opinion: {
+          verdict: parsed.verdict || 'BELİRSİZ',
+          detectedNames: Array.isArray(parsed.detectedNames) ? parsed.detectedNames.slice(0, 3).map(String) : [],
+          note: String(parsed.note || 'Görsel ikinci görüş tamamlandı.'),
+          checkedAt: Date.now(),
+          model: NEXUS_CONFIG.aiModels.primary,
+        },
+      });
+    } catch {
+      return res.json({
+        ok: true,
+        opinion: {
+          verdict: 'BELİRSİZ',
+          detectedNames: [],
+          note: 'Görsel AI servisi şu an yanıt veremedi; deterministik dedektör sonuçları esas alınıyor.',
+          checkedAt: Date.now(),
+          model: 'offline',
+        },
+      });
+    }
+  });
 
   // Strict JSON barrier for any unmatched /api route so Vite SPA HTML fallback never triggers
   app.use('/api', (_req, res) => {

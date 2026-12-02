@@ -6,11 +6,14 @@ import {
   DerivativesData,
   MacroData,
   OnChainWhaleData,
+  ProbabilityCalibrationModel,
+  ScannerCoinRow,
   SignalAssessment,
   Ticker24h,
   Timeframe,
 } from '../types/nexus';
 import { evaluateSignalEngine } from '../engine/signalEngine';
+import { ScoreboardMetrics } from '../engine/outcomeResolver';
 import { fetchDerivativesData, fetchFuturesKlines } from '../services/marketData';
 import { FALLBACK_TOP_200_SYMBOLS } from '../services/universe';
 import { formatCompactUsd, formatPct, formatPrice } from '../utils/format';
@@ -26,6 +29,9 @@ interface AnalysisViewProps {
   universe?: string[];
   tickers?: Map<string, Ticker24h>;
   macro?: MacroData | null;
+  scannerRows?: ScannerCoinRow[];
+  calibrationModel?: ProbabilityCalibrationModel | null;
+  scoreboard?: ScoreboardMetrics | null;
   onSelectSymbol?: (sym: string) => void;
   onOpenCoin?: (sym: string) => void;
 }
@@ -43,6 +49,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   universe = FALLBACK_TOP_200_SYMBOLS,
   tickers,
   macro,
+  scannerRows,
+  calibrationModel,
+  scoreboard,
   onSelectSymbol,
   onOpenCoin,
 }) => {
@@ -158,6 +167,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
               derivatives: resolvedDeriv,
               onChain,
               macro,
+              scannerRows,
+              calibrationModel,
+              scoreboard,
               weights: settings.weights,
               params: settings.indicatorParams,
               confidenceThreshold: settings.confidenceThreshold,
@@ -268,10 +280,16 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
 
     let macroSteering = 'Makro rejim dengeli — teknik seviye ve hacim teyidi öncelikli.';
     if (macroIntel) {
-      macroSteering =
+      const baseNote =
         analysisSymbol === 'BTCUSDT'
           ? macroIntel.btcEffectNote
           : `${macroIntel.regimeTitle}: ${macroIntel.altcoinEffectNote}`;
+      const liqPart = macroIntel.liquidityPulse ? ` · Likidite: ${macroIntel.liquidityPulse.label}` : '';
+      const rotPart = macroIntel.rotationPhase ? ` · ${macroIntel.rotationPhase.label}` : '';
+      const icfPart = primaryAssessment.nqSuite?.ichimokuFusion
+        ? ` · Kumo-Fusion: ${primaryAssessment.nqSuite.ichimokuFusion.cloudPos} / ${primaryAssessment.nqSuite.ichimokuFusion.momentumLabel}`
+        : '';
+      macroSteering = `${baseNote}${liqPart}${rotPart}${icfPart}`;
     }
 
     return { horizonText, isLongHorizon, directionAdvice, macroSteering };

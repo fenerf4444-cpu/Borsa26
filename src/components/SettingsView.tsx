@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { BookOpen, Cloud, Download, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Upload } from 'lucide-react';
-import { AggressivenessProfile, AppSettings } from '../types/nexus';
+import { BookOpen, Cloud, Download, Layers, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Upload } from 'lucide-react';
+import { AggressivenessProfile, AppSettings, OverlayConfig } from '../types/nexus';
 import {
   DEFAULT_SETTINGS,
   exportAllLocalData,
@@ -226,6 +226,22 @@ const INDICATOR_DOCS: IndicatorDocItem[] = [
     howToRead: 'POC ve Bullish OB/FVG kesişimleri yüksek olasılıklı kurumsal tepki noktalarıdır.',
   },
   {
+    name: 'NQ-Ichimoku-Fusion (Kumo + QQE/Squeeze)',
+    category: 'ANA GRAFİK',
+    tf: '15m – 1d',
+    regime: 'Bulut Kırılımı & Momentum Teyidi',
+    purpose: 'Ichimoku Kumo bulut kırılımı ve Kijun/Kumo retestlerini QQE Mod + TTM Squeeze momentum ivmesi ve RVOL ile doğrulayarak giriş (KUMO-F AL/SAT) ve çıkış sinyalleri üretir.',
+    howToRead: 'Fiyat bulut üstüne çıkarken QQE ve Squeeze pozitif ise KUMO-F AL üretir (SL Kumo/Kijun altı). Kijun ve momentum desteği kaybedildiğinde KUMO ÇIKIŞ işaretlenir.',
+  },
+  {
+    name: 'PatternOverlay (100+ Mum Formasyonları)',
+    category: 'ANA GRAFİK',
+    tf: '15m – 1w',
+    regime: 'Yapısal & Çoklu Mum Formasyonu',
+    purpose: 'Son 100–240 mumu tarayarak OBO/TOBO, Yükselen/Alçalan Takoz, Bayrak, Fincan Kulp, Üçgen ve Çift Tepe/Dip şekillerini grafikte silik hatlarla çizer.',
+    howToRead: 'Grafikteki silik formasyon çizgisine veya başlık etiketine tıklayarak beklenen yönü, tetik eşiğini, ölçülü hedefi ve iptal seviyesini görüntüleyin.',
+  },
+  {
     name: 'Sinyal Motoru: Connors RSI, 5P Diverjans, Lorentzian & G Katmanı',
     category: 'SİNYAL MOTORU',
     tf: 'Tüm Zaman Dilimleri',
@@ -303,6 +319,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     }
     onUpdateSettings({ ...settings, notificationsEnabled: checked });
+  };
+
+  const isCleanMode = useMemo(() => {
+    const ov = settings.overlays;
+    return (
+      ov.trendlines === true &&
+      (Object.keys(ov) as (keyof OverlayConfig)[]).every((k) =>
+        k === 'trendlines' ? ov[k] === true : ov[k] === false
+      )
+    );
+  }, [settings.overlays]);
+
+  const handleToggleCleanMode = (enable: boolean) => {
+    const PRE_CLEAN_KEY = 'nexus_qe_pre_clean_overlays_v1';
+    if (enable) {
+      try {
+        localStorage.setItem(PRE_CLEAN_KEY, JSON.stringify(settings.overlays));
+      } catch {
+        // Ignore storage error
+      }
+      const nextOv = { ...settings.overlays };
+      (Object.keys(nextOv) as (keyof OverlayConfig)[]).forEach((k) => {
+        nextOv[k] = k === 'trendlines';
+      });
+      onUpdateSettings({ ...settings, overlays: nextOv });
+      setStatusMsg('Temiz Grafik Modu açıldı (yalnızca fiyat aksiyonu + ince trend çizgileri).');
+    } else {
+      let restore: OverlayConfig | null = null;
+      try {
+        const raw = localStorage.getItem(PRE_CLEAN_KEY);
+        if (raw) restore = JSON.parse(raw) as OverlayConfig;
+      } catch {
+        restore = null;
+      }
+      const hasContent =
+        restore &&
+        (Object.keys(restore) as (keyof OverlayConfig)[]).some(
+          (k) => k !== 'trendlines' && Boolean(restore?.[k])
+        );
+      onUpdateSettings({
+        ...settings,
+        overlays: hasContent && restore ? { ...settings.overlays, ...restore } : { ...DEFAULT_SETTINGS.overlays },
+      });
+      setStatusMsg('Önceki grafik katmanları geri yüklendi.');
+    }
+  };
+
+  const handleResetDefaultOverlays = () => {
+    onUpdateSettings({
+      ...settings,
+      overlays: { ...DEFAULT_SETTINGS.overlays },
+    });
+    setStatusMsg('Grafik katmanları başlangıç ayarına (UT Bot + Destek/Direnç + PatternOverlay) sıfırlandı.');
   };
 
   return (
@@ -578,6 +647,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>İzleme Listesinde GÜÇLÜ Sinyal Bildirimi</span>
           </label>
           </div>
+        </div>
+      </div>
+
+      {/* Chart Appearance & Layer Persistence Settings */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-sky-500 shrink-0" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Grafik Görünümü &amp; Katman Tercihleri
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                İlk açılışta yalnızca UT Bot, Destek/Direnç ve PatternOverlay açık gelir; yaptığınız tüm katman değişiklikleri kapanışta kalıcı olarak saklanır.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleResetDefaultOverlays}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Başlangıç Katmanlarına Dön</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] px-3 py-2.5 cursor-pointer">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-white">Temiz Mod (Fiyat + İnce Trend)</div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Tüm ikincil katmanları kapatır, ince trend çizgilerini korur.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={isCleanMode}
+              onChange={(e) => handleToggleCleanMode(e.target.checked)}
+              className="accent-sky-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] px-3 py-2.5 cursor-pointer">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-white">UT + Nadaraya Kombinasyonu</div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Erken Tepe/Dip + UT Bot &amp; büyük hacim tuzak korumalı net AL/SAT noktaları.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.overlays.utNadaraya}
+              onChange={(e) =>
+                onUpdateSettings({
+                  ...settings,
+                  overlays: { ...settings.overlays, utNadaraya: e.target.checked },
+                })
+              }
+              className="accent-sky-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] px-3 py-2.5 cursor-pointer">
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-white">PatternOverlay (Formasyonlar)</div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                100+ mum formasyonunu silik hatlarla çizer (tıklanabilir).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.overlays.patternOverlay}
+              onChange={(e) =>
+                onUpdateSettings({
+                  ...settings,
+                  overlays: { ...settings.overlays, patternOverlay: e.target.checked },
+                })
+              }
+              className="accent-sky-500 shrink-0"
+            />
+          </label>
         </div>
       </div>
 

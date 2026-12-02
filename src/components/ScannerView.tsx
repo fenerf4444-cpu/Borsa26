@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, RefreshCw, Search, Star, Table, LayoutGrid } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, RefreshCw, Search, Star, Table, LayoutGrid } from 'lucide-react';
 import { MacroData, ScannerCoinRow } from '../types/nexus';
 import { ScannerFilterState } from '../utils/storage';
 import { formatPct, formatPrice, formatTimeAgo } from '../utils/format';
@@ -19,6 +19,10 @@ interface ScannerViewProps {
 }
 
 type SortKey =
+  | 'symbol'
+  | 'price'
+  | 'change24h'
+  | 'signalRank'
   | 'primaryScore'
   | 'confidence'
   | 'tfAlignmentScore'
@@ -28,9 +32,25 @@ type SortKey =
   | 'atrPct'
   | 'rvol'
   | 'riskReward'
-  | 'fundingZ'
-  | 'oiDeltaPct'
-  | 'change24h';
+  | 'tfBullCount'
+  | 'bub3Value'
+  | 'momentumCombo'
+  | 'patternRank'
+  | 'entryQualityRank';
+
+const SORT_OPTIONS: { key: SortKey; label: string }[] = [
+  { key: 'primaryScore', label: 'Skor' },
+  { key: 'confidence', label: 'Güven' },
+  { key: 'signalRank', label: 'Sinyal' },
+  { key: 'tfAlignmentScore', label: 'TF Uyum' },
+  { key: 'change24h', label: '24s %' },
+  { key: 'price', label: 'Fiyat' },
+  { key: 'riskReward', label: 'R:R' },
+  { key: 'rsi', label: 'RSI' },
+  { key: 'adx', label: 'ADX' },
+  { key: 'rvol', label: 'RVOL' },
+  { key: 'symbol', label: 'Coin (A-Z)' },
+];
 
 const PRESETS: { key: ScannerFilterState['preset']; label: string }[] = [
   { key: 'STRONG_BUY', label: 'En güçlü AL' },
@@ -109,24 +129,26 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const { top5Buy, top5Sell } = useMemo(() => {
     const buys = [...rows]
-      .filter((r) => r.primaryScore >= 56)
+      .filter((r) => r.regime !== 'CHOP' && (r.isConfirmed || (r.primaryScore >= 60 && r.confidence >= 66)))
       .sort(
         (a, b) =>
-          (b.isConfirmed ? 25 : 0) +
+          (b.isConfirmed ? 35 : 0) +
+          (b.isHtfAligned ? 15 : 0) +
           b.primaryScore +
           b.confidence * 0.5 -
-          ((a.isConfirmed ? 25 : 0) + a.primaryScore + a.confidence * 0.5)
+          ((a.isConfirmed ? 35 : 0) + (a.isHtfAligned ? 15 : 0) + a.primaryScore + a.confidence * 0.5)
       )
       .slice(0, 5);
 
     const sells = [...rows]
-      .filter((r) => r.primaryScore <= 44)
+      .filter((r) => r.regime !== 'CHOP' && (r.isConfirmed || (r.primaryScore <= 40 && r.confidence >= 66)))
       .sort(
         (a, b) =>
-          (b.isConfirmed ? 25 : 0) +
+          (b.isConfirmed ? 35 : 0) +
+          (b.isHtfAligned ? 15 : 0) +
           (100 - b.primaryScore) +
           b.confidence * 0.5 -
-          ((a.isConfirmed ? 25 : 0) + (100 - a.primaryScore) + a.confidence * 0.5)
+          ((a.isConfirmed ? 35 : 0) + (a.isHtfAligned ? 15 : 0) + (100 - a.primaryScore) + a.confidence * 0.5)
       )
       .slice(0, 5);
 
@@ -183,6 +205,56 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     };
   }, [macro, rows]);
 
+  const getSortValue = (r: ScannerCoinRow, key: SortKey): number | string => {
+    switch (key) {
+      case 'symbol':
+        return r.symbol;
+      case 'price':
+        return r.price;
+      case 'change24h':
+        return r.change24h;
+      case 'signalRank': {
+        const order: Record<string, number> = {
+          'GÜÇLÜ AL': 6,
+          AL: 5,
+          'ERKEN AL': 4,
+          BEKLE: 3,
+          'ERKEN SAT': 2,
+          SAT: 1,
+          'GÜÇLÜ SAT': 0,
+        };
+        return order[r.signalClass] ?? 3;
+      }
+      case 'tfBullCount':
+        return TF_KEYS.reduce((acc, tf) => {
+          const d = r.tfCells[tf]?.direction;
+          return acc + (d === 'AL' ? 1 : d === 'SAT' ? -1 : 0);
+        }, 0);
+      case 'bub3Value':
+        return r.bub3Value ?? 50;
+      case 'momentumCombo': {
+        const obvPts = r.obvSlope === 'UP' ? 1 : r.obvSlope === 'DOWN' ? -1 : 0;
+        const macdPts = r.macdHistDir === 'UP' ? 1 : r.macdHistDir === 'DOWN' ? -1 : 0;
+        return obvPts + macdPts;
+      }
+      case 'patternRank': {
+        const has4H = r.pattern4H && r.pattern4H !== '—' ? 1 : 0;
+        const has1D = r.pattern1D && r.pattern1D !== '—' ? 1 : 0;
+        return has4H + has1D;
+      }
+      case 'entryQualityRank': {
+        const q = String(r.entryQuality || '');
+        if (q.includes('A+')) return 4;
+        if (q.includes('A')) return 3;
+        if (q.includes('B')) return 2;
+        if (q.includes('C')) return 1;
+        return 0;
+      }
+      default:
+        return Number(r[key] ?? 0);
+    }
+  };
+
   const filteredAndSorted = useMemo(() => {
     const q = filters.search.trim().toUpperCase();
     const list = rows.filter((r) => {
@@ -204,9 +276,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     });
 
     list.sort((a, b) => {
-      const va = Number(a[sortKey] ?? 0);
-      const vb = Number(b[sortKey] ?? 0);
-      return sortAsc ? va - vb : vb - va;
+      const va = getSortValue(a, sortKey);
+      const vb = getSortValue(b, sortKey);
+      if (typeof va === 'string' && typeof vb === 'string') {
+        return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+      }
+      const na = Number(va);
+      const nb = Number(vb);
+      return sortAsc ? na - nb : nb - na;
     });
     return list;
   }, [rows, filters, watchlist, sortKey, sortAsc]);
@@ -624,7 +701,36 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             : 'Tarama başlatılmadı (otomatik tarama kapalı). Başlatmak için "Şimdi Tara" butonuna basın veya filtreleri gevşetin.'}
         </div>
       ) : viewMode === 'cards' ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        <div className="space-y-2.5">
+          {/* Mobile / Cards Sort Strip */}
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] px-3 py-2 text-xs">
+            <span className="text-[11px] font-mono text-slate-500 shrink-0">Sırala:</span>
+            <div className="flex items-center gap-1.5 flex-1 justify-end min-w-0">
+              <select
+                value={sortKey}
+                onChange={(e) => setSortKey(e.target.value as SortKey)}
+                aria-label="Sıralama ölçütü"
+                className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] px-2 text-xs font-mono"
+              >
+                {SORT_OPTIONS.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setSortAsc((v) => !v)}
+                aria-label={sortAsc ? 'Artan sıralama' : 'Azalan sıralama'}
+                className="h-8 px-2.5 inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] text-xs font-mono font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                {sortAsc ? <ArrowUp className="w-3.5 h-3.5 text-sky-500" /> : <ArrowDown className="w-3.5 h-3.5 text-sky-500" />}
+                <span>{sortAsc ? 'Artan' : 'Azalan'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {filteredAndSorted.map((row) => {
             const isStar = watchlist.includes(row.symbol);
             const sigColor = row.signalClass.includes('AL')
@@ -722,6 +828,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
             );
           })}
+          </div>
         </div>
       ) : (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] overflow-x-auto">
@@ -729,10 +836,66 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             <thead className="bg-slate-50 dark:bg-[#0b101b] text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
               <tr>
                 <th className="sticky left-0 z-10 bg-slate-50 dark:bg-[#0b101b] text-left px-3 py-2.5 font-semibold">
-                  Coin
+                  <button
+                    type="button"
+                    onClick={() => handleSort('symbol')}
+                    className={`inline-flex items-center gap-1 hover:text-sky-500 cursor-pointer ${
+                      sortKey === 'symbol' ? 'text-sky-500' : ''
+                    }`}
+                  >
+                    <span>Coin</span>
+                    {sortKey === 'symbol' ? (
+                      sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
+                    ) : (
+                      <ArrowUpDown className="w-3 h-3 opacity-35" />
+                    )}
+                  </button>
                 </th>
-                <th className="text-right px-2.5 py-2.5 font-semibold">Fiyat / 24s</th>
-                <th className="text-left px-2.5 py-2.5 font-semibold">Sinyal</th>
+                <th className="text-right px-2.5 py-2.5 font-semibold">
+                  <div className="inline-flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSort('price')}
+                      className={`inline-flex items-center gap-0.5 hover:text-sky-500 cursor-pointer ${
+                        sortKey === 'price' ? 'text-sky-500' : ''
+                      }`}
+                    >
+                      <span>Fiyat</span>
+                      {sortKey === 'price' && (sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
+                    </button>
+                    <span className="opacity-40">/</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSort('change24h')}
+                      className={`inline-flex items-center gap-0.5 hover:text-sky-500 cursor-pointer ${
+                        sortKey === 'change24h' ? 'text-sky-500' : ''
+                      }`}
+                    >
+                      <span>24s</span>
+                      {sortKey === 'change24h' ? (
+                        sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
+                      ) : sortKey !== 'price' ? (
+                        <ArrowUpDown className="w-3 h-3 opacity-35" />
+                      ) : null}
+                    </button>
+                  </div>
+                </th>
+                <th className="text-left px-2.5 py-2.5 font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('signalRank')}
+                    className={`inline-flex items-center gap-1 hover:text-sky-500 cursor-pointer ${
+                      sortKey === 'signalRank' ? 'text-sky-500' : ''
+                    }`}
+                  >
+                    <span>Sinyal</span>
+                    {sortKey === 'signalRank' ? (
+                      sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
+                    ) : (
+                      <ArrowUpDown className="w-3 h-3 opacity-35" />
+                    )}
+                  </button>
+                </th>
                 {(
                   [
                     ['primaryScore', 'Skor'],
@@ -750,18 +913,45 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSort(k)}
-                      className="inline-flex items-center gap-1 hover:text-sky-500 cursor-pointer"
+                      className={`inline-flex items-center gap-1 hover:text-sky-500 cursor-pointer ${
+                        sortKey === k ? 'text-sky-500' : ''
+                      }`}
                     >
                       <span>{lbl}</span>
-                      {sortKey === k && (sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
+                      {sortKey === k ? (
+                        sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 opacity-35" />
+                      )}
                     </button>
                   </th>
                 ))}
-                <th className="text-center px-2.5 py-2.5 font-semibold">6 TF (15m→1w)</th>
-                <th className="text-left px-2.5 py-2.5 font-semibold">BUB3</th>
-                <th className="text-left px-2.5 py-2.5 font-semibold">OBV / MACD</th>
-                <th className="text-left px-2.5 py-2.5 font-semibold">4H / 1D Formasyon</th>
-                <th className="text-left px-2.5 py-2.5 font-semibold">Kalite / Süre</th>
+                {(
+                  [
+                    ['tfBullCount', '6 TF (15m→1w)', 'text-center'],
+                    ['bub3Value', 'BUB3', 'text-left'],
+                    ['momentumCombo', 'OBV / MACD', 'text-left'],
+                    ['patternRank', '4H / 1D Formasyon', 'text-left'],
+                    ['entryQualityRank', 'Kalite / Süre', 'text-left'],
+                  ] as [SortKey, string, string][]
+                ).map(([k, lbl, align]) => (
+                  <th key={k} className={`${align} px-2.5 py-2.5 font-semibold`}>
+                    <button
+                      type="button"
+                      onClick={() => handleSort(k)}
+                      className={`inline-flex items-center gap-1 hover:text-sky-500 cursor-pointer ${
+                        sortKey === k ? 'text-sky-500' : ''
+                      }`}
+                    >
+                      <span>{lbl}</span>
+                      {sortKey === k ? (
+                        sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 opacity-35" />
+                      )}
+                    </button>
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 font-mono tabular-nums">

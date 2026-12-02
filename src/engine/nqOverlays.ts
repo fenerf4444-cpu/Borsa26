@@ -177,6 +177,7 @@ export function computeNqUtFusionX(
   let chShort = arr.low[0] + cfg.chandelierMult * atrSlow[0];
 
   let slowFlips = 0;
+  let lastSlowFlipIdx = -99;
   let lastConfirmed: NqUtFusionXSummary['lastConfirmed'] = null;
 
   for (let t = 0; t < n; t++) {
@@ -255,13 +256,15 @@ export function computeNqUtFusionX(
       if (prevFastDir === -1 && fastDir === 1) preSignal = 'PRE_AL';
       else if (prevFastDir === 1 && fastDir === -1) preSignal = 'PRE_SAT';
 
-      if (prevSlowDir === -1 && slowDir === 1 && fastDir === 1) {
+      if (prevSlowDir === -1 && slowDir === 1 && fastDir === 1 && t - lastSlowFlipIdx >= 8) {
         confirmedSignal = 'AL';
         slowFlips++;
+        lastSlowFlipIdx = t;
         lastConfirmed = { type: 'AL', time: candles[t].time, price: c };
-      } else if (prevSlowDir === 1 && slowDir === -1 && fastDir === -1) {
+      } else if (prevSlowDir === 1 && slowDir === -1 && fastDir === -1 && t - lastSlowFlipIdx >= 8) {
         confirmedSignal = 'SAT';
         slowFlips++;
+        lastSlowFlipIdx = t;
         lastConfirmed = { type: 'SAT', time: candles[t].time, price: c };
       }
     }
@@ -322,6 +325,8 @@ export function computeNqStructureAtlas(
   let structDir: 1 | -1 | 0 = 0;
   let brokenResPrice: number | null = null;
   let brokenSupPrice: number | null = null;
+  let lastSweepLowIdx = -99;
+  let lastSweepHighIdx = -99;
 
   for (let t = 0; t < n; t++) {
     const safeAtr = Math.max(atr[t], arr.close[t] * 0.001);
@@ -446,34 +451,38 @@ export function computeNqStructureAtlas(
 
       if (
         activeSupport !== null &&
+        t - lastSweepLowIdx >= 10 &&
         arr.low[t] < activeSupport - cfg.sweepEpsAtr * safeAtr &&
         arr.close[t] > activeSupport &&
         lowerWickRatio >= cfg.minWickRatio &&
         closeLoc >= 0.55
       ) {
+        lastSweepLowIdx = t;
         events.push({
           time: candles[t].time,
           barIndex: t,
           type: 'SWEEP_LOW',
           levelPrice: activeSupport,
           confirmedFromTime: candles[t].time,
-          label: 'Dip Likidite Süpürme',
+          label: 'Dip Sweep↑',
         });
       }
       if (
         activeResistance !== null &&
+        t - lastSweepHighIdx >= 10 &&
         arr.high[t] > activeResistance + cfg.sweepEpsAtr * safeAtr &&
         arr.close[t] < activeResistance &&
         upperWickRatio >= cfg.minWickRatio &&
         closeLoc <= 0.45
       ) {
+        lastSweepHighIdx = t;
         events.push({
           time: candles[t].time,
           barIndex: t,
           type: 'SWEEP_HIGH',
           levelPrice: activeResistance,
           confirmedFromTime: candles[t].time,
-          label: 'Tepe Likidite Süpürme',
+          label: 'Tepe Sweep↓',
         });
       }
     }
@@ -560,6 +569,9 @@ export function computeNqVectorTrend(
 
   const kama = calcKamaCausal(arr.close, 10, 2, 30);
   const kSlope = 8;
+  let lastBandBullIdx = -99;
+  let lastBandBearIdx = -99;
+  let lastBandSignal: NqVectorTrendSummary['lastBandSignal'] = null;
 
   for (let t = 0; t < n; t++) {
     const safeAtr = Math.max(atr[t], arr.close[t] * 0.001);
@@ -603,6 +615,62 @@ export function computeNqVectorTrend(
       phase = 'OLGUN';
     }
 
+    // Surgical Trend Band Pullback / Continuation Entry Detection (causal, closed bars)
+    let bandSignal: 'BAND_AL' | 'BAND_SAT' | null = null;
+    let bandSignalConf = 0;
+    if (t >= 30 && candles[t]?.isClosed !== false) {
+      const c = arr.close[t];
+      const o = arr.open[t];
+      const h = arr.high[t];
+      const l = arr.low[t];
+      const range = Math.max(h - l, c * 0.0005);
+      const closeLoc = (c - l) / range;
+      const bodyRatio = Math.abs(c - o) / range;
+      const prevClose = arr.close[t - 1];
+      const prevLow = arr.low[t - 1];
+      const prevHigh = arr.high[t - 1];
+
+      const touchedBandSupport = l <= pullbackTop + 0.12 * safeAtr || prevLow <= pullbackTop + 0.12 * safeAtr;
+      const heldBandFloor = l >= pullbackBottom - 0.65 * safeAtr && c >= pullbackMid;
+      const bullCandle = c > o && closeLoc >= 0.56 && bodyRatio >= 0.28 && c > prevClose;
+
+      const touchedBandResistance = h >= pullbackBottom - 0.12 * safeAtr || prevHigh >= pullbackBottom - 0.12 * safeAtr;
+      const heldBandCeiling = h <= pullbackTop + 0.65 * safeAtr && c <= pullbackMid;
+      const bearCandle = c < o && closeLoc <= 0.44 && bodyRatio >= 0.28 && c < prevClose;
+
+      if (
+        trendScore >= 0.28 &&
+        phase !== 'YATAY' &&
+        stDir[t] >= 0 &&
+        adx[t] >= 17 &&
+        touchedBandSupport &&
+        heldBandFloor &&
+        bullCandle &&
+        t - lastBandBullIdx >= 12 &&
+        t - lastBandBearIdx >= 6
+      ) {
+        bandSignal = 'BAND_AL';
+        bandSignalConf = Math.round(clip(68 + trendScore * 16 + (adx[t] >= 25 ? 6 : 0) + (diPlus[t] > diMinus[t] ? 5 : 0), 65, 95));
+        lastBandBullIdx = t;
+        lastBandSignal = { type: 'BAND_AL', time: candles[t].time, price: c, confidence: bandSignalConf };
+      } else if (
+        trendScore <= -0.28 &&
+        phase !== 'YATAY' &&
+        stDir[t] <= 0 &&
+        adx[t] >= 17 &&
+        touchedBandResistance &&
+        heldBandCeiling &&
+        bearCandle &&
+        t - lastBandBearIdx >= 12 &&
+        t - lastBandBullIdx >= 6
+      ) {
+        bandSignal = 'BAND_SAT';
+        bandSignalConf = Math.round(clip(68 + Math.abs(trendScore) * 16 + (adx[t] >= 25 ? 6 : 0) + (diMinus[t] > diPlus[t] ? 5 : 0), 65, 95));
+        lastBandBearIdx = t;
+        lastBandSignal = { type: 'BAND_SAT', time: candles[t].time, price: c, confidence: bandSignalConf };
+      }
+    }
+
     series.push({
       time: candles[t].time,
       trendScore: Number(trendScore.toFixed(4)),
@@ -612,6 +680,8 @@ export function computeNqVectorTrend(
       pullbackMid,
       phase,
       inPullbackZone,
+      bandSignal,
+      bandSignalConf,
     });
   }
 
@@ -623,6 +693,7 @@ export function computeNqVectorTrend(
     currentPhase: last.phase,
     inPullbackZone: last.inPullbackZone,
     distanceAtr: Number(((arr.close[n - 1] - last.pullbackMid) / lastAtr).toFixed(2)),
+    lastBandSignal,
   };
 }
 

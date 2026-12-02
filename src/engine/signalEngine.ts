@@ -16,17 +16,22 @@ import {
   NexusFeatureFlags,
   OnChainWhaleData,
   ProbabilityCalibrationModel,
+  ScannerCoinRow,
   SignalAssessment,
   SignalClass,
   SimpleDecisionVerdict,
   Timeframe,
   TradePlan,
   TrendDirection,
+  UtNadarayaComboSummary,
 } from '../types/nexus';
+import { DEFAULT_FEATURE_FLAGS, hashSignalInputs } from '../config/nexusConfig';
 import { buildDualEngineComparison, evaluateAdaptiveV3 } from './adaptiveV3/adaptiveEngine';
 import { computeBub3 } from './bub3';
 import { computeCalibratedConfluence } from './calibratedCore';
 import { computeAutoChartGeometry } from './chartGeometry';
+import { buildChartReadout } from './chartReadout';
+import { evaluateCommanderV3 } from './commanderV3';
 import {
   ConfirmedDivergenceEvent,
   DivergenceEngine,
@@ -34,10 +39,20 @@ import {
   RsiDivergence5PKind,
 } from './divergenceEngine';
 import { computeDynamicAtrSeries, computeEarlyPulse } from './earlyPulse';
-import { computeQQEMod, computeSchaffTrendCycle } from './quantumOscillators';
+import { ScoreboardMetrics } from './outcomeResolver';
+import {
+  computeMarketRegimeSeries,
+  computeQQEMod,
+  computeQuantumTrendOscillator,
+  computeSchaffTrendCycle,
+  computeSmartFlowOscillator,
+  computeSubPanelConfluence,
+} from './quantumOscillators';
 import { computeNqSuite } from './nqSubPanels';
 import { computeNxOmegaAssessment } from './nxOmega';
 import { computeTdiPro } from './tdiPro';
+import { computeUtNadarayaCombo } from './utNadarayaCombo';
+import { evaluateBigVolumeGate } from './volumeImpulseGuard';
 import {
   SeriesArrays,
   analyzeStructureAndSR,
@@ -97,6 +112,9 @@ export interface SignalEngineContext {
   riskPerTradePct: number;
   featureFlags?: NexusFeatureFlags;
   calibrationModel?: ProbabilityCalibrationModel | null;
+  scoreboard?: ScoreboardMetrics | null;
+  scannerRows?: ScannerCoinRow[];
+  shadowModeOverride?: boolean;
 }
 
 export { DivergenceEngine };
@@ -162,7 +180,8 @@ export function calculateMacroImpactMultiplier(
   symbol: string,
   direction: TrendDirection,
   macro: MacroData | null | undefined,
-  strongDivergenceRecovery = false
+  strongDivergenceRecovery = false,
+  scannerBreadthNorm = 0
 ): MacroImpactMultiplierResult {
   if (!macro || direction === 'NÖTR') {
     return {
@@ -184,11 +203,10 @@ export function calculateMacroImpactMultiplier(
   const dxyTrend = intel?.assets.DXY?.trend ?? 'YATAY';
   const btcTrend = intel?.assets.BTC?.trend ?? 'YATAY';
 
-  // Raw macro shift from BTC.D + USDT.D + DXY triad (-18 .. +18)
+  // Raw macro shift from BTC.D + USDT.D + DXY triad
   let triadBias = 0;
 
   if (!isBtc) {
-    // Altcoins: BTC.D düşüşü + USDT.D düşüşü + DXY düşüşü => En güçlü AL ortamı
     if (direction === 'AL') {
       triadBias += btcdomTrend === 'DÜŞÜŞ' ? 6 : btcdomTrend === 'YÜKSELİŞ' ? -6 : 0;
       triadBias += usdtdTrend === 'DÜŞÜŞ' ? 5 : usdtdTrend === 'YÜKSELİŞ' ? -6 : 0;
@@ -196,13 +214,11 @@ export function calculateMacroImpactMultiplier(
       if (btcTrend === 'YÜKSELİŞ' && btcdomTrend === 'DÜŞÜŞ') triadBias += 3;
       if (btcTrend === 'DÜŞÜŞ' && btcdomTrend === 'YÜKSELİŞ') triadBias -= 3;
     } else {
-      // Altcoin SAT: USDT.D↑ + DXY↑ + BTC.D↑ => Risk-off güçlenir
       triadBias += btcdomTrend === 'YÜKSELİŞ' ? 5 : btcdomTrend === 'DÜŞÜŞ' ? -5 : 0;
       triadBias += usdtdTrend === 'YÜKSELİŞ' ? 6 : usdtdTrend === 'DÜŞÜŞ' ? -5 : 0;
       triadBias += dxyTrend === 'YÜKSELİŞ' ? 4 : dxyTrend === 'DÜŞÜŞ' ? -4 : 0;
     }
   } else {
-    // BTC: USDT.D düşüşü + DXY düşüşü => BTC AL destekli; tersi => SAT destekli
     if (direction === 'AL') {
       triadBias += usdtdTrend === 'DÜŞÜŞ' ? 6 : usdtdTrend === 'YÜKSELİŞ' ? -6 : 0;
       triadBias += dxyTrend === 'DÜŞÜŞ' ? 5 : dxyTrend === 'YÜKSELİŞ' ? -5 : 0;
@@ -213,7 +229,6 @@ export function calculateMacroImpactMultiplier(
     }
   }
 
-  // Fallback level adjustments when historical series is not yet available
   if (!intel) {
     if (macro.usdtDominance !== null && macro.usdtDominance >= 6.5) {
       triadBias += direction === 'AL' ? -4 : 4;
@@ -230,27 +245,65 @@ export function calculateMacroImpactMultiplier(
         : isBtc
         ? intel.btcSellBoost
         : intel.altSellBoost;
-    triadBias = Math.round(triadBias * 0.5 + intelBoost * 0.5);
+    triadBias = Math.round(triadBias * 0.45 + intelBoost * 0.55);
+
+    // Integrate Liquidity Pulse (-100..+100), Rotation Phase, Horizon 1D/1W, and Correlation lead-lag
+    const liqScore = intel.liquidityPulse?.score ?? 0;
+    const dirSign = direction === 'AL' ? 1 : -1;
+    if (liqScore * dirSign >= 35) triadBias += 3;
+    else if (liqScore * dirSign <= -35) triadBias -= 4;
+
+    if (!isBtc && intel.rotationPhase) {
+      if (direction === 'AL' && intel.rotationPhase.altcoinExposure === 'YÜKSEK') triadBias += 2;
+      else if (direction === 'AL' && intel.rotationPhase.altcoinExposure === 'DEFANSİF') triadBias -= 3;
+      else if (direction === 'SAT' && intel.rotationPhase.altcoinExposure === 'DEFANSİF') triadBias += 2;
+    }
+
+    const hd = intel.horizonDiagnosis;
+    if (hd && (hd.daily || hd.weekly)) {
+      const dScore = hd.daily?.score ?? 50;
+      const wScore = hd.weekly?.score ?? 50;
+      const hScoreNorm = ((dScore - 50) * 0.65 + (wScore - 50) * 0.35) / 25;
+      if (hScoreNorm * dirSign >= 0.45) triadBias += 2;
+      else if (hScoreNorm * dirSign <= -0.45) triadBias -= 2;
+    }
+
+    if (intel.correlations && intel.correlations.btcVsUsdtD <= -0.55 && usdtdTrend === 'YÜKSELİŞ') {
+      triadBias += direction === 'AL' ? -2 : 2;
+    }
   }
 
-  triadBias = Math.max(-18, Math.min(18, triadBias));
+  // Fear & Greed / Altcoin Season extreme guard
+  if (macro.fearGreedValue !== null && macro.fearGreedValue !== undefined) {
+    if (direction === 'AL' && macro.fearGreedValue >= 82) triadBias -= 2;
+    if (direction === 'AL' && macro.fearGreedValue <= 20 && intel?.assets.USDTD?.trend === 'DÜŞÜŞ') triadBias += 2;
+  }
 
-  const multiplier = Number(Math.max(0.72, Math.min(1.26, 1 + triadBias * 0.015)).toFixed(2));
-  const rawScoreDelta = Math.round(triadBias * 0.55);
+  // Tarayıcı market breadth cross-tab nudge (-3..+3)
+  if (Math.abs(scannerBreadthNorm) >= 0.25) {
+    const breadthSign = direction === 'AL' ? scannerBreadthNorm : -scannerBreadthNorm;
+    triadBias += Math.round(Math.max(-3, Math.min(3, breadthSign * 3.2)));
+  }
+
+  triadBias = Math.max(-20, Math.min(20, triadBias));
+
+  const multiplier = Number(Math.max(0.68, Math.min(1.30, 1 + triadBias * 0.015)).toFixed(2));
+  const rawScoreDelta = Math.round(triadBias * 0.58);
   const scoreDelta = direction === 'AL' ? rawScoreDelta : -rawScoreDelta;
-  const confidenceDelta = Math.max(-15, Math.min(14, Math.round(triadBias * 0.75)));
+  const confidenceDelta = Math.max(-16, Math.min(15, Math.round(triadBias * 0.78)));
   const veto = triadBias <= -11 && !strongDivergenceRecovery;
 
   const status: 'GÜÇLENDİRİCİ' | 'VETO' | 'NÖTR' =
     veto || triadBias <= -7 ? 'VETO' : triadBias >= 5 ? 'GÜÇLENDİRİCİ' : 'NÖTR';
 
+  const liqTag = intel?.liquidityPulse ? ` · Likidite ${intel.liquidityPulse.label}` : '';
   const regimeSummary = intel?.regimeTitle || `BTC.D:${btcdomTrend} · USDT.D:${usdtdTrend} · DXY:${dxyTrend}`;
   const detail =
     status === 'GÜÇLENDİRİCİ'
-      ? `${regimeSummary} · ×${multiplier.toFixed(2)} çarpan (+${confidenceDelta} güven)`
+      ? `${regimeSummary}${liqTag} · ×${multiplier.toFixed(2)} çarpan (+${confidenceDelta} güven)`
       : status === 'VETO'
-      ? `${veto ? 'Makro Veto' : 'Ters Rüzgar'}: ${regimeSummary} · ×${multiplier.toFixed(2)} (${confidenceDelta} güven)`
-      : `${regimeSummary} · ×1.00 nötr`;
+      ? `${veto ? 'Makro Veto' : 'Ters Rüzgar'}: ${regimeSummary}${liqTag} · ×${multiplier.toFixed(2)} (${confidenceDelta} güven)`
+      : `${regimeSummary}${liqTag} · ×1.00 nötr`;
 
   return {
     multiplier,
@@ -384,6 +437,57 @@ function classifyDirectionFromCandles(candles?: Candle[]): TrendDirection {
   return 'NÖTR';
 }
 
+interface CachedHeavySignalBundle {
+  vp: ReturnType<typeof calcVolumeProfile>;
+  nw: ReturnType<typeof calcNonRepaintingNW>;
+  rsi: Float64Array;
+  connorsRsi: Float64Array;
+  invFisherRsi: Float64Array;
+  stoch: ReturnType<typeof calcStochRSI>;
+  macd: ReturnType<typeof calcMACD>;
+  wt: ReturnType<typeof calcWaveTrend>;
+  cci: Float64Array;
+  squeeze: ReturnType<typeof calcSqueezeMomentum>;
+  obv: Float64Array;
+  obvEma: Float64Array;
+  cmf: Float64Array;
+  cvdDeltaArr: Float64Array;
+  cvd: Float64Array;
+  absorptionSignal: ReturnType<typeof detectBarAbsorption>;
+  smcZones: ReturnType<typeof detectOrderBlocksAndFVG>;
+  rsVsBtc: number | null;
+  struct: ReturnType<typeof analyzeStructureAndSR>;
+  divRsi: ReturnType<typeof detectDivergence>;
+  divMacd: ReturnType<typeof detectDivergence>;
+  divEngineRes: DivergenceEngineResult;
+  div5PByConfirmIdx: Map<number, ConfirmedDivergenceEvent>;
+  lorentzian: ReturnType<typeof calcLorentzianScore>;
+  bub3: ReturnType<typeof computeBub3>;
+  tdiPro: ReturnType<typeof computeTdiPro>;
+  earlyPulse: ReturnType<typeof computeEarlyPulse>;
+  qqeMod: ReturnType<typeof computeQQEMod>;
+  stcSummary: ReturnType<typeof computeSchaffTrendCycle>;
+  smartFlow: ReturnType<typeof computeSmartFlowOscillator>;
+  quantumTrend: ReturnType<typeof computeQuantumTrendOscillator>;
+  marketRegimeSub: ReturnType<typeof computeMarketRegimeSeries>;
+  hullSuite: ReturnType<typeof calcHullSuite>;
+  sslHybrid: ReturnType<typeof calcSSLHybrid>;
+  anchoredVwap: ReturnType<typeof calcAnchoredSwingVWAP>;
+  mcGinley: Float64Array;
+  ichi: ReturnType<typeof calcIchimoku>;
+  calibratedConfluence: ReturnType<typeof computeCalibratedConfluence>;
+  patternCurrent: ReturnType<typeof detectCandlePatterns>;
+  pattern4H: ReturnType<typeof detectCandlePatterns> | null;
+  pattern1D: ReturnType<typeof detectCandlePatterns> | null;
+  nqSuite: ReturnType<typeof computeNqSuite>;
+  subPanelConfluence: ReturnType<typeof computeSubPanelConfluence>;
+  utNadarayaCombo: UtNadarayaComboSummary;
+  autoFibGeo: ReturnType<typeof computeAutoChartGeometry>;
+}
+
+const SIGNAL_HEAVY_CACHE = new Map<string, CachedHeavySignalBundle>();
+const MAX_HEAVY_CACHE_ENTRIES = 32;
+
 export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment {
   const { timeframe, symbol } = ctx;
   const rawCandles = ctx.candles;
@@ -398,6 +502,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
 
   const evalClose = arr.close[evalIdx] || 0;
   const liveMarkPrice = (liveIdx >= 0 ? rawCandles[liveIdx]?.close : undefined) || evalClose;
+
+  // STEP 1 (Priority Core Fast Path): Compute core trend, volatility & regime FIRST
   const ema9 = calcEMA(arr.close, 9);
   const ema21 = calcEMA(arr.close, 21);
   const ema50 = calcEMA(arr.close, 50);
@@ -409,111 +515,12 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const er = calcKaufmanER(arr.close, 10);
   const atr = calcATR(arr.high, arr.low, arr.close, 14);
   const bb = calcBollinger(arr.close, 20, 2);
-  const vp = calcVolumeProfile(candles, 120, 24);
-  const nw = calcNonRepaintingNW(
-    arr.high,
-    arr.low,
-    arr.close,
-    ctx.params.nwBandwidth,
-    ctx.params.nwMultiplier
-  );
-
-  const rsi = calcRSI(arr.close, 14);
-  const connorsRsi = calcConnorsRSI(arr.close, 3, 2, 100);
-  const invFisherRsi = calcInverseFisherRSI(arr.close, 5, 9);
-  const stoch = calcStochRSI(arr.close, 14, 14, 3, 3);
-  const macd = calcMACD(arr.close, 12, 26, 9);
-  const wt = calcWaveTrend(arr.high, arr.low, arr.close, 10, 21);
-  const cci = calcCCI(arr.high, arr.low, arr.close, 20);
-  const squeeze = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
-  const obv = calcOBV(arr.close, arr.volume);
-  const obvEma = calcEMA(obv, 10);
-  const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
-  const { delta: cvdDeltaArr, cvd } = calcCVD(arr.volume, arr.takerBuy);
   const rvol = calcRVOL(arr.volume, 20);
   const parkinson = calcParkinsonVolatility(arr.high, arr.low, 20);
   const { dynamicAtr: dynamicAtrSeries, parkinsonRatio } = computeDynamicAtrSeries(arr, atr, parkinson);
   const atrPercentile = calcAtrPercentile(atr, arr.close, evalIdx, 100);
-  const absorptionSignal = detectBarAbsorption(arr.open, arr.high, arr.low, arr.close, rvol, evalIdx);
-  const smcZones = detectOrderBlocksAndFVG(candles, 80);
-  const rsVsBtc = symbol === 'BTCUSDT' ? 50 : calcRelativeStrengthVsBtc(candles, closedBtcCandles);
 
-  // Macro directional bias normalized (-1..+1) so EarlyPulse, Layer C & chart markers never ignore Macro
-  const macroIntel = ctx.macro?.intelligence;
-  const isBtcSymbol = symbol === 'BTCUSDT';
-  const macroBiasRaw = macroIntel
-    ? isBtcSymbol
-      ? macroIntel.btcBuyBoost - macroIntel.btcSellBoost
-      : macroIntel.altBuyBoost - macroIntel.altSellBoost
-    : 0;
-  const macroBiasNorm = Math.max(-1, Math.min(1, macroBiasRaw / 14));
-
-  const struct = analyzeStructureAndSR(arr.high, arr.low, arr.close, atr, 3);
-  const divRsi = detectDivergence(arr.high, arr.low, rsi, 3);
-  const divMacd = detectDivergence(arr.high, arr.low, macd.hist, 3);
-  const divergenceEngine = new DivergenceEngine(5, 5);
-  const divEngineRes = divergenceEngine.detect(candles, rsi);
-  const div5PByConfirmIdx = new Map<number, ConfirmedDivergenceEvent>();
-  for (const ev of divEngineRes.events) {
-    div5PByConfirmIdx.set(ev.confirmIndex, ev);
-  }
-  const lorentzian = calcLorentzianScore(arr.close, rsi, wt.wt1, cci, adxRes.adx, evalIdx);
-  const bub3 = computeBub3(
-    candles,
-    arr,
-    ctx.params.bub3Smoothing,
-    ctx.params.minBarsBetweenMarkers
-  );
-  const tdiPro = computeTdiPro(candles, arr);
-  const earlyPulse = computeEarlyPulse(candles, arr, macroBiasNorm);
-  const qqeMod = computeQQEMod(candles, arr);
-  const stcSummary = computeSchaffTrendCycle(candles, arr);
-  const hullSuite = calcHullSuite(arr.close, 55);
-  const sslHybrid = calcSSLHybrid(arr.high, arr.low, arr.close, 60);
-  const anchoredVwap = calcAnchoredSwingVWAP(arr.high, arr.low, arr.close, arr.volume, 140);
-  const mcGinley = calcMcGinley(arr.close, 14);
-  const ichi = calcIchimoku(arr.high, arr.low);
-
-  const calibratedConfluence = computeCalibratedConfluence(
-    candles,
-    ctx.weights,
-    ctx.params,
-    ctx.confidenceThreshold,
-    macroBiasNorm,
-    {
-      arr,
-      ema21,
-      ema50,
-      ema200,
-      st,
-      ut,
-      adx: adxRes,
-      chop,
-      atr,
-      dynamicAtr: dynamicAtrSeries,
-      rsi,
-      crsi: connorsRsi,
-      macd,
-      obv,
-      obvEma,
-      cmf,
-      cvd,
-      rvol,
-      wt,
-      sqz: squeeze,
-      nw,
-      bub3,
-      tdiPro,
-      earlyPulse,
-      divEngineRes,
-    }
-  );
-
-  const patternCurrent = detectCandlePatterns(candles, timeframe);
-  const pattern4H = closedCandles4H ? detectCandlePatterns(closedCandles4H, '4h') : timeframe === '4h' ? patternCurrent : null;
-  const pattern1D = closedCandles1D ? detectCandlePatterns(closedCandles1D, '1d') : timeframe === '1d' ? patternCurrent : null;
-
-  // ATR% & Parkinson-Volatility Dynamic ATR + 50-bar sigma shock check
+  // ATR% & Parkinson-Volatility Dynamic ATR + 50-bar sigma shock check (prioritized before heavy indicators)
   const atrVal = atr[evalIdx] || 0;
   const dynamicAtrVal = dynamicAtrSeries[evalIdx] || atrVal;
   const parkinsonRatioVal = parkinsonRatio[evalIdx] || 1;
@@ -532,10 +539,13 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const atrStd = Math.sqrt(atrVar / Math.max(1, atrWin));
   const volShock = atrPct > atrMean + 3 * Math.max(atrStd, 0.05);
 
-  // Layer A: Regime Gate
   const adxVal = adxRes.adx[evalIdx] || 0;
   const chopVal = chop[evalIdx] ?? 50;
   const erVal = er[evalIdx] || 0;
+  const rvolVal = rvol[evalIdx] || 1;
+  const squeeze = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
+
+  // Layer A: Regime Gate (computed upfront so heavy cache & lookbacks adapt automatically)
   let regime: MarketRegime = 'RANGE';
   let regimeModeNote = 'Bant uçlarında ortalamaya dönüş modu';
   if (volShock || (bb.widthPct[evalIdx] > bb.widthPct[Math.max(0, evalIdx - 10)] * 1.45 && adxVal > 26)) {
@@ -551,6 +561,305 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     regime = 'TREND';
     regimeModeNote = 'Trend modu — yalnızca trend yönünde geri çekilme girişleri';
   }
+
+  const isHighVolatility =
+    volShock ||
+    regime === 'EXPANSION' ||
+    atrPct >= 1.45 ||
+    rvolVal >= 1.75 ||
+    timeframe === '1m' ||
+    timeframe === '5m';
+
+  // Macro + Horizon + Tarayıcı directional bias normalized (-1..+1)
+  const macroIntel = ctx.macro?.intelligence;
+  const isBtcSymbol = symbol === 'BTCUSDT';
+  const macroBiasRaw = macroIntel
+    ? isBtcSymbol
+      ? macroIntel.btcBuyBoost - macroIntel.btcSellBoost
+      : macroIntel.altBuyBoost - macroIntel.altSellBoost
+    : 0;
+  const liqPulseNorm = macroIntel?.liquidityPulse ? macroIntel.liquidityPulse.score / 100 : 0;
+  const horizonBiasNorm = macroIntel?.horizonDiagnosis
+    ? Math.max(
+        -1,
+        Math.min(
+          1,
+          (((macroIntel.horizonDiagnosis.daily?.score ?? 50) - 50) * 0.65 +
+            ((macroIntel.horizonDiagnosis.weekly?.score ?? 50) - 50) * 0.35) /
+            24
+        )
+      )
+    : 0;
+  const scannerList = ctx.scannerRows && ctx.scannerRows.length >= 10 ? ctx.scannerRows : null;
+  const scannerBuyCount = scannerList ? scannerList.filter((r) => r.primaryScore >= 58).length : 0;
+  const scannerSellCount = scannerList ? scannerList.filter((r) => r.primaryScore <= 42).length : 0;
+  const scannerBreadthNorm = scannerList
+    ? Math.max(-1, Math.min(1, ((scannerBuyCount - scannerSellCount) / scannerList.length) * 1.9))
+    : 0;
+  const scannerSymbolRow = ctx.scannerRows?.find((r) => r.symbol === symbol) ?? null;
+
+  const macroBiasNorm = Math.max(
+    -1,
+    Math.min(1, (macroBiasRaw / 14) * 0.62 + liqPulseNorm * 0.24 + horizonBiasNorm * 0.14)
+  );
+
+  // HTF Context (4H & 1D) resolved early
+  const stVoteFast: TrendDirection = st.direction[evalIdx] === 1 ? 'AL' : 'SAT';
+  const utVoteFast: TrendDirection = ut.direction[evalIdx] === 1 ? 'AL' : 'SAT';
+  const dir4H = closedCandles4H
+    ? classifyDirectionFromCandles(closedCandles4H)
+    : timeframe === '4h'
+    ? stVoteFast === utVoteFast
+      ? stVoteFast
+      : 'NÖTR'
+    : 'NÖTR';
+  const dir1D = closedCandles1D
+    ? classifyDirectionFromCandles(closedCandles1D)
+    : timeframe === '1d'
+    ? stVoteFast === utVoteFast
+      ? stVoteFast
+      : 'NÖTR'
+    : 'NÖTR';
+
+  // STEP 2 (Closed-Bar Heavy Metric Cache): Reuse less-critical heavy geometry & suite series on rapid ticks & high volatility
+  const last4HT = closedCandles4H?.[closedCandles4H.length - 1]?.time ?? 0;
+  const last1DT = closedCandles1D?.[closedCandles1D.length - 1]?.time ?? 0;
+  const btcLastT = closedBtcCandles?.[closedBtcCandles.length - 1]?.time ?? 0;
+  const derivImbBucket = ctx.derivatives
+    ? Math.round(ctx.derivatives.bidAskImbalance * (isHighVolatility ? 4 : 10))
+    : 0;
+  const heavyCacheKey = `${symbol}|${timeframe}|${n}|${evalIdx}|${arr.time[evalIdx]}|${arr.close[evalIdx]}|${last4HT}|${last1DT}|${btcLastT}|${regime}|${Math.round(macroBiasNorm * 20)}|${Math.round(scannerBreadthNorm * 20)}|${dir4H}|${dir1D}|${ctx.params.nwBandwidth}|${ctx.params.nwMultiplier}|${ctx.params.bub3Smoothing}|${ctx.params.minBarsBetweenMarkers}|${ctx.confidenceThreshold}|${Math.round(ctx.weights.trendB * 10)}|${Math.round(ctx.weights.momentumC * 10)}|${Math.round(ctx.weights.volumeD * 10)}|${Math.round(ctx.weights.derivativesE * 10)}|${Math.round(ctx.weights.contextF * 10)}|${derivImbBucket}|${isHighVolatility ? 1 : 0}`;
+
+  const cachedHeavy = SIGNAL_HEAVY_CACHE.get(heavyCacheKey);
+  let heavy: CachedHeavySignalBundle;
+  if (cachedHeavy) {
+    heavy = cachedHeavy;
+  } else {
+    const vpLookback = isHighVolatility ? 90 : 120;
+    const smcLookback = isHighVolatility ? 56 : 80;
+    const vp = calcVolumeProfile(candles, vpLookback, 24);
+    const nw = calcNonRepaintingNW(
+      arr.high,
+      arr.low,
+      arr.close,
+      ctx.params.nwBandwidth,
+      ctx.params.nwMultiplier
+    );
+    const rsi = calcRSI(arr.close, 14);
+    const connorsRsi = calcConnorsRSI(arr.close, 3, 2, 100);
+    const invFisherRsi = calcInverseFisherRSI(arr.close, 5, 9);
+    const stoch = calcStochRSI(arr.close, 14, 14, 3, 3);
+    const macd = calcMACD(arr.close, 12, 26, 9);
+    const wt = calcWaveTrend(arr.high, arr.low, arr.close, 10, 21);
+    const cci = calcCCI(arr.high, arr.low, arr.close, 20);
+    const obv = calcOBV(arr.close, arr.volume);
+    const obvEma = calcEMA(obv, 10);
+    const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
+    const { delta: cvdDeltaArr, cvd } = calcCVD(arr.volume, arr.takerBuy);
+    const absorptionSignal = detectBarAbsorption(arr.open, arr.high, arr.low, arr.close, rvol, evalIdx);
+    const smcZones = detectOrderBlocksAndFVG(candles, smcLookback);
+    const rsVsBtc = symbol === 'BTCUSDT' ? 50 : calcRelativeStrengthVsBtc(candles, closedBtcCandles);
+    const struct = analyzeStructureAndSR(arr.high, arr.low, arr.close, atr, 3);
+    const divRsi = detectDivergence(arr.high, arr.low, rsi, 3);
+    const divMacd = detectDivergence(arr.high, arr.low, macd.hist, 3);
+    const divergenceEngine = new DivergenceEngine(5, 5);
+    const divEngineRes = divergenceEngine.detect(candles, rsi);
+    const div5PByConfirmIdx = new Map<number, ConfirmedDivergenceEvent>();
+    for (const ev of divEngineRes.events) {
+      div5PByConfirmIdx.set(ev.confirmIndex, ev);
+    }
+    const lorentzian = calcLorentzianScore(arr.close, rsi, wt.wt1, cci, adxRes.adx, evalIdx);
+    const bub3 = computeBub3(
+      candles,
+      arr,
+      ctx.params.bub3Smoothing,
+      ctx.params.minBarsBetweenMarkers
+    );
+    const tdiPro = computeTdiPro(candles, arr);
+    const earlyPulse = computeEarlyPulse(candles, arr, macroBiasNorm);
+    const qqeMod = computeQQEMod(candles, arr);
+    const stcSummary = computeSchaffTrendCycle(candles, arr);
+    const smartFlow = computeSmartFlowOscillator(candles, arr);
+    const quantumTrend = computeQuantumTrendOscillator(candles, arr);
+    const marketRegimeSub = computeMarketRegimeSeries(candles, arr);
+    const hullSuite = calcHullSuite(arr.close, 55);
+    const sslHybrid = calcSSLHybrid(arr.high, arr.low, arr.close, 60);
+    const anchoredVwap = calcAnchoredSwingVWAP(arr.high, arr.low, arr.close, arr.volume, 140);
+    const mcGinley = calcMcGinley(arr.close, 14);
+    const ichi = calcIchimoku(arr.high, arr.low);
+
+    const calibratedConfluence = computeCalibratedConfluence(
+      candles,
+      ctx.weights,
+      ctx.params,
+      ctx.confidenceThreshold,
+      macroBiasNorm,
+      {
+        arr,
+        ema21,
+        ema50,
+        ema200,
+        st,
+        ut,
+        adx: adxRes,
+        chop,
+        atr,
+        dynamicAtr: dynamicAtrSeries,
+        rsi,
+        crsi: connorsRsi,
+        macd,
+        obv,
+        obvEma,
+        cmf,
+        cvd,
+        rvol,
+        wt,
+        sqz: squeeze,
+        nw,
+        bub3,
+        tdiPro,
+        earlyPulse,
+        divEngineRes,
+        qqeMod,
+        stcSummary,
+        smartFlow,
+      }
+    );
+
+    const patternCurrent = detectCandlePatterns(candles, timeframe);
+    const pattern4H = closedCandles4H ? detectCandlePatterns(closedCandles4H, '4h') : timeframe === '4h' ? patternCurrent : null;
+    const pattern1D = closedCandles1D ? detectCandlePatterns(closedCandles1D, '1d') : timeframe === '1d' ? patternCurrent : null;
+
+    const nqSuite = computeNqSuite(candles, ctx.derivatives, regime, {
+      macroBiasNorm,
+      htfDir4H: dir4H,
+      htfDir1D: dir1D,
+      liquidityPulseScore: macroIntel?.liquidityPulse?.score,
+      scannerBreadthNorm,
+    });
+
+    const utNadarayaCombo = computeUtNadarayaCombo({
+      candles,
+      arr,
+      nwBandwidth: ctx.params.nwBandwidth,
+      nwMultiplier: ctx.params.nwMultiplier,
+      derivatives: ctx.derivatives,
+    });
+
+    const subPanelConfluence = computeSubPanelConfluence({
+      candles,
+      compositeReversal: calibratedConfluence.series.compositeReversal,
+      quantumTrend,
+      smartFlow,
+      qqeMod,
+      stcSummary,
+      marketRegimeSub,
+      macroBiasNorm,
+      ichimokuFusion: nqSuite.ichimokuFusion,
+      utNadarayaCombo,
+      scannerBreadthNorm,
+    });
+
+    const autoFibGeo = computeAutoChartGeometry(candles, timeframe, null, subPanelConfluence);
+
+    heavy = {
+      vp,
+      nw,
+      rsi,
+      connorsRsi,
+      invFisherRsi,
+      stoch,
+      macd,
+      wt,
+      cci,
+      squeeze,
+      obv,
+      obvEma,
+      cmf,
+      cvdDeltaArr,
+      cvd,
+      absorptionSignal,
+      smcZones,
+      rsVsBtc,
+      struct,
+      divRsi,
+      divMacd,
+      divEngineRes,
+      div5PByConfirmIdx,
+      lorentzian,
+      bub3,
+      tdiPro,
+      earlyPulse,
+      qqeMod,
+      stcSummary,
+      smartFlow,
+      quantumTrend,
+      marketRegimeSub,
+      hullSuite,
+      sslHybrid,
+      anchoredVwap,
+      mcGinley,
+      ichi,
+      calibratedConfluence,
+      patternCurrent,
+      pattern4H,
+      pattern1D,
+      nqSuite,
+      subPanelConfluence,
+      utNadarayaCombo,
+      autoFibGeo,
+    };
+
+    if (SIGNAL_HEAVY_CACHE.size >= MAX_HEAVY_CACHE_ENTRIES) {
+      const oldestKey = SIGNAL_HEAVY_CACHE.keys().next().value;
+      if (oldestKey !== undefined) SIGNAL_HEAVY_CACHE.delete(oldestKey);
+    }
+    SIGNAL_HEAVY_CACHE.set(heavyCacheKey, heavy);
+  }
+
+  const {
+    vp,
+    nw,
+    rsi,
+    connorsRsi,
+    invFisherRsi,
+    stoch,
+    macd,
+    wt,
+    obv,
+    obvEma,
+    cmf,
+    cvdDeltaArr,
+    cvd,
+    absorptionSignal,
+    smcZones,
+    rsVsBtc,
+    struct,
+    divRsi,
+    divMacd,
+    divEngineRes,
+    div5PByConfirmIdx,
+    lorentzian,
+    bub3,
+    tdiPro,
+    earlyPulse,
+    qqeMod,
+    stcSummary,
+    smartFlow,
+    hullSuite,
+    sslHybrid,
+    anchoredVwap,
+    mcGinley,
+    ichi,
+    calibratedConfluence,
+    patternCurrent,
+    pattern4H,
+    pattern1D,
+    nqSuite,
+    subPanelConfluence,
+    utNadarayaCombo,
+    autoFibGeo,
+  } = heavy;
 
   // Streamlined 4-Pillar Model: (1) Rejim + (2) Trend + (3) Momentum + (4) Whale G-Katmanı
   const dirToNum = (d: TrendDirection) => (d === 'AL' ? 1 : d === 'SAT' ? -1 : 0);
@@ -573,7 +882,6 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const macdHistPrev = macd.hist[Math.max(0, evalIdx - 1)];
   const wtVal = wt.wt1[evalIdx];
   const ifrVal = invFisherRsi[evalIdx];
-  const rvolVal = rvol[evalIdx] || 1;
   const obvSlopeDir: 'UP' | 'DOWN' | 'FLAT' =
     obv[evalIdx] > obvEma[evalIdx] * 1.0001 ? 'UP' : obv[evalIdx] < obvEma[evalIdx] * 0.9999 ? 'DOWN' : 'FLAT';
   const obvVote: TrendDirection = obvSlopeDir === 'UP' ? 'AL' : obvSlopeDir === 'DOWN' ? 'SAT' : 'NÖTR';
@@ -749,12 +1057,76 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   }
 
   addVote(
-    'Ichimoku Kumo & WaveTrend Erken',
+    'Ichimoku Kumo & WaveTrend (İkincil)',
     'Trend',
     ichiEarlyDir === 'NÖTR' ? 'NÖTR (Bulut İçi)' : `${ichiEarlyLabel} %${ichiEarlyStrength}`,
     ichiEarlyDir,
-    2.3,
+    1.2,
     ichiEarlyStrength
+  );
+
+  // Primary Early Combo: UT Bot + Nadaraya-Watson (Band Fusion + Multi-Indicator Cross-Talk)
+  const utNwLatest = utNadarayaCombo.latestSignal;
+  const utNwRecent = utNwLatest && evalIdx - utNwLatest.barIndex <= 5 ? utNwLatest : null;
+  const utNwVote: TrendDirection = utNwRecent ? utNwRecent.direction : utNadarayaCombo.currentDirection;
+  const utNwStrength = utNwRecent ? utNwRecent.confidence : utNadarayaCombo.strength;
+  const utNwFused = Boolean(utNwRecent?.isBandFusion || utNwRecent?.kind === 'COMBO_BUY' || utNwRecent?.kind === 'COMBO_SELL');
+  addVote(
+    'UT Bot + Nadaraya Kanal Kombinasyonu',
+    'Trend',
+    utNwRecent
+      ? `${utNwRecent.label} %${utNwRecent.confidence}${
+          utNwRecent.alignedIndicators?.length ? ` (${utNwRecent.alignedIndicators.slice(0, 3).join('+')})` : ''
+        }`
+      : utNwVote === 'NÖTR'
+      ? `NÖTR (${utNadarayaCombo.currentZone})`
+      : `${utNwVote} · ${utNadarayaCombo.currentZone} %${utNwStrength}`,
+    utNwVote,
+    utNwFused ? 3.6 : 3.0,
+    utNwStrength
+  );
+
+  // NQ-Ichimoku-Fusion (Optional Secondary Context)
+  const icf = nqSuite.ichimokuFusion;
+  const icfLatest = icf?.latestSignal ?? null;
+  const icfRecentEntry =
+    icfLatest &&
+    (icfLatest.kind === 'ENTRY_LONG' || icfLatest.kind === 'ENTRY_SHORT') &&
+    evalIdx - icfLatest.barIndex <= 4
+      ? icfLatest
+      : null;
+  const icfActivePt = icf?.series[evalIdx];
+  const icfVote: TrendDirection =
+    icfRecentEntry?.kind === 'ENTRY_LONG' ||
+    (icfActivePt?.cloudPos === 'BULUT ÜSTÜ' && icfActivePt?.momentumDir === 'BULL')
+      ? 'AL'
+      : icfRecentEntry?.kind === 'ENTRY_SHORT' ||
+        (icfActivePt?.cloudPos === 'BULUT ALTI' && icfActivePt?.momentumDir === 'BEAR')
+      ? 'SAT'
+      : 'NÖTR';
+  const icfStrength =
+    icfRecentEntry
+      ? icfRecentEntry.confidence
+      : icfVote === 'AL'
+      ? icfActivePt?.ttmColor === 'LIME'
+        ? 84
+        : 76
+      : icfVote === 'SAT'
+      ? icfActivePt?.ttmColor === 'RED'
+        ? 84
+        : 76
+      : 50;
+  addVote(
+    'NQ-Ichimoku-Fusion (İkincil)',
+    'Trend',
+    icfRecentEntry
+      ? icfRecentEntry.label
+      : icfVote === 'NÖTR'
+      ? `NÖTR (${icf?.cloudPos ?? 'Bulut İçi'})`
+      : `${icfVote} · KUMO %${icfStrength}`,
+    icfVote,
+    1.3,
+    icfStrength
   );
 
   // --- PILLAR 1 (REJİM): Market Regime + ADX/DI + Macro Triad ---
@@ -1083,47 +1455,47 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     avwapStrength
   );
 
-  const autoFibGeo = computeAutoChartGeometry(candles, timeframe, null);
   const activeFib = autoFibGeo?.fib ?? null;
 
-  // --- PILLAR 4 (WHALE G-KATMANI + ORDER FLOW + MACRO) ---
+  // --- PILLAR 4 (ON-CHAIN AĞ & ORDER FLOW + MACRO) ---
   const deriv = ctx.derivatives;
-  const hasWhaleData = ctx.onChain?.whaleIndex !== undefined || ctx.onChain?.whaleNetflowPct !== undefined;
+  const hasOnChainData = Boolean(
+    ctx.onChain &&
+      (ctx.onChain.mvrvZScore !== undefined ||
+        ctx.onChain.sopr !== undefined ||
+        ctx.onChain.nupl !== undefined)
+  );
   let whaleScoreRaw = 0;
-  if (hasWhaleData) {
-    const wi = ctx.onChain?.whaleIndex ?? 50;
-    const nf = ctx.onChain?.whaleNetflowPct ?? 0;
-    const bias = ctx.onChain?.whaleNetflowBias || 'NÖTR';
-    const nfComp = Math.max(-1, Math.min(1, nf / 25));
-    const wiComp =
-      bias === 'DAĞITIM'
-        ? -Math.max(0.35, (wi - 30) / 70)
-        : bias === 'BİRİKİM'
-        ? Math.max(0.35, wi / 100)
-        : wi >= 65
-        ? 0.45
-        : wi <= 35
-        ? -0.45
-        : (wi - 50) / 50;
-    whaleScoreRaw = Math.max(-1, Math.min(1, wiComp * 0.45 + nfComp * 0.55));
-    const wiVote: TrendDirection =
-      bias === 'BİRİKİM'
-        ? 'AL'
-        : bias === 'DAĞITIM'
-        ? 'SAT'
-        : wi >= 62
-        ? 'AL'
-        : wi <= 38
-        ? 'SAT'
+  if (hasOnChainData && ctx.onChain) {
+    const mvrvVal = ctx.onChain.mvrvZScore;
+    const soprVal = ctx.onChain.sopr;
+    const soprComp =
+      soprVal !== undefined ? Math.max(-1, Math.min(1, (soprVal - 1.0) * 14)) : 0;
+    const mvrvComp =
+      mvrvVal !== undefined
+        ? mvrvVal >= 3.2
+          ? -0.65
+          : mvrvVal <= 0.5
+          ? 0.65
+          : 0
+        : 0;
+    whaleScoreRaw = Math.max(-1, Math.min(1, soprComp * 0.6 + mvrvComp * 0.4));
+    const ocVote: TrendDirection =
+      whaleScoreRaw >= 0.2 ? 'AL' : whaleScoreRaw <= -0.2 ? 'SAT' : 'NÖTR';
+    const ocStrength = ocVote === 'NÖTR' ? 50 : Math.min(94, Math.round(68 + Math.abs(whaleScoreRaw) * 26));
+    const ocLabel =
+      mvrvVal !== undefined
+        ? `MVRV-Z ${mvrvVal.toFixed(2)}`
+        : soprVal !== undefined
+        ? `SOPR ${soprVal.toFixed(3)}`
         : 'NÖTR';
-    const wiStrength = wiVote === 'NÖTR' ? 50 : Math.min(96, Math.round(70 + Math.abs(whaleScoreRaw) * 26));
     addVote(
-      'G Katmanı (Balina Akışı)',
+      'G Katmanı (On-Chain · MVRV/SOPR)',
       'On-Chain',
-      wiVote === 'NÖTR' ? `NÖTR (${wi})` : `${wiVote} %${wiStrength}`,
-      wiVote,
-      2.6,
-      wiStrength
+      ocVote === 'NÖTR' ? `NÖTR (${ocLabel})` : `${ocVote} %${ocStrength}`,
+      ocVote,
+      2.2,
+      ocStrength
     );
   }
 
@@ -1163,10 +1535,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     );
   }
 
-  // HTF Context (4H & 1D) & Patterns
+  // HTF Context (4H & 1D) already resolved above; resolve active structural pattern
   const activePattern = pattern4H || pattern1D || patternCurrent;
-  const dir4H = closedCandles4H ? classifyDirectionFromCandles(closedCandles4H) : timeframe === '4h' ? (stVote === utVote ? stVote : 'NÖTR') : 'NÖTR';
-  const dir1D = closedCandles1D ? classifyDirectionFromCandles(closedCandles1D) : timeframe === '1d' ? (stVote === utVote ? stVote : 'NÖTR') : 'NÖTR';
 
   // Streamlined 4-Pillar Raw Scores (-1 .. +1)
   const fullTrendAligned = stUtAligned && emaStructDir === stVote;
@@ -1174,9 +1544,10 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     -1,
     Math.min(
       1,
-      dirToNum(stVote) * 0.34 +
-        dirToNum(utVote) * 0.30 +
-        dirToNum(emaStructDir) * 0.20 +
+      dirToNum(stVote) * 0.31 +
+        dirToNum(utVote) * 0.27 +
+        dirToNum(emaStructDir) * 0.18 +
+        dirToNum(icfVote) * 0.08 +
         dirToNum(dir4H) * 0.10 +
         dirToNum(dir1D) * 0.06 +
         (fullTrendAligned ? dirToNum(stVote) * 0.10 : 0)
@@ -1212,10 +1583,11 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     -1,
     Math.min(
       1,
-      dirToNum(diDir) * 0.35 +
-        dirToNum(dir4H) * 0.30 +
-        dirToNum(dir1D) * 0.20 +
-        Math.max(-0.4, Math.min(0.4, macroBiasNorm * 0.4))
+      dirToNum(diDir) * 0.30 +
+        dirToNum(dir4H) * 0.26 +
+        dirToNum(dir1D) * 0.16 +
+        Math.max(-0.4, Math.min(0.4, macroBiasNorm * 0.42)) +
+        Math.max(-0.2, Math.min(0.2, scannerBreadthNorm * 0.18))
     )
   );
 
@@ -1223,9 +1595,9 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     -1,
     Math.min(
       1,
-      hasWhaleData && deriv
+      hasOnChainData && deriv
         ? whaleScoreRaw * 0.6 + orderFlowRaw * 0.25 + derivScoreRaw * 0.15
-        : hasWhaleData
+        : hasOnChainData
         ? whaleScoreRaw
         : deriv
         ? orderFlowRaw * 0.65 + derivScoreRaw * 0.35
@@ -1237,7 +1609,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const wTrend = Math.max(10, w.trendB);
   const wMom = Math.max(10, w.momentumC + w.volumeD * 0.5);
   const wRegime = Math.max(8, w.contextF);
-  const wWhaleG = (hasWhaleData ? w.whaleG : 0) + (deriv ? w.orderFlowH + w.derivativesE * 0.5 : 0);
+  const wWhaleG = (hasOnChainData ? w.whaleG : 0) + (deriv ? w.orderFlowH + w.derivativesE * 0.5 : 0);
 
   const totalWeight = wTrend + wMom + wRegime + wWhaleG;
   const weightedSum =
@@ -1291,6 +1663,14 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     radarLabel = 'ERKEN SAT';
     radarChecklist = bearChecklist;
     radarStatusText = bearMet >= 4 ? 'Tepe dağıtımı güçleniyor — kırılım teyidi bekleniyor' : 'Dağıtım teyidi bekleniyor';
+  } else if (utNwRecent) {
+    radarLabel = utNwRecent.direction === 'AL' ? 'ERKEN AL' : 'ERKEN SAT';
+    radarChecklist = utNwRecent.direction === 'AL' ? bullChecklist : bearChecklist;
+    radarStatusText = `UT + Nadaraya (${utNwRecent.label}): ${utNwRecent.reason}`;
+  } else if (icfRecentEntry) {
+    radarLabel = icfRecentEntry.kind === 'ENTRY_LONG' ? 'ERKEN AL' : 'ERKEN SAT';
+    radarChecklist = icfRecentEntry.kind === 'ENTRY_LONG' ? bullChecklist : bearChecklist;
+    radarStatusText = `NQ-Ichimoku-Fusion: ${icfRecentEntry.reason}`;
   } else if (recentIchiTurn) {
     radarLabel = recentIchiTurn.direction === 'AL' ? 'ERKEN AL' : 'ERKEN SAT';
     radarChecklist = recentIchiTurn.direction === 'AL' ? bullChecklist : bearChecklist;
@@ -1431,7 +1811,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     detail: wallDetail,
   });
 
-  // 7. Layer G: Smart Money / Whale (Exchange Inflow/Outflow Anomaly + Whale Sentiment Index) Veto/Booster Multiplier
+  // 7. Layer G: Live On-Chain Valuation (BGeometrics MVRV-Z / SOPR / NUPL) + Taker Flow Veto/Booster Multiplier
   const high20 = Math.max(...Array.from(arr.high.slice(Math.max(0, evalIdx - 20), evalIdx + 1)));
   const low20 = Math.min(...Array.from(arr.low.slice(Math.max(0, evalIdx - 20), evalIdx + 1)));
   const near20High = arr.close[evalIdx] >= high20 * 0.992;
@@ -1442,91 +1822,64 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   let layerGAnomaly: 'EXCHANGE_INFLOW' | 'EXCHANGE_OUTFLOW' | 'WHALE_EUPHORIA' | 'SMART_ACCUMULATION' | 'NORMAL' = 'NORMAL';
   let layerGScoreDelta = 0;
   let layerGConfDelta = 0;
-  let layerGDetail = 'On-chain balina & borsa akışı dengeli';
+  let layerGDetail = 'On-chain MVRV/SOPR & ağ akışı dengeli';
 
   if (
     ctx.onChain &&
-    (ctx.onChain.whaleIndex !== undefined ||
-      ctx.onChain.whaleNetflowBias ||
-      ctx.onChain.mvrvZScore !== undefined ||
-      ctx.onChain.sopr !== undefined)
+    (ctx.onChain.mvrvZScore !== undefined || ctx.onChain.sopr !== undefined || ctx.onChain.nupl !== undefined)
   ) {
-    const wi = ctx.onChain.whaleIndex ?? 50;
-    const bias = ctx.onChain.whaleNetflowBias ?? 'NÖTR';
-    const nfPct = ctx.onChain.whaleNetflowPct ?? 0;
+    const mvrvVal = ctx.onChain.mvrvZScore;
     const soprVal = ctx.onChain.sopr;
+    const nuplVal = ctx.onChain.nupl;
+    const takerRatio = deriv?.takerBuySellRatio ?? 1;
 
-    // Detect exchange inflow / outflow & sentiment anomaly
-    const exchangeInflowAnomaly =
-      (bias === 'DAĞITIM' && nfPct <= -14) ||
-      (soprVal !== undefined && soprVal >= 1.08 && nfPct < -5);
-    const exchangeOutflowAnomaly =
-      (bias === 'BİRİKİM' && nfPct >= 14) ||
-      (soprVal !== undefined && soprVal <= 0.97 && nfPct > 5);
-    const whaleEuphoriaAnomaly = (wi >= 78 && near20High) || wi >= 84;
-    const smartAccumulationAnomaly = (wi <= 35 && near20Low) || wi <= 24;
+    const euphoriaOverheat =
+      ((mvrvVal !== undefined && mvrvVal >= 3.4) || (nuplVal !== undefined && nuplVal >= 0.72)) &&
+      ((deriv?.fundingZScore ?? 0) >= 1.5 || near20High);
+    const distributionPressure =
+      soprVal !== undefined && soprVal >= 1.06 && near20High && takerRatio < 0.95;
+    const accumulationDiscount =
+      ((mvrvVal !== undefined && mvrvVal <= 0.6) || (soprVal !== undefined && soprVal <= 0.975)) &&
+      near20Low;
 
-    if (exchangeInflowAnomaly) layerGAnomaly = 'EXCHANGE_INFLOW';
-    else if (exchangeOutflowAnomaly) layerGAnomaly = 'EXCHANGE_OUTFLOW';
-    else if (whaleEuphoriaAnomaly) layerGAnomaly = 'WHALE_EUPHORIA';
-    else if (smartAccumulationAnomaly) layerGAnomaly = 'SMART_ACCUMULATION';
+    if (euphoriaOverheat) layerGAnomaly = 'WHALE_EUPHORIA';
+    else if (distributionPressure) layerGAnomaly = 'EXCHANGE_INFLOW';
+    else if (accumulationDiscount) layerGAnomaly = 'SMART_ACCUMULATION';
 
-    // VETO MULTIPLIER (0.25x): suppresses signals fighting major on-chain anomalies
-    if (rawDir === 'AL' && (whaleEuphoriaAnomaly || (exchangeInflowAnomaly && (near20High || wi >= 65)))) {
+    if (rawDir === 'AL' && (euphoriaOverheat || distributionPressure)) {
       layerGStatus = 'VETO';
-      layerGMultiplier = 0.25;
-      layerGConfDelta = -12;
+      layerGMultiplier = 0.28;
+      layerGConfDelta = -10;
       layerGDetail =
-        layerGAnomaly === 'EXCHANGE_INFLOW'
-          ? `Borsa giriş (inflow) anomalisi (${nfPct}%) — AL sinyali 0.25× veto`
-          : `Zirvede balina aşırı açgözlülüğü (Endeks ${wi}) — AL 0.25× veto`;
+        mvrvVal !== undefined && mvrvVal >= 3.4
+          ? `MVRV-Z aşırı ısınma (${mvrvVal.toFixed(2)}) — AL 0.28× veto`
+          : `Zirve kar realizasyonu (SOPR ${soprVal?.toFixed(3) ?? '—'}) — AL 0.28× veto`;
       vetoed = true;
-    } else if (rawDir === 'SAT' && ((exchangeOutflowAnomaly && (wi <= 48 || near20Low)) || (wi <= 24 && near20Low) || wi <= 20)) {
+    } else if (rawDir === 'SAT' && accumulationDiscount && takerRatio >= 1.02) {
       layerGStatus = 'VETO';
-      layerGMultiplier = 0.25;
-      layerGConfDelta = -12;
-      layerGDetail = `Borsa çıkış (outflow) birikimi (Endeks ${wi}, +${nfPct}%) — SAT 0.25× veto`;
+      layerGMultiplier = 0.28;
+      layerGConfDelta = -10;
+      layerGDetail = `Dip bölgesinde on-chain birikim (SOPR ${soprVal?.toFixed(3) ?? '—'}) — SAT 0.28× veto`;
       vetoed = true;
     } else if (
-      ctx.onChain.mvrvZScore !== undefined &&
-      ctx.onChain.mvrvZScore >= 3.5 &&
-      (deriv?.fundingZScore ?? 0) >= 1.8 &&
-      rawDir === 'AL'
-    ) {
-      layerGStatus = 'VETO';
-      layerGMultiplier = 0.3;
-      layerGConfDelta = -10;
-      layerGAnomaly = 'WHALE_EUPHORIA';
-      layerGDetail = `MVRV-Z (${ctx.onChain.mvrvZScore.toFixed(1)}) + aşırı funding — AL 0.30× veto`;
-      vetoed = true;
-    }
-    // BOOSTER MULTIPLIER (1.18x .. 1.35x): amplifies signals aligned with Smart Money / Whale flow
-    else if (
       rawDir === 'AL' &&
-      (exchangeOutflowAnomaly || smartAccumulationAnomaly || (bias === 'BİRİKİM' && wi >= 42 && wi <= 76))
+      (accumulationDiscount ||
+        (soprVal !== undefined && soprVal >= 1.005 && soprVal <= 1.045 && (mvrvVal === undefined || mvrvVal < 2.8) && takerRatio >= 1.03))
     ) {
       layerGStatus = 'GÜÇLENDİRİCİ';
-      layerGMultiplier = exchangeOutflowAnomaly || smartAccumulationAnomaly ? 1.3 : 1.18;
-      layerGConfDelta = layerGMultiplier >= 1.3 ? 10 : 6;
-      layerGDetail =
-        layerGAnomaly === 'EXCHANGE_OUTFLOW'
-          ? `Borsa çıkış (outflow) birikimi (+${nfPct}%) · ×${layerGMultiplier.toFixed(2)} çarpan`
-          : layerGAnomaly === 'SMART_ACCUMULATION'
-          ? `Dip bölgesinde akıllı para birikimi (Endeks ${wi}) · ×${layerGMultiplier.toFixed(2)} çarpan`
-          : `Balina alım akışı teyidi (${bias} ${nfPct >= 0 ? '+' : ''}${nfPct}%) · ×${layerGMultiplier.toFixed(2)}`;
+      layerGMultiplier = accumulationDiscount ? 1.25 : 1.15;
+      layerGConfDelta = accumulationDiscount ? 8 : 5;
+      layerGDetail = `On-Chain AL onayı (MVRV-Z ${mvrvVal?.toFixed(2) ?? '—'} · SOPR ${soprVal?.toFixed(3) ?? '—'}) · ×${layerGMultiplier.toFixed(2)}`;
     } else if (
       rawDir === 'SAT' &&
-      (exchangeInflowAnomaly || (wi >= 72 && near20High && (bub3Cur >= 20 || rsiVal > 62)) || (bias === 'DAĞITIM' && nfPct <= -8))
+      (distributionPressure || (mvrvVal !== undefined && mvrvVal >= 2.8 && takerRatio <= 0.96))
     ) {
       layerGStatus = 'GÜÇLENDİRİCİ';
-      layerGMultiplier = exchangeInflowAnomaly ? 1.3 : 1.18;
-      layerGConfDelta = layerGMultiplier >= 1.3 ? 10 : 6;
-      layerGDetail =
-        layerGAnomaly === 'EXCHANGE_INFLOW'
-          ? `Borsa giriş (inflow) satış baskısı (${nfPct}%) · ×${layerGMultiplier.toFixed(2)} çarpan`
-          : `Zirve balina dağıtım teyidi (Endeks ${wi}) · ×${layerGMultiplier.toFixed(2)} çarpan`;
+      layerGMultiplier = 1.18;
+      layerGConfDelta = 6;
+      layerGDetail = `On-Chain dağıtım teyidi (MVRV-Z ${mvrvVal?.toFixed(2) ?? '—'} · SOPR ${soprVal?.toFixed(3) ?? '—'}) · ×1.18`;
     } else {
-      layerGDetail = `Balina Endeksi ${wi}/100 · ${bias} · ×1.00`;
+      layerGDetail = `MVRV-Z ${mvrvVal !== undefined ? mvrvVal.toFixed(2) : '—'} · SOPR ${soprVal !== undefined ? soprVal.toFixed(3) : '—'} · ×1.00`;
     }
   }
 
@@ -1536,18 +1889,19 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   layerGScoreDelta = unifiedScore - preLayerGScore;
 
   gates.push({
-    name: 'G Katmanı (Balina Akışı)',
+    name: 'G Katmanı (On-Chain Akışı)',
     passed: layerGStatus !== 'VETO',
     veto: layerGStatus === 'VETO',
     detail: layerGDetail,
   });
 
-  // 8. Makro Etki Çarpanı (BTC.D + USDT.D + DXY rejim bazlı güven eşiği boost/veto)
+  // 8. Makro Etki Çarpanı (BTC.D + USDT.D + DXY + Likidite Nabzı + Horizon + Tarayıcı Genişliği)
   const macroMult = calculateMacroImpactMultiplier(
     symbol,
     rawDir,
     ctx.macro,
-    rawDir === 'AL' ? strongDipRecovery : strongTopRecovery
+    rawDir === 'AL' ? strongDipRecovery : strongTopRecovery,
+    scannerBreadthNorm
   );
   if (macroMult.scoreDelta !== 0) {
     unifiedScore = Math.round(Math.max(0, Math.min(100, unifiedScore + macroMult.scoreDelta)));
@@ -1617,6 +1971,24 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     }
     if ((rawDir === 'AL' && absorptionSignal === 'BULL_ABSORB') || (rawDir === 'SAT' && absorptionSignal === 'BEAR_ABSORB')) {
       momPts += 2;
+    }
+    if (subPanelConfluence.direction === rawDir && subPanelConfluence.alignedCount >= 4) {
+      momPts += 2;
+    } else if (subPanelConfluence.direction !== 'NÖTR' && subPanelConfluence.direction !== rawDir) {
+      momPts -= 2;
+    }
+    if (utNwVote === rawDir) {
+      momPts += utNwFused ? 6 : utNwRecent ? 4 : 2;
+      if (utNwFused && subPanelConfluence.direction === rawDir) {
+        trendPts = Math.min(32, trendPts + 3);
+      }
+    } else if (utNwVote !== 'NÖTR' && utNwVote !== rawDir) {
+      momPts -= utNwFused ? 4 : 3;
+    }
+    if (icfVote === rawDir) {
+      momPts += icfRecentEntry ? 2 : 1;
+    } else if (icfVote !== 'NÖTR' && icfVote !== rawDir) {
+      momPts -= 1;
     }
     momPts = Math.max(0, Math.min(28, momPts));
 
@@ -1688,6 +2060,53 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       ? MIN_CALIBRATED_CONF
       : Math.max(76, MIN_CALIBRATED_CONF);
 
+  const bigVolGate =
+    rawDir === 'AL' || rawDir === 'SAT'
+      ? evaluateBigVolumeGate({
+          idx: evalIdx,
+          side: rawDir,
+          candles,
+          arr,
+          atr,
+          ema21,
+          rvol,
+          obv,
+          obvEma,
+          cvd,
+          cmf,
+          rsi,
+          nwUpper: nw.upper,
+          nwLower: nw.lower,
+          derivatives: deriv,
+          isLiveEvalBar: true,
+        })
+      : null;
+
+  if (bigVolGate && !bigVolGate.allowed) {
+    vetoed = true;
+    gates.push({
+      name: 'Hacim İmpuls & Kovalama Koruması',
+      passed: false,
+      veto: true,
+      detail: bigVolGate.reason,
+    });
+  } else if (bigVolGate && bigVolGate.isConfirmedBigVolume) {
+    confidence = Math.min(98, confidence + bigVolGate.confidenceBonus);
+    gates.push({
+      name: 'Hacim İmpuls & Kovalama Koruması',
+      passed: true,
+      veto: false,
+      detail: bigVolGate.reason,
+    });
+  } else {
+    gates.push({
+      name: 'Hacim İmpuls & Kovalama Koruması',
+      passed: true,
+      veto: false,
+      detail: 'Geç hacim kovalaması yok — sağlıklı giriş zemini',
+    });
+  }
+
   const calSigAligned = Boolean(latestCalSig && latestCalSig.direction === rawDir && latestCalSig.confidence >= ctx.confidenceThreshold);
   const stUtConfirmed = (stVote === rawDir && utVote === rawDir) || calSigAligned;
   const emaPositionalOk =
@@ -1696,28 +2115,50 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       : rawDir === 'SAT'
       ? arr.close[evalIdx] < ema21[evalIdx] && !(utVote === 'AL' && obvVote !== 'SAT')
       : false;
-  const fomoVolBlocked = isFomoVolumeSpike && !calSigAligned;
+  const fomoVolBlocked = (isFomoVolumeSpike && !calSigAligned) || Boolean(bigVolGate && !bigVolGate.allowed);
+
+  const htfHardConflict =
+    (rawDir === 'AL' && dir4H === 'SAT' && dir1D === 'SAT') ||
+    (rawDir === 'SAT' && dir4H === 'AL' && dir1D === 'AL');
+  const htf4HOpposite =
+    (rawDir === 'AL' && dir4H === 'SAT') ||
+    (rawDir === 'SAT' && dir4H === 'AL');
 
   let finalClass: SignalClass = 'NÖTR';
   if (
     !vetoed &&
     !isCounterTrend &&
     !fomoVolBlocked &&
+    !htfHardConflict &&
+    !htf4HOpposite &&
+    macroMult.status !== 'VETO' &&
     regime !== 'CHOP' &&
     rawDir !== 'NÖTR' &&
     stUtConfirmed &&
     emaPositionalOk &&
     (confidence >= effThreshold || calSigAligned)
   ) {
-    if (confidence >= 88) {
+    if (confidence >= 88 && htfAligned) {
       finalClass = rawDir === 'AL' ? 'GÜÇLÜ AL' : 'GÜÇLÜ SAT';
     } else {
       finalClass = rawDir === 'AL' ? 'AL' : 'SAT';
     }
-  } else if (radarLabel !== 'YOK' && !vetoed && regime !== 'CHOP') {
-    if (radarLabel === 'ERKEN AL' && arr.close[evalIdx] > ema21[evalIdx] * 0.992 && obvVote !== 'SAT') {
+  } else if (
+    (radarLabel !== 'YOK' || (stUtConfirmed && htf4HOpposite && !htfHardConflict)) &&
+    !vetoed &&
+    regime !== 'CHOP'
+  ) {
+    if (
+      (radarLabel === 'ERKEN AL' || (rawDir === 'AL' && htf4HOpposite)) &&
+      arr.close[evalIdx] > ema21[evalIdx] * 0.992 &&
+      obvVote !== 'SAT'
+    ) {
       finalClass = 'ERKEN AL';
-    } else if (radarLabel === 'ERKEN SAT' && arr.close[evalIdx] < ema21[evalIdx] * 1.008 && obvVote !== 'AL') {
+    } else if (
+      (radarLabel === 'ERKEN SAT' || (rawDir === 'SAT' && htf4HOpposite)) &&
+      arr.close[evalIdx] < ema21[evalIdx] * 1.008 &&
+      obvVote !== 'AL'
+    ) {
       finalClass = 'ERKEN SAT';
     }
   }
@@ -1782,16 +2223,44 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   if (orderBookWallNote) {
     reasons.push(orderBookWallNote);
   }
+  if (utNwVote === rawDir && rawDir !== 'NÖTR') {
+    reasons.push(
+      utNwRecent
+        ? `UT + Nadaraya ${utNwRecent.label} (%${utNwRecent.confidence}): ${utNwRecent.reason}`
+        : utNadarayaCombo.headline
+    );
+  }
+  if (bigVolGate?.isConfirmedBigVolume) {
+    reasons.push(bigVolGate.reason);
+  }
+  if (icfVote === rawDir && rawDir !== 'NÖTR') {
+    reasons.push(
+      icfRecentEntry
+        ? `NQ-Ichimoku-Fusion ${icfRecentEntry.label}: ${icfRecentEntry.reason}`
+        : `NQ-Ichimoku-Fusion Kumo + TTM Squeeze ${rawDir} uyumu`
+    );
+  }
   if (macroIntel && rawDir !== 'NÖTR') {
+    const liqBit = macroIntel.liquidityPulse ? ` · Likidite: ${macroIntel.liquidityPulse.label}` : '';
     reasons.push(
       macroMult.status === 'GÜÇLENDİRİCİ'
-        ? `Makro Çarpan ×${macroMult.multiplier.toFixed(2)} (${macroIntel.regimeTitle})`
+        ? `Makro Çarpan ×${macroMult.multiplier.toFixed(2)} (${macroIntel.regimeTitle}${liqBit})`
         : macroMult.status === 'VETO'
-        ? `Makro Ters Rüzgar ×${macroMult.multiplier.toFixed(2)} (${macroIntel.regimeTitle})`
-        : `Makro ${macroIntel.marketTone}`
+        ? `Makro Ters Rüzgar ×${macroMult.multiplier.toFixed(2)} (${macroIntel.regimeTitle}${liqBit})`
+        : `Makro ${macroIntel.marketTone}${liqBit}`
     );
   } else if (ctx.macro?.btcDominance && rawDir !== 'NÖTR') {
     reasons.push(`BTC.D ${ctx.macro.btcDominance.toFixed(1)}%`);
+  }
+  if (scannerList && rawDir !== 'NÖTR') {
+    const breadthPct = Math.round(((scannerBuyCount - scannerSellCount) / scannerList.length) * 100);
+    if (Math.abs(breadthPct) >= 15) {
+      reasons.push(
+        `Tarayıcı Piyasa Genişliği: ${scannerBuyCount} AL / ${scannerSellCount} SAT (${breadthPct >= 0 ? '+' : ''}%${breadthPct})${
+          scannerSymbolRow ? ` · Çoklu TF %${scannerSymbolRow.tfAlignmentScore}` : ''
+        }`
+      );
+    }
   }
   if (rawDir === 'AL' && connorsParkinsonRaw >= 0.35) {
     reasons.push(`Connors RSI (${crsiVal.toFixed(0)}) + Parkinson ATR dip dönüşü`);
@@ -1843,7 +2312,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const flipCooldown = Math.max(3, Math.floor(cooldown / 2));
   let lastMarkerIdx = -999;
   let lastMarkerDir: 'AL' | 'SAT' | null = null;
-  const startScan = Math.max(55, n - 260);
+  const startScan = Math.max(55, n - (isHighVolatility ? 160 : 260));
 
   for (let i = startScan; i < n; i++) {
     const isClosedBar = candles[i].isClosed;
@@ -1876,18 +2345,30 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       ctx.riskPerTradePct
     );
 
+    const baseReasons = calSig.reasons.length > 0 ? [...calSig.reasons] : ['Kalibreli Çoklu İndikatör Uyumu'];
+    let markerConf = calSig.confidence;
+    if (i >= evalIdx - 2 && macroIntel) {
+      if (macroMult.status === 'GÜÇLENDİRİCİ') {
+        markerConf = Math.min(98, markerConf + 3);
+        baseReasons.push(`Makro Çarpan Onayı (×${macroMult.multiplier.toFixed(2)})`);
+      } else if (macroMult.status === 'VETO') {
+        markerConf = Math.max(45, markerConf - 5);
+        baseReasons.push(`Makro Ters Rüzgar Uyarısı (×${macroMult.multiplier.toFixed(2)})`);
+      }
+    }
+
     markers.push({
       time: arr.time[i],
       barIndex: i,
       position: calSig.direction === 'AL' ? 'belowBar' : 'aboveBar',
       direction: calSig.direction,
-      label: `${calSig.direction} %${calSig.confidence}`,
-      score: calSig.confidence,
-      confidence: calSig.confidence,
+      label: `${calSig.direction} %${markerConf}`,
+      score: markerConf,
+      confidence: markerConf,
       isEarly: false,
       isCandidate: !isClosedBar,
       isCounterTrend: false,
-      reasons: calSig.reasons.length > 0 ? calSig.reasons : ['Kalibreli Çoklu İndikatör Uyumu'],
+      reasons: baseReasons,
       plan: barPlan,
     });
     lastMarkerIdx = i;
@@ -1928,7 +2409,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
 
   const confidenceLabel = `Güven %${confidence}`;
 
-  const trendPillar = `ST: ${supertrendSignal.text} · UT: ${utBotSignal.text}`;
+  const trendPillar = `${regime} · ${subPanelConfluence.consensus}`;
 
   const whalePillar =
     layerGStatus === 'VETO'
@@ -2004,8 +2485,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   rawEvidenceItems.push({
     id: 'ev-trend',
     dimension: 'Trend',
-    title: 'Ana Trend Omurgası (ST · UT · Hull · EMA)',
-    detail: `ST ${stVote}, UT ${utVote}, Hull ${hullDir}, EMA21/50 ${emaStructDir} (ADX ${adxVal.toFixed(1)}, Chop ${chopVal.toFixed(0)})`,
+    title: 'Ana Trend Omurgası (Hull · SSL · EMA · ADX)',
+    detail: `Hull ${hullDir}, SSL ${sslDir}, EMA21/50 ${emaStructDir} (ADX ${adxVal.toFixed(1)}, Chop ${chopVal.toFixed(0)})`,
     direction: trendEvDir,
     impactWeight: 10,
     reliabilityPct: Math.max(35, trendRel),
@@ -2065,8 +2546,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   rawEvidenceItems.push({
     id: 'ev-momentum',
     dimension: 'Momentum',
-    title: 'Momentum & Diverjans Kümesi (TDI · QQE · STC)',
-    detail: `TDI ${tdiVote} · Bileşik ${compVote} · STC ${stcVal.toFixed(0)} · RSI ${rsiVal.toFixed(1)}${div5PLatest && div5PLatest.barsAgo <= 12 ? ` · ${div5PLatest.label}` : ''}`,
+    title: 'Momentum & Alt Panel Kümesi (TDI · QQE · STC)',
+    detail: `TDI ${tdiVote} · Bileşik ${compVote} · STC ${stcVal.toFixed(0)} · RSI ${rsiVal.toFixed(1)} · Alt Panel ${subPanelConfluence.alignedCount}/${subPanelConfluence.totalCount} ${subPanelConfluence.direction}${div5PLatest && div5PLatest.barsAgo <= 12 ? ` · ${div5PLatest.label}` : ''}`,
     direction: momEvDir,
     impactWeight: 8,
     reliabilityPct: momRel,
@@ -2198,16 +2679,15 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     actionCue: derivActionCue,
   });
 
-  // 7. Makro & Balina (Macro Triad + Layer G Smart Money)
-  const macroBiasDir: TrendDirection = macroBiasRaw >= 4 ? 'AL' : macroBiasRaw <= -4 ? 'SAT' : 'NÖTR';
-  const whaleBiasDir: TrendDirection =
-    ctx.onChain?.whaleNetflowBias === 'BİRİKİM'
-      ? 'AL'
-      : ctx.onChain?.whaleNetflowBias === 'DAĞITIM'
-      ? 'SAT'
-      : 'NÖTR';
-  const ctxNetScore = (macroBiasDir === 'AL' ? 1 : macroBiasDir === 'SAT' ? -1 : 0) * 0.55 +
-    (whaleBiasDir === 'AL' ? 1 : whaleBiasDir === 'SAT' ? -1 : 0) * 0.45;
+  // 7. Makro & Balina & Tarayıcı (Macro Triad + Liquidity Pulse + Horizon + Tarayıcı Breadth + Layer G)
+  const macroBiasDir: TrendDirection = macroBiasNorm >= 0.22 ? 'AL' : macroBiasNorm <= -0.22 ? 'SAT' : 'NÖTR';
+  const onChainBiasDir: TrendDirection =
+    whaleScoreRaw >= 0.2 ? 'AL' : whaleScoreRaw <= -0.2 ? 'SAT' : 'NÖTR';
+  const scannerEvNorm = scannerBreadthNorm;
+  const ctxNetScore =
+    (macroBiasDir === 'AL' ? 1 : macroBiasDir === 'SAT' ? -1 : 0) * 0.55 +
+    (onChainBiasDir === 'AL' ? 1 : onChainBiasDir === 'SAT' ? -1 : 0) * 0.25 +
+    scannerEvNorm * 0.20;
   const ctxEvDir: TrendDirection =
     layerGStatus === 'VETO'
       ? rawDir === 'AL'
@@ -2215,19 +2695,22 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
         : rawDir === 'SAT'
         ? 'AL'
         : 'NÖTR'
-      : ctxNetScore >= 0.35
+      : ctxNetScore >= 0.30
       ? 'AL'
-      : ctxNetScore <= -0.35
+      : ctxNetScore <= -0.30
       ? 'SAT'
       : 'NÖTR';
-  const ctxEvRel = layerGStatus === 'VETO' || macroMult.status === 'VETO' ? 86 : ctxEvDir !== 'NÖTR' ? 78 : 50;
+  const ctxEvRel = layerGStatus === 'VETO' || macroMult.status === 'VETO' ? 88 : ctxEvDir !== 'NÖTR' ? 80 : 50;
+  const liqNote = macroIntel?.liquidityPulse ? ` · Likidite ${macroIntel.liquidityPulse.label} (${macroIntel.liquidityPulse.score})` : '';
+  const breadthNote = scannerList ? ` · Tarayıcı ${scannerBuyCount}AL/${scannerSellCount}SAT` : '';
+  const mvrvNote = ctx.onChain?.mvrvZScore !== undefined ? ` (MVRV-Z ${ctx.onChain.mvrvZScore.toFixed(2)})` : '';
   rawEvidenceItems.push({
     id: 'ev-macro-whale',
     dimension: 'Makro/Balina',
-    title: 'Makro Rejim & G-Katmanı Balina Akışı',
-    detail: `${macroIntel?.regimeTitle || 'Makro Nötr'} · Balina ${layerGStatus}${ctx.onChain?.whaleIndex !== undefined ? ` (${ctx.onChain.whaleIndex}/100)` : ''}`,
+    title: 'Makro Rejim, Likidite & On-Chain Akış',
+    detail: `${macroIntel?.regimeTitle || 'Makro Nötr'}${liqNote}${breadthNote} · On-Chain ${layerGStatus}${mvrvNote}`,
     direction: ctxEvDir,
-    impactWeight: layerGStatus === 'VETO' || macroMult.status === 'VETO' ? 9 : 7,
+    impactWeight: layerGStatus === 'VETO' || macroMult.status === 'VETO' ? 9 : 8,
     reliabilityPct: ctxEvRel,
     actionCue:
       layerGStatus === 'VETO'
@@ -2235,10 +2718,10 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
         : macroMult.status === 'VETO'
         ? macroMult.detail
         : ctxEvDir === 'AL'
-        ? 'Makro likidite ve akıllı para akışı yükselişi destekliyor.'
+        ? 'Makro likidite nabzı, piyasa genişliği ve on-chain veriler yükselişi destekliyor.'
         : ctxEvDir === 'SAT'
-        ? 'Makro risk iştahı veya balina dağıtımı satış yönlü baskı yaratıyor.'
-        : 'Makro/balina ekseni nötr — teknik kırılım belirleyici.',
+        ? 'Makro risk-off baskısı veya on-chain aşırı ısınma satış yönlü baskı yaratıyor.'
+        : 'Makro/on-chain ekseni nötr — teknik kırılım belirleyici.',
   });
 
   // Compute Net Directional Edge (-100..+100) from the 7 orthogonal dimensions
@@ -2375,7 +2858,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     conflictResolutionTrigger,
   };
 
-  const nqSuite = computeNqSuite(candles, ctx.derivatives, regime);
+  // nqSuite already computed above with HTF, Macro, Liquidity, and Scanner context
   const nxOmega = computeNxOmegaAssessment({
     symbol,
     timeframe,
@@ -2510,6 +2993,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     nxOmega,
     structureForecast: autoFibGeo?.structureForecast,
     formations: autoFibGeo?.formations,
+    subPanelConfluence,
+    utNadarayaCombo,
     ichimokuEarly: {
       direction: ichiEarlyDir,
       label: ichiEarlyLabel,
@@ -2519,9 +3004,37 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     },
   };
 
-  if (ctx.featureFlags?.adaptiveV3Enabled) {
+  const effFlags = ctx.featureFlags ?? DEFAULT_FEATURE_FLAGS;
+  const snapshotId = hashSignalInputs({
+    symbol,
+    timeframe,
+    barTime: arr.time[evalIdx] || 0,
+    close: evalClose,
+    finalClass,
+  });
+
+  const chartReadout = buildChartReadout({
+    symbol,
+    timeframe,
+    candles,
+    atrValue: dynamicAtrVal || atrVal,
+    regime,
+    htfAligned,
+    geometry: autoFibGeo,
+    nqSuite,
+    nxOmega,
+    smcZones,
+    pocPrice: vp.poc,
+    supports: struct.supports,
+    resistances: struct.resistances,
+    stopLoss: finalPlan.stopLoss,
+    snapshotId,
+  });
+
+  let adaptiveV3Out = baseAssessment.adaptiveV3;
+  if (effFlags.adaptiveV3Enabled) {
     try {
-      const adaptiveV3 = evaluateAdaptiveV3({
+      adaptiveV3Out = evaluateAdaptiveV3({
         symbol,
         timeframe,
         candles: rawCandles,
@@ -2536,20 +3049,72 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
         wallVeto,
         layerGVeto: layerGStatus === 'VETO',
         riskPerTradePct: ctx.riskPerTradePct,
-        featureFlags: ctx.featureFlags,
+        featureFlags: effFlags,
         calibrationModel: ctx.calibrationModel,
         legacyBaseline: baseAssessment,
       });
-      return {
-        ...baseAssessment,
-        dataQuality: adaptiveV3.dataQuality,
-        adaptiveV3,
-        dualComparison: buildDualEngineComparison(baseAssessment, adaptiveV3),
-      };
     } catch {
-      return baseAssessment;
+      adaptiveV3Out = undefined;
     }
   }
 
-  return baseAssessment;
+  const commanderV3 = evaluateCommanderV3({
+    symbol,
+    timeframe,
+    action: simpleVerdict.action,
+    finalClass,
+    confidence,
+    regime,
+    htfAligned,
+    htfDir4H: dir4H,
+    htfDir1D: dir1D,
+    rvol: rvolVal,
+    atr: dynamicAtrVal || atrVal,
+    tradePlan: finalPlan,
+    chartReadout,
+    directionalEvidence,
+    adaptiveV3: adaptiveV3Out,
+    calibrationModel: ctx.calibrationModel,
+    derivatives: deriv,
+    macroStatus: macroMult.status,
+    macroNote: macroMult.detail,
+    layerGVeto: layerGStatus === 'VETO',
+    scoreboard: ctx.scoreboard,
+    shadowModeOverride: ctx.shadowModeOverride,
+  });
+
+  // Unbypassable INVARIANT_CORE enforcement
+  let guardedFinalClass = baseAssessment.finalClass;
+  let guardedAction = baseAssessment.simpleVerdict.action;
+  let guardedPlan = baseAssessment.tradePlan;
+  if (!commanderV3.invariantPassed && guardedAction !== 'BEKLE') {
+    guardedAction = 'BEKLE';
+    guardedFinalClass =
+      commanderV3.statusLabel === 'İZLE (HTF / REJİM)' && baseAssessment.finalClass.includes('AL')
+        ? 'ERKEN AL'
+        : commanderV3.statusLabel === 'İZLE (HTF / REJİM)' && baseAssessment.finalClass.includes('SAT')
+        ? 'ERKEN SAT'
+        : 'NÖTR';
+    guardedPlan = { ...baseAssessment.tradePlan, direction: 'BEKLE' };
+  }
+
+  return {
+    ...baseAssessment,
+    finalClass: guardedFinalClass,
+    tradePlan: guardedPlan,
+    simpleVerdict: {
+      ...baseAssessment.simpleVerdict,
+      action: guardedAction,
+      badgeText: guardedAction === 'BEKLE' ? 'BEKLE' : `${guardedAction} %${baseAssessment.confidence}`,
+      headline: `${symbol} · ${
+        guardedAction === 'BEKLE' ? commanderV3.statusLabel : `${guardedAction} %${baseAssessment.confidence}`
+      }`,
+      safetyNote: commanderV3.disclaimer,
+    },
+    dataQuality: adaptiveV3Out?.dataQuality,
+    adaptiveV3: adaptiveV3Out,
+    dualComparison: adaptiveV3Out ? buildDualEngineComparison(baseAssessment, adaptiveV3Out) : undefined,
+    chartReadout,
+    commanderV3,
+  };
 }

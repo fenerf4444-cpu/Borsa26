@@ -10,9 +10,13 @@ import {
   SeriesType,
   Time,
 } from 'lightweight-charts';
-import { AutoChartGeometry, Candle, OverlayConfig } from '../types/nexus';
+import { AutoChartGeometry, Candle, MultiCandleFormation, OverlayConfig } from '../types/nexus';
 import { formatPrice } from '../utils/format';
-import { renderPatternOverlayBg, renderPatternOverlayFg } from './patternOverlay';
+import {
+  hitTestPatternOverlay,
+  renderPatternOverlayBg,
+  renderPatternOverlayFg,
+} from './patternOverlay';
 
 export interface AutoGeoPrimitiveData {
   geo: AutoChartGeometry | null;
@@ -21,6 +25,9 @@ export interface AutoGeoPrimitiveData {
   isDark: boolean;
   focusedEvidenceId: string | null;
   selectedFormationId?: string | null;
+  ichimokuCloud?: { time: number; spanA: number; spanB: number }[];
+  vectorTrendBand?: { time: number; top: number; bot: number; score: number }[];
+  kernelBand?: { time: number; top: number; bot: number; slopeAtr: number }[];
 }
 
 class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
@@ -57,25 +64,42 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
 
       const timeScale = chart.timeScale();
       const lastIdx = candles.length - 1;
-      const refTime = candles[lastIdx].time;
-      const refXRaw = timeScale.timeToCoordinate(refTime as Time);
+      const refTime = candles[lastIdx]?.time;
+      if (!Number.isFinite(refTime)) return;
+      let refXRaw: number | null = null;
+      let pxPerBar = 6;
+      try {
+        const raw = timeScale.timeToCoordinate(refTime as Time);
+        refXRaw = raw !== null ? Number(raw) : null;
+        pxPerBar = timeScale.options().barSpacing || 6;
+      } catch {
+        return;
+      }
       const secPerBar =
         candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
 
-      let pxPerBar = timeScale.options().barSpacing || 6;
       if (candles.length >= 2) {
         const idxA = Math.max(0, candles.length - 25);
-        const xA = timeScale.timeToCoordinate(candles[idxA].time as Time);
-        const xB = refXRaw;
-        if (xA !== null && xB !== null && lastIdx > idxA) {
-          pxPerBar = Math.max(0.5, (Number(xB) - Number(xA)) / (lastIdx - idxA));
+        try {
+          const xA = timeScale.timeToCoordinate(candles[idxA].time as Time);
+          const xB = refXRaw;
+          if (xA !== null && xB !== null && Number.isFinite(xA) && Number.isFinite(xB) && lastIdx > idxA) {
+            pxPerBar = Math.max(0.5, (Number(xB) - Number(xA)) / (lastIdx - idxA));
+          }
+        } catch {
+          // ignore transient timeScale errors
         }
       }
       const refX = refXRaw !== null && Number.isFinite(refXRaw) ? Number(refXRaw) : null;
 
       const timeToX = (t: number): number | null => {
-        const direct = timeScale.timeToCoordinate(t as Time);
-        if (direct !== null && Number.isFinite(direct)) return Number(direct);
+        if (!Number.isFinite(t)) return null;
+        try {
+          const direct = timeScale.timeToCoordinate(t as Time);
+          if (direct !== null && Number.isFinite(direct)) return Number(direct);
+        } catch {
+          return null;
+        }
         if (refX !== null) {
           return refX + ((t - refTime) / secPerBar) * pxPerBar;
         }
@@ -83,8 +107,13 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
       };
 
       const priceToY = (p: number): number | null => {
-        const y = series.priceToCoordinate(p);
-        return y !== null && Number.isFinite(y) ? Number(y) : null;
+        if (!Number.isFinite(p)) return null;
+        try {
+          const y = series.priceToCoordinate(p);
+          return y !== null && Number.isFinite(y) ? Number(y) : null;
+        } catch {
+          return null;
+        }
       };
 
       ctx.save();
@@ -147,6 +176,97 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
                 ctx.fillRect(startX, top, plotW - startX, h);
               }
             }
+          }
+        }
+
+        if ((overlays.ichimoku || overlays.nqIchimokuFusion) && data.ichimokuCloud && data.ichimokuCloud.length > 2) {
+          const cloud = data.ichimokuCloud;
+          for (let i = 1; i < cloud.length; i++) {
+            const p0 = cloud[i - 1];
+            const p1 = cloud[i];
+            if (!Number.isFinite(p0.spanA) || !Number.isFinite(p0.spanB) || !Number.isFinite(p1.spanA) || !Number.isFinite(p1.spanB)) {
+              continue;
+            }
+            const x0 = timeToX(p0.time);
+            const x1 = timeToX(p1.time);
+            const ya0 = priceToY(p0.spanA);
+            const yb0 = priceToY(p0.spanB);
+            const ya1 = priceToY(p1.spanA);
+            const yb1 = priceToY(p1.spanB);
+            if (x0 === null || x1 === null || ya0 === null || yb0 === null || ya1 === null || yb1 === null) continue;
+            const isBull = (p0.spanA + p1.spanA) * 0.5 >= (p0.spanB + p1.spanB) * 0.5;
+            ctx.fillStyle = isBull
+              ? overlays.nqIchimokuFusion
+                ? 'rgba(16, 185, 129, 0.11)'
+                : 'rgba(16, 185, 129, 0.07)'
+              : overlays.nqIchimokuFusion
+              ? 'rgba(244, 63, 94, 0.11)'
+              : 'rgba(244, 63, 94, 0.07)';
+            ctx.beginPath();
+            ctx.moveTo(x0, ya0);
+            ctx.lineTo(x1, ya1);
+            ctx.lineTo(x1, yb1);
+            ctx.lineTo(x0, yb0);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        if (overlays.nqVectorTrend && data.vectorTrendBand && data.vectorTrendBand.length > 2) {
+          const vb = data.vectorTrendBand;
+          for (let i = 1; i < vb.length; i++) {
+            const p0 = vb[i - 1];
+            const p1 = vb[i];
+            const x0 = timeToX(p0.time);
+            const x1 = timeToX(p1.time);
+            const yt0 = priceToY(p0.top);
+            const yb0 = priceToY(p0.bot);
+            const yt1 = priceToY(p1.top);
+            const yb1 = priceToY(p1.bot);
+            if (x0 === null || x1 === null || yt0 === null || yb0 === null || yt1 === null || yb1 === null) continue;
+            const sMid = (p0.score + p1.score) * 0.5;
+            ctx.fillStyle =
+              sMid >= 0.18
+                ? 'rgba(16, 185, 129, 0.12)'
+                : sMid <= -0.18
+                ? 'rgba(244, 63, 94, 0.12)'
+                : 'rgba(168, 85, 247, 0.09)';
+            ctx.beginPath();
+            ctx.moveTo(x0, yt0);
+            ctx.lineTo(x1, yt1);
+            ctx.lineTo(x1, yb1);
+            ctx.lineTo(x0, yb0);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        if (overlays.nqKernelFusion && data.kernelBand && data.kernelBand.length > 2) {
+          const kb = data.kernelBand;
+          for (let i = 1; i < kb.length; i++) {
+            const p0 = kb[i - 1];
+            const p1 = kb[i];
+            const x0 = timeToX(p0.time);
+            const x1 = timeToX(p1.time);
+            const yt0 = priceToY(p0.top);
+            const yb0 = priceToY(p0.bot);
+            const yt1 = priceToY(p1.top);
+            const yb1 = priceToY(p1.bot);
+            if (x0 === null || x1 === null || yt0 === null || yb0 === null || yt1 === null || yb1 === null) continue;
+            const sl = (p0.slopeAtr + p1.slopeAtr) * 0.5;
+            ctx.fillStyle =
+              sl >= 0.08
+                ? 'rgba(56, 189, 248, 0.07)'
+                : sl <= -0.08
+                ? 'rgba(244, 63, 94, 0.06)'
+                : 'rgba(148, 163, 184, 0.05)';
+            ctx.beginPath();
+            ctx.moveTo(x0, yt0);
+            ctx.lineTo(x1, yt1);
+            ctx.lineTo(x1, yb1);
+            ctx.lineTo(x0, yb0);
+            ctx.closePath();
+            ctx.fill();
           }
         }
 
@@ -327,7 +447,7 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
         }
       }
 
-      // 3. Swing Trendlines & Formation Hairlines (1px Thin Lines)
+      // 3. Swing Trendlines & Formation Hairlines (Refined Ultra-Thin Clutter-Free Aesthetic)
       if (overlays.trendlines) {
         const trendFocused = focusedEvidenceId === 'trend_geo' || focusedEvidenceId === 'bos';
         for (const tl of geo.trendlines) {
@@ -346,8 +466,8 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
 
           ctx.save();
           ctx.strokeStyle = tl.color;
-          ctx.lineWidth = trendFocused ? 1.35 : 0.9;
-          ctx.globalAlpha = trendFocused ? 0.95 : 0.82;
+          ctx.lineWidth = trendFocused ? 1.1 : 0.75;
+          ctx.globalAlpha = trendFocused ? 0.92 : 0.74;
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(xEnd, yEnd);
@@ -361,25 +481,25 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
             if (ax !== null && ay !== null && ax >= 0 && ax <= plotW && ay >= 3 && ay <= plotH - 3) {
               ctx.save();
               ctx.fillStyle = tl.color;
+              ctx.globalAlpha = trendFocused ? 0.92 : 0.75;
               ctx.beginPath();
-              ctx.arc(ax, ay, trendFocused ? 2.8 : 2.1, 0, Math.PI * 2);
+              ctx.arc(ax, ay, trendFocused ? 2.2 : 1.5, 0, Math.PI * 2);
               ctx.fill();
-              ctx.strokeStyle = isDark ? '#0b101b' : '#ffffff';
-              ctx.lineWidth = 0.9;
-              ctx.stroke();
               ctx.restore();
             }
           }
 
           const midX = x2 !== null ? (x2 + xEnd) / 2 : (x1 + xEnd) / 2;
           const midY = y2 !== null ? (y2 + yEnd) / 2 : (y1 + yEnd) / 2;
-          const lblY = reserveLabelY(midY + (tl.kind === 'RESISTANCE' ? -11 : 11));
+          const lblY = reserveLabelY(midY + (tl.kind === 'RESISTANCE' ? -10 : 10));
           if (lblY !== null && midX > 12) {
+            ctx.save();
+            ctx.font = "500 9px 'JetBrains Mono', monospace";
             const tw = ctx.measureText(tl.label).width;
             const drawX = Math.max(8, Math.min(plotW - tw - 14, midX - tw / 2));
-            ctx.save();
-            ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.84)' : 'rgba(255, 255, 255, 0.88)';
-            ctx.fillRect(drawX - 4, lblY - 7, tw + 8, 14);
+            ctx.globalAlpha = trendFocused ? 0.9 : 0.72;
+            ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.72)' : 'rgba(255, 255, 255, 0.80)';
+            ctx.fillRect(drawX - 3, lblY - 6, tw + 6, 12);
             ctx.fillStyle = tl.color;
             ctx.fillText(tl.label, drawX, lblY);
             ctx.restore();
@@ -468,5 +588,70 @@ export class NexusAutoGeoPrimitive implements ISeriesPrimitive<Time> {
   setData(next: AutoGeoPrimitiveData): void {
     this._data = next;
     this._requestUpdate?.();
+  }
+
+  hitTestPattern(clickX: number, clickY: number): MultiCandleFormation | null {
+    if (!this._chart || !this._series || !this._data?.geo || !this._data.overlays.patternOverlay) {
+      return null;
+    }
+    const { candles, geo, isDark, selectedFormationId } = this._data;
+    if (candles.length < 10 || !geo.formations || geo.formations.length === 0) return null;
+
+    const timeScale = this._chart.timeScale();
+    const lastIdx = candles.length - 1;
+    const refTime = candles[lastIdx]?.time;
+    if (!Number.isFinite(refTime)) return null;
+    let refXRaw: number | null = null;
+    let pxPerBar = 6;
+    try {
+      const raw = timeScale.timeToCoordinate(refTime as Time);
+      refXRaw = raw !== null ? Number(raw) : null;
+      pxPerBar = timeScale.options().barSpacing || 6;
+    } catch {
+      return null;
+    }
+    const secPerBar =
+      candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
+    if (candles.length >= 2) {
+      const idxA = Math.max(0, candles.length - 25);
+      try {
+        const xA = timeScale.timeToCoordinate(candles[idxA].time as Time);
+        if (xA !== null && refXRaw !== null && Number.isFinite(xA) && Number.isFinite(refXRaw) && lastIdx > idxA) {
+          pxPerBar = Math.max(0.5, (Number(refXRaw) - Number(xA)) / (lastIdx - idxA));
+        }
+      } catch {
+        // ignore transient errors
+      }
+    }
+    const refX = refXRaw !== null && Number.isFinite(refXRaw) ? Number(refXRaw) : null;
+
+    const timeToX = (t: number): number | null => {
+      if (!Number.isFinite(t)) return null;
+      try {
+        const direct = timeScale.timeToCoordinate(t as Time);
+        if (direct !== null && Number.isFinite(direct)) return Number(direct);
+      } catch {
+        return null;
+      }
+      if (refX !== null) return refX + ((t - refTime) / secPerBar) * pxPerBar;
+      return null;
+    };
+    const priceToY = (p: number): number | null => {
+      if (!Number.isFinite(p) || !this._series) return null;
+      try {
+        const y = this._series.priceToCoordinate(p);
+        return y !== null && Number.isFinite(y) ? Number(y) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    return hitTestPatternOverlay(
+      clickX,
+      clickY,
+      { plotW: 1200, plotH: 600, isDark, timeToX, priceToY },
+      geo.formations,
+      selectedFormationId
+    );
   }
 }

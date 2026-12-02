@@ -43,7 +43,6 @@ export const ProviderSchema = z.enum([
   'defillama',
   'alternative_fng',
   'deribit_dvol',
-  'fred_macro',
   'binance_vision_archive',
 ]);
 
@@ -58,9 +57,6 @@ export const SeriesIdSchema = z.enum([
   'stablecoins',
   'fear_greed',
   'deribit_dvol',
-  'fred_dgs10',
-  'fred_dtwexbgs',
-  'fred_walcl',
 ]);
 
 export const ArchiveIngestRequestSchema = z.object({
@@ -103,7 +99,6 @@ export const DATA_BRAIN_HOSTS = new Set([
   'stablecoins.llama.fi',
   'api.alternative.me',
   'www.deribit.com',
-  'api.stlouisfed.org',
 ]);
 
 const DATA_BRAIN_PREFIXES: Record<string, string[]> = {
@@ -119,7 +114,6 @@ const DATA_BRAIN_PREFIXES: Record<string, string[]> = {
   'stablecoins.llama.fi': ['/stablecoins'],
   'api.alternative.me': ['/fng/'],
   'www.deribit.com': ['/api/v2/public/'],
-  'api.stlouisfed.org': ['/fred/'],
 };
 
 interface ProviderRegistryMeta {
@@ -228,17 +222,6 @@ export const PROVIDER_REGISTRY: ProviderRegistryMeta[] = [
     endpoint: 'https://www.deribit.com/api/v2/public/get_volatility_index_data',
     probeUrl:
       'https://www.deribit.com/api/v2/public/get_index_price?index_name=btc_usd',
-  },
-  {
-    id: 'fred_macro',
-    label: 'FRED Makro Seri (10Y / DXY / Fed)',
-    tier: 'MACRO',
-    category: 'Makro / On-Chain',
-    freePolicy: 'Ücretsiz resmi ABD Merkez Bankası anahtarı gerektirir',
-    rateLimitNote: 'Anahtar yalnızca sunucuda tutulur',
-    endpoint: 'https://api.stlouisfed.org/fred/series/observations',
-    probeUrl: 'https://api.stlouisfed.org/fred/series/observations',
-    requiresKeyEnv: 'FRED_API_KEY',
   },
   {
     id: 'binance_vision_archive',
@@ -479,35 +462,11 @@ export async function probeAllProvidersHealth(): Promise<{
     ruleSummary: string;
   };
 }> {
-  const freeOnly = process.env.FREE_ONLY !== 'false';
+  const freeOnly = true;
   const results = await Promise.all(
     PROVIDER_REGISTRY.map(async (meta): Promise<DataBrainProviderHealth> => {
-      if (meta.requiresKeyEnv && !process.env[meta.requiresKeyEnv]) {
-        return {
-          id: meta.id,
-          label: meta.label,
-          tier: meta.tier,
-          category: meta.category,
-          status: 'KEY_REQUIRED',
-          freePolicy: meta.freePolicy,
-          rateLimitNote: meta.rateLimitNote,
-          endpoint: meta.endpoint,
-          wsEndpoint: meta.wsEndpoint,
-          latencyMs: null,
-          checkedAt: Date.now(),
-          error: `${meta.requiresKeyEnv} tanımlı değil`,
-        };
-      }
       const headers: Record<string, string> = {};
-      if (meta.id === 'coingecko' && process.env.COINGECKO_DEMO_API_KEY) {
-        headers['x-cg-demo-api-key'] = process.env.COINGECKO_DEMO_API_KEY;
-      }
-      let targetProbe = meta.probeUrl;
-      if (meta.id === 'fred_macro' && process.env.FRED_API_KEY) {
-        targetProbe = `https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&limit=1&sort_order=desc&file_type=json&api_key=${encodeURIComponent(
-          process.env.FRED_API_KEY
-        )}`;
-      }
+      const targetProbe = meta.probeUrl;
       try {
         const { latencyMs } = await fetchSafeBuffer(targetProbe, {
           timeoutMs: 6500,
@@ -952,10 +911,6 @@ export async function fetchAuxiliarySeries(
 }> {
   const now = Date.now();
   if (seriesId === 'global_market') {
-    const headers: Record<string, string> = {};
-    if (process.env.COINGECKO_DEMO_API_KEY) {
-      headers['x-cg-demo-api-key'] = process.env.COINGECKO_DEMO_API_KEY;
-    }
     const { data } = await fetchSafeJson<{
       data?: {
         total_market_cap?: { usd?: number };
@@ -963,7 +918,7 @@ export async function fetchAuxiliarySeries(
         total_volume?: { usd?: number };
         market_cap_change_percentage_24h_usd?: number;
       };
-    }>('https://api.coingecko.com/api/v3/global', 90_000, headers);
+    }>('https://api.coingecko.com/api/v3/global', 90_000);
     const d = data?.data;
     return {
       seriesId,
@@ -1051,28 +1006,7 @@ export async function fetchAuxiliarySeries(
     };
   }
 
-  // FRED macro series (requires server-side FRED_API_KEY)
-  const fredKey = process.env.FRED_API_KEY;
-  if (!fredKey) {
-    throw new Error('FRED_API_KEY sunucuda tanımlı değil (isteğe bağlı makro anahtarı).');
-  }
-  const fredCode =
-    seriesId === 'fred_dgs10' ? 'DGS10' : seriesId === 'fred_dtwexbgs' ? 'DTWEXBGS' : 'WALCL';
-  const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${fredCode}&limit=90&sort_order=desc&file_type=json&api_key=${encodeURIComponent(
-    fredKey
-  )}`;
-  const { data } = await fetchSafeJson<{
-    observations?: { date: string; value: string }[];
-  }>(url, 900_000);
-  const points = (data?.observations ?? [])
-    .map((o) => ({
-      timeMs: Date.parse(`${o.date}T00:00:00Z`),
-      value: Number(o.value),
-      label: o.date,
-    }))
-    .filter((p) => Number.isFinite(p.timeMs) && Number.isFinite(p.value))
-    .sort((a, b) => a.timeMs - b.timeMs);
-  return { seriesId, source: 'fred_macro', fetchedAt: now, points, meta: { fredCode } };
+  throw new Error(`Desteklenmeyen makro seri: ${String(seriesId)}`);
 }
 
 export function auditDatasetCandles(candles: DataBrainCandle[], tf: Timeframe): DatasetAuditSummary {

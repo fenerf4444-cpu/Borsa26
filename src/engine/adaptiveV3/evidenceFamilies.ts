@@ -319,8 +319,17 @@ export function evaluateEvidenceFamilies(input: FamilyEvaluationInput): {
     ctxRaw += clip1(input.rsVsBtc / 15) * 0.14;
     ctxCount++;
   }
-  if (input.onChain?.whaleNetflowPct !== undefined) {
-    ctxRaw += clip1(input.onChain.whaleNetflowPct / 40) * 0.18;
+  if (input.onChain?.sopr !== undefined || input.onChain?.mvrvZScore !== undefined) {
+    const soprBias = input.onChain?.sopr !== undefined ? clip1((input.onChain.sopr - 1.0) * 14) : 0;
+    const mvrvBias =
+      input.onChain?.mvrvZScore !== undefined
+        ? input.onChain.mvrvZScore >= 3.2
+          ? -0.35
+          : input.onChain.mvrvZScore <= 0.6
+          ? 0.35
+          : 0
+        : 0;
+    ctxRaw += clip1(soprBias * 0.6 + mvrvBias * 0.4) * 0.16;
     ctxCount++;
   }
   ctxRaw = clip1(ctxRaw);

@@ -25,6 +25,7 @@ import {
   NqSuiteOutput,
   NqUtFusionXSummary,
   NqVectorTrendSummary,
+  TrendDirection,
 } from '../types/nexus';
 import { NEXUS_CONFIG } from '../config/nexusConfig';
 import {
@@ -39,6 +40,7 @@ import {
   calcMACD,
   calcRSI,
   calcRVOL,
+  calcSqueezeMomentum,
   calcSupertrend,
   calcWaveTrend,
   candlesToArrays,
@@ -60,6 +62,7 @@ import {
   computeNqVectorTrend,
 } from './nqOverlays';
 import { computeQQEMod, computeSchaffTrendCycle } from './quantumOscillators';
+import { computeNqIchimokuFusion } from './nqIchimokuFusion';
 import { computeTdiPro } from './tdiPro';
 
 export function computeNqFlowPulse(
@@ -98,7 +101,13 @@ export function computeNqFlowPulse(
   }
 
   const rollingWin = 24;
+  const rollingCvdArr = new Float64Array(n);
   let lastAbsorption: NqFlowPulseSummary['lastAbsorption'] = null;
+  let lastFlowSignal: NqFlowPulseSummary['lastFlowSignal'] = null;
+  let lastFlowSignalIdx = -1;
+  let lastBullFlowIdx = -99;
+  let lastBearFlowIdx = -99;
+  let prevFlowScore = 0;
 
   for (let t = 0; t < n; t++) {
     const vol = arr.volume[t];
@@ -108,6 +117,10 @@ export function computeNqFlowPulse(
     let rollingCvd = 0;
     const cvdStart = Math.max(0, t - rollingWin + 1);
     for (let j = cvdStart; j <= t; j++) rollingCvd += deltaBaseArr[j];
+    rollingCvdArr[t] = rollingCvd;
+
+    const cvdPct = t >= 12 ? 2 * rollingPercentile(rollingCvdArr, t, 80) - 1 : tanhSafe(imb * 1.5);
+    const flowScore = Math.round(clip((0.68 * cvdPct + 0.32 * imb) * 100, -100, 100));
 
     // Past quote median [t-20..t-1]
     const pastQuotes: number[] = [];
@@ -143,6 +156,30 @@ export function computeNqFlowPulse(
       lastAbsorption = { type: 'BEAR_ABSORB', time: candles[t].time, price: arr.close[t] };
     }
 
+    let flowSignal: NqFlowPulsePoint['flowSignal'] = null;
+    if (t >= 20) {
+      const canBull = t - lastBullFlowIdx >= 8 && t - lastBearFlowIdx >= 4;
+      const canBear = t - lastBearFlowIdx >= 8 && t - lastBullFlowIdx >= 4;
+      if (canBull && (absorptionTag === 'BULL_ABSORB' || (flowScore <= -52 && imb >= 0.08 && closeLoc >= 0.55))) {
+        flowSignal = 'DİP AL';
+        lastBullFlowIdx = t;
+      } else if (canBear && (absorptionTag === 'BEAR_ABSORB' || (flowScore >= 52 && imb <= -0.08 && closeLoc <= 0.45))) {
+        flowSignal = 'TEPE SAT';
+        lastBearFlowIdx = t;
+      } else if (canBull && prevFlowScore < 18 && flowScore >= 24 && imb >= 0.10 && (rvol[t] || 1) >= 0.95) {
+        flowSignal = 'AL';
+        lastBullFlowIdx = t;
+      } else if (canBear && prevFlowScore > -18 && flowScore <= -24 && imb <= -0.10 && (rvol[t] || 1) >= 0.95) {
+        flowSignal = 'SAT';
+        lastBearFlowIdx = t;
+      }
+      if (flowSignal) {
+        lastFlowSignal = { type: flowSignal, time: candles[t].time, barsAgo: 0 };
+        lastFlowSignalIdx = t;
+      }
+    }
+    prevFlowScore = flowScore;
+
     series.push({
       time: candles[t].time,
       deltaBase: Number(deltaBaseArr[t].toFixed(4)),
@@ -155,7 +192,16 @@ export function computeNqFlowPulse(
       absorbLong: Number(absorbLong.toFixed(3)),
       absorbShort: Number(absorbShort.toFixed(3)),
       absorptionTag,
+      flowScore,
+      flowSignal,
     });
+  }
+
+  if (lastFlowSignal && lastFlowSignalIdx >= 0) {
+    lastFlowSignal = {
+      ...lastFlowSignal,
+      barsAgo: Math.max(0, series.length - 1 - lastFlowSignalIdx),
+    };
   }
 
   const last = series[series.length - 1];
@@ -168,6 +214,8 @@ export function computeNqFlowPulse(
     liveL2Imbalance: derivatives ? Number(derivatives.bidAskImbalance.toFixed(4)) : null,
     liveSpreadBps: derivatives?.spreadBps !== undefined ? Number(derivatives.spreadBps.toFixed(2)) : null,
     lastAbsorption,
+    currentFlowScore: last.flowScore ?? 0,
+    lastFlowSignal,
   };
 }
 
@@ -184,7 +232,7 @@ export function computeNqMomentumVector(
   const n = candles.length;
   const series: NqMomentumVectorPoint[] = [];
   if (n === 0) {
-    return { series, currentM: 0, currentVelocity: 0, currentAccel: 0, validFeatureCount: 0 };
+    return { series, currentM: 0, currentVelocity: 0, currentAccel: 0, validFeatureCount: 0, lastAction: null };
   }
 
   const macdNorm = new Float64Array(n);
@@ -196,6 +244,10 @@ export function computeNqMomentumVector(
   const mArr = new Float64Array(n);
   const velArr = new Float64Array(n);
   const pWindow = 100;
+  let lastBullIdx = -99;
+  let lastBearIdx = -99;
+  let lastAction: NqMomentumVectorSummary['lastAction'] = null;
+  let lastActionIdx = -1;
 
   for (let t = 0; t < n; t++) {
     const feats: number[] = [];
@@ -215,11 +267,28 @@ export function computeNqMomentumVector(
     const lowerBand = Math.min(-0.45, 2 * 0.15 - 1);
 
     let signal: 'BULL_TURN' | 'BEAR_TURN' | null = null;
+    let actionTag: NqMomentumVectorPoint['actionTag'] = null;
     if (t >= 32) {
-      if (mArr[t - 1] <= -0.5 && velocity > 0.08 && accel > 0 && m > mArr[t - 1]) {
+      const canBull = t - lastBullIdx >= 8 && t - lastBearIdx >= 4;
+      const canBear = t - lastBearIdx >= 8 && t - lastBullIdx >= 4;
+      if (canBull && mArr[t - 1] <= -0.45 && velocity > 0.08 && accel > 0 && m > mArr[t - 1]) {
         signal = 'BULL_TURN';
-      } else if (mArr[t - 1] >= 0.5 && velocity < -0.08 && accel < 0 && m < mArr[t - 1]) {
+        actionTag = 'DİP AL';
+        lastBullIdx = t;
+      } else if (canBear && mArr[t - 1] >= 0.45 && velocity < -0.08 && accel < 0 && m < mArr[t - 1]) {
         signal = 'BEAR_TURN';
+        actionTag = 'TEPE SAT';
+        lastBearIdx = t;
+      } else if (canBull && mArr[t - 1] <= 0 && m > 0.06 && velocity > 0.08) {
+        actionTag = 'AL';
+        lastBullIdx = t;
+      } else if (canBear && mArr[t - 1] >= 0 && m < -0.06 && velocity < -0.08) {
+        actionTag = 'SAT';
+        lastBearIdx = t;
+      }
+      if (actionTag) {
+        lastAction = { type: actionTag, time: candles[t].time, barsAgo: 0 };
+        lastActionIdx = t;
       }
     }
 
@@ -232,7 +301,15 @@ export function computeNqMomentumVector(
       lowerBand,
       validFeatureCount: feats.length,
       signal,
+      actionTag,
     });
+  }
+
+  if (lastAction && lastActionIdx >= 0) {
+    lastAction = {
+      ...lastAction,
+      barsAgo: Math.max(0, series.length - 1 - lastActionIdx),
+    };
   }
 
   const last = series[series.length - 1];
@@ -242,6 +319,7 @@ export function computeNqMomentumVector(
     currentVelocity: last.velocity,
     currentAccel: last.accel,
     validFeatureCount: last.validFeatureCount,
+    lastAction,
   };
 }
 
@@ -669,6 +747,14 @@ export function computeNqImpulseCompression(
   for (let i = 1; i < n; i++) ema3Ret[i] = logRet[i] * k + ema3Ret[i - 1] * (1 - k);
 
   const impArr = new Float64Array(n);
+  let prevComposite = 0;
+  let prevPhase: NqImpulsePhase = 'NÖTR';
+  let lastBullIdx = -99;
+  let lastBearIdx = -99;
+  let lastSqzIdx = -99;
+  let lastSignal: NqImpulseCompressionSummary['lastSignal'] = null;
+  let lastSignalIdx = -1;
+
   for (let t = 0; t < n; t++) {
     const pastRets: number[] = [];
     for (let j = Math.max(1, t - 99); j <= t; j++) pastRets.push(logRet[j]);
@@ -711,6 +797,34 @@ export function computeNqImpulseCompression(
       phase = 'MOMENTUM YAVAŞLAMASI';
     }
 
+    let signal: NqImpulseCompressionPoint['signal'] = null;
+    if (t >= 24) {
+      const canBull = t - lastBullIdx >= 13 && t - lastBearIdx >= 8;
+      const canBear = t - lastBearIdx >= 13 && t - lastBullIdx >= 8;
+      if (canBull && ((prevPhase === 'SIKIŞMA' && composite > 0.28) || (prevComposite <= 0.34 && composite > 0.40 && volAccel > 0.02))) {
+        signal = 'PATLAMA AL';
+        lastBullIdx = t;
+      } else if (canBear && ((prevPhase === 'SIKIŞMA' && composite < -0.28) || (prevComposite >= -0.34 && composite < -0.40 && volAccel > 0.02))) {
+        signal = 'PATLAMA SAT';
+        lastBearIdx = t;
+      } else if (canBull && composite <= -0.66 && acc > 0.35) {
+        signal = 'DİP AL';
+        lastBullIdx = t;
+      } else if (canBear && composite >= 0.66 && acc < -0.35) {
+        signal = 'TEPE SAT';
+        lastBearIdx = t;
+      } else if (phase === 'SIKIŞMA' && prevPhase !== 'SIKIŞMA' && t - lastSqzIdx >= 18) {
+        signal = 'SIKIŞMA';
+        lastSqzIdx = t;
+      }
+      if (signal) {
+        lastSignal = { type: signal, time: candles[t].time, barsAgo: 0 };
+        lastSignalIdx = t;
+      }
+    }
+    prevComposite = composite;
+    prevPhase = phase;
+
     series.push({
       time: candles[t].time,
       impulse: Number(impulse.toFixed(4)),
@@ -719,7 +833,15 @@ export function computeNqImpulseCompression(
       squeezeSlopeAtr: Number(squeezeSlopeAtr.toFixed(4)),
       composite: Number(composite.toFixed(4)),
       phase,
+      signal,
     });
+  }
+
+  if (lastSignal && lastSignalIdx >= 0) {
+    lastSignal = {
+      ...lastSignal,
+      barsAgo: Math.max(0, series.length - 1 - lastSignalIdx),
+    };
   }
 
   const last = series[series.length - 1];
@@ -728,6 +850,7 @@ export function computeNqImpulseCompression(
     currentComposite: last.composite,
     currentVolAccel: last.volAccel,
     currentPhase: last.phase,
+    lastSignal,
   };
 }
 
@@ -928,10 +1051,19 @@ export function computeNqProbabilityCompass(
   };
 }
 
+export interface NqSuiteContext {
+  macroBiasNorm?: number;
+  htfDir4H?: TrendDirection;
+  htfDir1D?: TrendDirection;
+  liquidityPulseScore?: number;
+  scannerBreadthNorm?: number;
+}
+
 export function computeNqSuite(
   candles: Candle[],
   derivatives?: DerivativesData | null,
-  regime: MarketRegime = 'RANGE'
+  regime: MarketRegime = 'RANGE',
+  context?: NqSuiteContext
 ): NqSuiteOutput {
   const arr = candlesToArrays(candles);
   const atr14 = calcATR(arr.high, arr.low, arr.close, 14);
@@ -951,8 +1083,18 @@ export function computeNqSuite(
   const rsi = calcRSI(arr.close, 14);
   const wt = calcWaveTrend(arr.high, arr.low, arr.close, 10, 21);
   const macd = calcMACD(arr.close, 12, 26, 9);
+  const sqz = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
+  const qqeMod = computeQQEMod(candles, arr);
   const stcSum = computeSchaffTrendCycle(candles, arr);
   const tdiSum = computeTdiPro(candles, arr);
+  const flowPulse = computeNqFlowPulse(candles, arr, atr14, derivatives);
+  const ichimokuFusion = computeNqIchimokuFusion(candles, arr, atr14, rvol, qqeMod, sqz, {
+    flowScores: flowPulse.series.map((p) => p.flowScore ?? 0),
+    macroBiasNorm: context?.macroBiasNorm,
+    htfDir4H: context?.htfDir4H,
+    htfDir1D: context?.htfDir1D,
+    liquidityPulseScore: context?.liquidityPulseScore,
+  });
 
   const stcArr = stcSum.series.map((p) => p.stc);
   const tdiSpreadArr = tdiSum.series.map((p) => p.rsiPl - p.tsl);
@@ -990,7 +1132,6 @@ export function computeNqSuite(
     rvol
   );
 
-  const flowPulse = computeNqFlowPulse(candles, arr, atr14, derivatives);
   const momentumVector = computeNqMomentumVector(
     candles,
     arr,
@@ -1066,5 +1207,6 @@ export function computeNqSuite(
     pressureRadar,
     impulseCompression,
     probabilityCompass,
+    ichimokuFusion,
   };
 }

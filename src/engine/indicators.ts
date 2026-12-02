@@ -835,7 +835,9 @@ export function calcSqueezeMomentum(
   const kc = calcKeltner(high, low, close, period, 1.5);
   const momentum = new Float64Array(n);
   const squeezeOn = new Uint8Array(n);
+  const delta = new Float64Array(n);
 
+  // Step 1: Causal Donchian-SMA midline deviation series
   for (let i = 0; i < n; i++) {
     squeezeOn[i] = bb.lower[i] > kc.lower[i] && bb.upper[i] < kc.upper[i] ? 1 : 0;
     const start = Math.max(0, i - period + 1);
@@ -849,8 +851,36 @@ export function calcSqueezeMomentum(
     }
     const avgHL = (maxH + minL) * 0.5;
     const avgClose = sumClose / (i - start + 1);
-    momentum[i] = close[i] - (avgHL + avgClose) * 0.5;
+    delta[i] = close[i] - (avgHL + avgClose) * 0.5;
   }
+
+  // Step 2: Causal LazyBear Linear Regression smoothing (linreg(delta, period, 0))
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - period + 1);
+    const len = i - start + 1;
+    if (len < 2) {
+      momentum[i] = delta[i];
+      continue;
+    }
+    const sumX = (len * (len - 1)) * 0.5;
+    const sumXX = (len * (len - 1) * (2 * len - 1)) / 6;
+    let sumY = 0;
+    let sumXY = 0;
+    for (let k = 0; k < len; k++) {
+      const y = delta[start + k];
+      sumY += y;
+      sumXY += k * y;
+    }
+    const denom = len * sumXX - sumX * sumX;
+    if (Math.abs(denom) <= 1e-12) {
+      momentum[i] = delta[i];
+      continue;
+    }
+    const slope = (len * sumXY - sumX * sumY) / denom;
+    const intercept = (sumY - slope * sumX) / len;
+    momentum[i] = intercept + slope * (len - 1);
+  }
+
   return { momentum, squeezeOn };
 }
 
@@ -868,35 +898,62 @@ export function calcVixFix(low: Float64Array, close: Float64Array, period = 22):
   return out;
 }
 
-// Endpoint (non-repainting, causal) Nadaraya-Watson Envelope
+// Causal (non-repainting) LuxAlgo-style Nadaraya-Watson Envelope using spike-winsorized MAE
 export function calcNonRepaintingNW(
   high: Float64Array,
   low: Float64Array,
   close: Float64Array,
   bandwidth = 8.0,
-  atrMult = 2.5,
-  lookback = 60
+  atrMult = 3.0,
+  lookback = 120
 ): { mid: Float64Array; upper: Float64Array; lower: Float64Array } {
   const n = close.length;
   const mid = new Float64Array(n);
   const upper = new Float64Array(n);
   const lower = new Float64Array(n);
+  if (n === 0) return { mid, upper, lower };
+
   const atr = calcATR(high, low, close, 14);
   const bw = Math.max(1.0, bandwidth);
+  const win = Math.max(30, lookback);
+  const maeWin = Math.max(80, Math.min(240, n));
+
+  // Precompute causal Gaussian weights once for O(1) inner multiplier lookup
+  const weights = new Float64Array(win);
+  for (let d = 0; d < win; d++) {
+    weights[d] = Math.exp(-(d * d) / (2 * bw * bw));
+  }
+
+  const residuals = new Float64Array(n);
+  let resSum = 0;
 
   for (let i = 0; i < n; i++) {
-    const start = Math.max(0, i - lookback + 1);
+    const start = Math.max(0, i - win + 1);
     let num = 0;
     let den = 0;
     for (let j = start; j <= i; j++) {
-      const dist = i - j;
-      const w = Math.exp(-(dist * dist) / (2 * bw * bw));
+      const w = weights[i - j];
       num += close[j] * w;
       den += w;
     }
     const est = den > 0 ? num / den : close[i];
     mid[i] = est;
-    const band = atr[i] * atrMult;
+
+    const rawRes = Math.abs(close[i] - est);
+    const curCount = Math.min(i + 1, maeWin);
+    const prevMae = i > 0 ? resSum / Math.min(i, maeWin) : rawRes;
+    // Winsorize extreme single-candle shock spikes so the channel does not explode away from reversal candles
+    const cappedRes = i >= 20 && prevMae > 1e-12 ? Math.min(rawRes, prevMae * 2.85) : rawRes;
+    residuals[i] = cappedRes;
+    resSum += cappedRes;
+    if (i >= maeWin) {
+      resSum -= residuals[i - maeWin];
+    }
+
+    const mae = resSum / curCount;
+    // Blend 85% causal MAE + 15% ATR floor so early bars stay stable and channel fits swings tightly
+    const smoothBand = (mae * 0.85 + atr[i] * 0.15) * atrMult;
+    const band = Math.max(smoothBand, atr[i] * 0.8, close[i] * 0.0012);
     upper[i] = est + band;
     lower[i] = est - band;
   }

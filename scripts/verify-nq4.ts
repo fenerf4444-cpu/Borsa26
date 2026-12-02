@@ -80,6 +80,7 @@ for (const mode of ['trend', 'range', 'squeeze', 'volatile'] as const) {
   assert.equal(suite.pressureRadar.series.length, c.length);
   assert.equal(suite.impulseCompression.series.length, c.length);
   assert.equal(suite.probabilityCompass.series.length, c.length);
+  assert.equal(suite.ichimokuFusion?.series.length, c.length);
 
   assertAllFinite(`${mode}.kf.base`, suite.kernelFusion.series.map((p) => p.base));
   assertAllFinite(`${mode}.kf.upper90`, suite.kernelFusion.series.map((p) => p.upper90));
@@ -91,6 +92,8 @@ for (const mode of ['trend', 'range', 'squeeze', 'volatile'] as const) {
   assertAllFinite(`${mode}.mv.m`, suite.momentumVector.series.map((p) => p.m));
   assertAllFinite(`${mode}.ic.comp`, suite.impulseCompression.series.map((p) => p.composite));
   assertAllFinite(`${mode}.pc.win`, suite.probabilityCompass.series.map((p) => p.pNetWin));
+  assertAllFinite(`${mode}.icf.kijun`, (suite.ichimokuFusion?.series ?? []).map((p) => p.kijun));
+  assertAllFinite(`${mode}.icf.spanA`, (suite.ichimokuFusion?.series ?? []).map((p) => p.spanA));
 }
 console.log('   OK.');
 
@@ -113,6 +116,8 @@ for (const T of [120, 150, 180, 220]) {
     approxEq(subSuite.momentumVector.series[i].m, fullSuite.momentumVector.series[i].m, `T=${T} mv.m[${i}]`);
     approxEq(subSuite.impulseCompression.series[i].composite, fullSuite.impulseCompression.series[i].composite, `T=${T} ic.comp[${i}]`);
     approxEq(subSuite.probabilityCompass.series[i].pNetWin, fullSuite.probabilityCompass.series[i].pNetWin, `T=${T} pc.win[${i}]`);
+    approxEq(subSuite.ichimokuFusion?.series[i]?.kijun ?? null, fullSuite.ichimokuFusion?.series[i]?.kijun ?? null, `T=${T} icf.kijun[${i}]`);
+    assert.equal(subSuite.ichimokuFusion?.series[i]?.event ?? null, fullSuite.ichimokuFusion?.series[i]?.event ?? null, `T=${T} icf.event[${i}]`);
   }
 }
 console.log('   OK (all slices T=120,150,180,220 match prefix identically).');

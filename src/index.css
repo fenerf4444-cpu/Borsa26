@@ -11,14 +11,51 @@
   body {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
+    -webkit-overflow-scrolling: touch;
+    touch-action: manipulation;
+    overscroll-behavior-y: contain;
     overflow-x: clip;
     width: 100%;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role="button"] {
+    touch-action: manipulation;
   }
 
   .font-mono,
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+.touch-interactive {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.main-scroll-area {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  scroll-behavior: smooth;
+  will-change: scroll-position;
+}
+
+.scroll-y-smooth {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+}
+
+.scroll-x-smooth {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -42,3 +79,41 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
+@keyframes nexus-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+@keyframes nexus-glow-bull {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.85);
+  }
+}
+
+@keyframes nexus-glow-bear {
+  0%, 100% {
+    box-shadow: 0 0 8px rgba(244, 63, 94, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 18px rgba(244, 63, 94, 0.85);
+  }
+}
+
+.animate-nexus-shimmer {
+  animation: nexus-shimmer 2.1s infinite linear;
+}
+
+.animate-nexus-glow-bull {
+  animation: nexus-glow-bull 1.8s ease-in-out infinite;
+}
+
+.animate-nexus-glow-bear {
+  animation: nexus-glow-bear 1.8s ease-in-out infinite;
+}

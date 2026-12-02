@@ -13,6 +13,7 @@ import {
   DivergenceEngineResult,
 } from './divergenceEngine';
 import { computeDynamicAtrSeries, computeEarlyPulse } from './earlyPulse';
+import { evaluateBigVolumeGate } from './volumeImpulseGuard';
 import {
   SeriesArrays,
   calcADX,
@@ -35,7 +36,16 @@ import {
   candlesToArrays,
 } from './indicators';
 import { computeTdiPro } from './tdiPro';
-import { CompositeReversalSummary, computeCompositeReversalOscillator } from './quantumOscillators';
+import {
+  CompositeReversalSummary,
+  QQEModSummary,
+  SchaffTrendCycleSummary,
+  SmartFlowSummary,
+  computeCompositeReversalOscillator,
+  computeQQEMod,
+  computeSchaffTrendCycle,
+  computeSmartFlowOscillator,
+} from './quantumOscillators';
 
 export const CALIBRATED_TRADE_PROFILE = {
   defaultSlMult: 2.0,
@@ -84,6 +94,9 @@ export interface CalibratedPrecomputedSeries {
   earlyPulse: EarlyPulseSummary;
   divEngineRes: DivergenceEngineResult;
   compositeReversal: CompositeReversalSummary;
+  qqeMod: QQEModSummary;
+  stcSummary: SchaffTrendCycleSummary;
+  smartFlow: SmartFlowSummary;
 }
 
 export interface CalibratedConfluenceOutput {
@@ -139,6 +152,9 @@ export function computeCalibratedConfluence(
     precomputed?.divEngineRes || new DivergenceEngine(5, 5).detect(candles, rsi);
   const compositeReversal =
     precomputed?.compositeReversal || computeCompositeReversalOscillator(candles, arr, macroBiasNorm);
+  const qqeMod = precomputed?.qqeMod || computeQQEMod(candles, arr);
+  const stcSummary = precomputed?.stcSummary || computeSchaffTrendCycle(candles, arr);
+  const smartFlow = precomputed?.smartFlow || computeSmartFlowOscillator(candles, arr);
 
   const div5PByConfirmIdx = new Map<number, ConfirmedDivergenceEvent>();
   for (const ev of divEngineRes.events) {
@@ -172,6 +188,9 @@ export function computeCalibratedConfluence(
     earlyPulse,
     divEngineRes,
     compositeReversal,
+    qqeMod,
+    stcSummary,
+    smartFlow,
   };
 
   const signals: (CalibratedBarSignal | null)[] = new Array(n).fill(null);
@@ -268,6 +287,10 @@ export function computeCalibratedConfluence(
       compPt?.signal === 'DİP AL' || (i > 0 && compositeReversal.series[i - 1]?.signal === 'DİP AL');
     const compRecentTop =
       compPt?.signal === 'TEPE SAT' || (i > 0 && compositeReversal.series[i - 1]?.signal === 'TEPE SAT');
+    const qqePt = qqeMod.series[i];
+    const stcPt = stcSummary.series[i];
+    const stcPrev = i > 0 ? stcSummary.series[i - 1] : stcPt;
+    const sfPt = smartFlow.series[i];
     const macroBelow200 = i >= 200 && entry < ema200[i] * 0.996;
     const macroAbove200 = i >= 200 && entry > ema200[i] * 1.004;
 
@@ -307,6 +330,12 @@ export function computeCalibratedConfluence(
       const diAligned = isBuy ? adx.diPlus[i] > adx.diMinus[i] : adx.diMinus[i] > adx.diPlus[i];
       if (!diAligned || adxVal < 18.5) return { score: 0, reasons: [], triggers: [] };
 
+      // Counter-macro headwind filter: require stronger trend + institutional flow when fighting Macro wind
+      const counterMacro = (isBuy && macroBiasNorm < -0.35) || (!isBuy && macroBiasNorm > 0.35);
+      if (counterMacro && (adxVal < 21 || (rvol[i] || 0) < 0.90 || Math.abs(cmfVal) < 0.035)) {
+        return { score: 0, reasons: [], triggers: [] };
+      }
+
       const emaCrossBar = isBuy
         ? arr.close[i - 1] <= ema21[i - 1] && entry > ema21[i]
         : arr.close[i - 1] >= ema21[i - 1] && entry < ema21[i];
@@ -340,8 +369,7 @@ export function computeCalibratedConfluence(
       // Strict extension cap prevents chasing stretched breakout/breakdown candles
       if (dist > 1.55) return { score: 0, reasons: [], triggers: [] };
 
-      // Distinguish Genuine Price Breakout vs FOMO Blow-off Volume Spike
-      const highVolumeBurst = rvol[i] >= 1.95;
+      // Distinguish Genuine Price Breakout vs FOMO Blow-off Volume Spike & Block Post-Spike Chase (1..3 bars)
       const trendContinuityHigh = isStOrUtFlip
         ? rvol[i] <= 2.4 &&
           adxVal >= 18.5 &&
@@ -358,8 +386,26 @@ export function computeCalibratedConfluence(
           (isBuy ? closePos >= 0.60 && rsiVal <= 64.5 : closePos <= 0.40 && rsiVal >= 35.0) &&
           dist <= 1.38;
 
-      if (highVolumeBurst && !trendContinuityHigh) {
-        // Reject FOMO / exhaustion climax spikes lacking trend continuity
+      const bigVolGate = evaluateBigVolumeGate({
+        idx: i,
+        side,
+        candles,
+        arr,
+        atr,
+        ema21,
+        rvol,
+        obv,
+        obvEma,
+        cvd,
+        cmf,
+        rsi,
+        nwUpper: nw.upper,
+        nwLower: nw.lower,
+      });
+      if (!bigVolGate.allowed) {
+        return { score: 0, reasons: [], triggers: [] };
+      }
+      if (rvol[i] >= 2.45 && !bigVolGate.isConfirmedBigVolume) {
         return { score: 0, reasons: [], triggers: [] };
       }
 
@@ -593,7 +639,10 @@ export function computeCalibratedConfluence(
       } else if ((isBuy && cmfVal < -0.02) || (!isBuy && cmfVal > 0.02)) {
         volPts -= 3;
       }
-      if (rvol[i] >= 1.15 && trendContinuityHigh) {
+      if (bigVolGate.isConfirmedBigVolume) {
+        volPts += bigVolGate.confidenceBonus > 4 ? 5 : 4;
+        reasons.push(bigVolGate.reason);
+      } else if (rvol[i] >= 1.15 && trendContinuityHigh) {
         volPts += 4;
         reasons.push('Gerçek Hacim Kırılımı');
       } else if (rvol[i] >= 1.1 && (isBuy ? closePos >= 0.55 : closePos <= 0.45)) {
@@ -623,9 +672,37 @@ export function computeCalibratedConfluence(
         }
       }
       if (Math.abs(macroBiasNorm) >= 0.15) {
-        const macroSigned = isBuy ? macroBiasNorm * 4 : -macroBiasNorm * 4;
+        const macroSigned = isBuy ? macroBiasNorm * 4.5 : -macroBiasNorm * 4.5;
         ctxPts += macroSigned;
-        if (macroSigned > 1.2) reasons.push('Makro Destek');
+        if (macroSigned > 1.2) reasons.push('Makro Rüzgar Uyumlu');
+      }
+
+      // Cross-panel confluence bonus/penalty (QQE Mod + STC + SmartFlow)
+      let subPanelPts = 0;
+      const qqeAligned = Boolean(
+        qqePt && (isBuy ? qqePt.zone === 'BULL_BREAKOUT' : qqePt.zone === 'BEAR_BREAKOUT')
+      );
+      const stcAligned = Boolean(
+        stcPt &&
+          stcPrev &&
+          (isBuy
+            ? stcPt.signal === 'STC AL' || (stcPt.stc > stcPrev.stc + 0.8 && stcPt.stc >= 25 && stcPt.stc <= 78)
+            : stcPt.signal === 'STC SAT' || (stcPt.stc < stcPrev.stc - 0.8 && stcPt.stc <= 75 && stcPt.stc >= 22))
+      );
+      const sfAligned = Boolean(sfPt && (isBuy ? sfPt.flowLine >= 12 : sfPt.flowLine <= -12));
+      const sfOpposed = Boolean(sfPt && (isBuy ? sfPt.flowLine <= -18 : sfPt.flowLine >= 18));
+
+      if (qqeAligned && stcAligned) {
+        subPanelPts += 3;
+        reasons.push('QQE + STC İvme Teyidi');
+      } else if (qqeAligned || stcAligned) {
+        subPanelPts += 1.5;
+      }
+      if (sfAligned) {
+        subPanelPts += 2;
+        reasons.push('Akıllı Para Akışı Uyumu');
+      } else if (sfOpposed) {
+        subPanelPts -= 4;
       }
 
       const rawScore =
@@ -633,7 +710,8 @@ export function computeCalibratedConfluence(
         trendPts * wTrendScale +
         momPts * wMomScale +
         volPts * wVolScale +
-        ctxPts * wCtxScale;
+        ctxPts * wCtxScale +
+        subPanelPts;
 
       return {
         score: Math.max(40, Math.min(96, Math.round(rawScore))),

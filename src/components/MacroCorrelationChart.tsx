@@ -471,25 +471,52 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
 
     const bisectDate = d3.bisector<AlignedPoint, Date>((d) => d.date).center;
 
-    g.append('rect')
+    const overlayRect = g
+      .append('rect')
       .attr('width', innerW)
       .attr('height', innerH)
       .attr('fill', 'transparent')
       .style('cursor', 'crosshair')
+      .style('touch-action', 'pan-y');
+
+    overlayRect
       .on('mouseenter', () => focusGroup.style('display', null))
-      .on('mouseleave', () => {
+      .on('mouseleave touchend touchcancel', () => {
         focusGroup.style('display', 'none');
         setHovered(null);
       })
-      .on('mousemove touchmove', (event: MouseEvent | TouchEvent) => {
-        const [mx] = d3.pointer(event);
-        const targetDate = xScale.invert(mx);
+      .on('mousemove touchstart touchmove', (event: MouseEvent | TouchEvent) => {
+        const srcEvent =
+          'touches' in event
+            ? event.touches[0] ?? event.changedTouches?.[0] ?? null
+            : event;
+        if (
+          !srcEvent ||
+          !Number.isFinite(srcEvent.clientX) ||
+          !Number.isFinite(srcEvent.clientY)
+        ) {
+          return;
+        }
+        const rectNode = overlayRect.node();
+        if (!rectNode) return;
+        const [mx] = d3.pointer(srcEvent, rectNode);
+        if (!Number.isFinite(mx)) return;
+
+        const clampedX = Math.max(0, Math.min(innerW, mx));
+        const targetDate = xScale.invert(clampedX);
+        if (!targetDate || Number.isNaN(targetDate.getTime())) return;
+
         const idx = Math.max(0, Math.min(points.length - 1, bisectDate(points, targetDate)));
         const pt = points[idx];
         const px = xScale(pt.date);
+        const pyA = yScale(pt.aPct);
+        const pyB = yScale(pt.bPct);
+        if (!Number.isFinite(px) || !Number.isFinite(pyA) || !Number.isFinite(pyB)) return;
+
+        focusGroup.style('display', null);
         focusLine.attr('x1', px).attr('x2', px);
-        focusADot.attr('cx', px).attr('cy', yScale(pt.aPct));
-        focusBDot.attr('cx', px).attr('cy', yScale(pt.bPct));
+        focusADot.attr('cx', px).attr('cy', pyA);
+        focusBDot.attr('cx', px).attr('cy', pyB);
         setHovered(pt);
       });
   }, [analysis, width, theme, meta]);

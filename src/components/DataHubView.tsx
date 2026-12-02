@@ -770,7 +770,6 @@ export const DataHubView: React.FC<DataHubViewProps> = ({
                   { id: 'defi_tvl', label: 'DefiLlama TVL' },
                   { id: 'stablecoins', label: 'Stablecoin Arzı' },
                   { id: 'global_market', label: 'CoinGecko Global' },
-                  { id: 'fred_dgs10', label: 'FRED 10Y (Ops.)' },
                 ].map((s) => (
                   <button
                     key={s.id}

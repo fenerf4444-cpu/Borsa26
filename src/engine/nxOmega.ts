@@ -626,10 +626,17 @@ export function computeNxOmegaAssessment(ctx: NxOmegaContext): NxOmegaAssessment
     missingFamilies.push('Küresel Makro');
   }
 
-  if (ctx.onChain && ctx.onChain.whaleIndex !== undefined) {
-    availableFamilies.push('On-Chain / Balina');
+  if (
+    ctx.onChain &&
+    (ctx.onChain.mvrvZScore !== undefined ||
+      ctx.onChain.sopr !== undefined ||
+      ctx.onChain.nupl !== undefined ||
+      ctx.onChain.mempoolFastFee !== undefined ||
+      ctx.onChain.whaleIndex !== undefined)
+  ) {
+    availableFamilies.push('On-Chain / Ağ');
   } else {
-    missingFamilies.push('On-Chain / Balina');
+    missingFamilies.push('On-Chain / Ağ');
   }
 
   const decisionCoveragePct = Math.round((availableFamilies.length / 6) * 100);

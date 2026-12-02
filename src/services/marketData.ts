@@ -945,10 +945,6 @@ export async function fetchOnChainWhaleData(): Promise<OnChainWhaleData> {
   const sources: string[] = [];
 
   const [
-    dbaApiRes,
-    dbaRes,
-    dbaStatsApiRes,
-    dbaStatsRes,
     bgMvrvRes,
     bgSoprRes,
     bgNuplRes,
@@ -956,10 +952,6 @@ export async function fetchOnChainWhaleData(): Promise<OnChainWhaleData> {
     mempoolRes,
     mempoolCountRes,
   ] = await Promise.allSettled([
-    resilientFetchJson('https://api.deepbluealpha.io/api/v1/public/whale-index', 60000, 'Deep Blue Alpha'),
-    resilientFetchJson('https://deepbluealpha.io/api/v1/public/whale-index', 60000, 'Deep Blue Alpha'),
-    resilientFetchJson('https://api.deepbluealpha.io/api/v1/public/stats', 60000, 'Deep Blue Alpha'),
-    resilientFetchJson('https://deepbluealpha.io/api/v1/public/stats', 60000, 'Deep Blue Alpha'),
     resilientFetchJson('https://bitcoin-data.com/v1/mvrv-zscore/1', 15 * 60 * 1000, 'BGeometrics'),
     resilientFetchJson('https://bitcoin-data.com/v1/sopr/1', 15 * 60 * 1000, 'BGeometrics'),
     resilientFetchJson('https://bitcoin-data.com/v1/nupl/1', 15 * 60 * 1000, 'BGeometrics'),
@@ -967,43 +959,6 @@ export async function fetchOnChainWhaleData(): Promise<OnChainWhaleData> {
     resilientFetchJson('https://mempool.space/api/v1/fees/recommended', 60000, 'Mempool.space'),
     resilientFetchJson('https://mempool.space/api/mempool', 60000, 'Mempool.space'),
   ]);
-
-  const dbaIndexSuccess = dbaApiRes.status === 'fulfilled' ? dbaApiRes : dbaRes.status === 'fulfilled' ? dbaRes : null;
-  if (dbaIndexSuccess) {
-    const d = dbaIndexSuccess.value.data as Record<string, unknown>;
-    const idxVal = Number(d?.whaleIndex ?? d?.index ?? d?.score ?? d?.value ?? d?.sentiment);
-    if (Number.isFinite(idxVal)) {
-      result.whaleIndex = Math.max(0, Math.min(100, idxVal));
-      result.whaleBuyVol24h = Number(d?.buyVolume24h ?? d?.buy_volume_24h ?? d?.buy_volume ?? 0) || undefined;
-      result.whaleSellVol24h = Number(d?.sellVolume24h ?? d?.sell_volume_24h ?? d?.sell_volume ?? 0) || undefined;
-      result.activeWhales = Number(d?.activeWhales ?? d?.active_whales ?? 0) || undefined;
-      sources.push('Deep Blue Alpha');
-    }
-  }
-
-  const dbaStatsSuccess =
-    dbaStatsApiRes.status === 'fulfilled' ? dbaStatsApiRes : dbaStatsRes.status === 'fulfilled' ? dbaStatsRes : null;
-  if (dbaStatsSuccess) {
-    const s = dbaStatsSuccess.value.data as Record<string, unknown>;
-    if (!result.whaleBuyVol24h)
-      result.whaleBuyVol24h = Number(s?.buyVolume24h ?? s?.buy_volume_24h ?? s?.buy_volume ?? 0) || undefined;
-    if (!result.whaleSellVol24h)
-      result.whaleSellVol24h = Number(s?.sellVolume24h ?? s?.sell_volume_24h ?? s?.sell_volume ?? 0) || undefined;
-    if (!result.activeWhales)
-      result.activeWhales = Number(s?.activeWhales ?? s?.active_whales ?? 0) || undefined;
-    if (!sources.includes('Deep Blue Alpha') && (result.whaleBuyVol24h || result.whaleSellVol24h)) {
-      sources.push('Deep Blue Alpha');
-    }
-  }
-
-  if (result.whaleBuyVol24h !== undefined && result.whaleSellVol24h !== undefined) {
-    const totVol = result.whaleBuyVol24h + result.whaleSellVol24h;
-    if (totVol > 0) {
-      const pct = ((result.whaleBuyVol24h - result.whaleSellVol24h) / totVol) * 100;
-      result.whaleNetflowPct = Number(pct.toFixed(1));
-      result.whaleNetflowBias = pct >= 8 ? 'BİRİKİM' : pct <= -8 ? 'DAĞITIM' : 'NÖTR';
-    }
-  }
 
   if (bgMvrvRes.status === 'fulfilled') {
     const raw = bgMvrvRes.value.data;

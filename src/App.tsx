@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
-import { RefreshCw } from 'lucide-react';
+import { Bell, RefreshCw, X } from 'lucide-react';
 import {
   AiAnalysisReport,
   AppSettings,
@@ -11,6 +11,7 @@ import {
   MacroMarketSeriesBundle,
   OnChainWhaleData,
   OrderBookDepthSnapshot,
+  PriceAlertItem,
   ProbabilityCalibrationModel,
   ScannerCoinRow,
   ScannerTfCell,
@@ -25,6 +26,7 @@ import {
 } from './types/nexus';
 import { evaluateSignalEngine } from './engine/signalEngine';
 import { analyzeMacroRegime } from './engine/macroEngine';
+import { appendDecisionJournal, computeScoreboardMetrics } from './engine/outcomeResolver';
 import {
   fetchAll24hTickers,
   fetchDerivativesData,
@@ -43,6 +45,7 @@ import {
   computeSignalConfigHash,
   loadAiReports,
   loadCalibrationModel,
+  loadPriceAlerts,
   loadScannerCache,
   loadScannerFilters,
   loadSettings,
@@ -52,6 +55,7 @@ import {
   loadWatchlist,
   saveAiReports,
   saveCalibrationModel,
+  savePriceAlerts,
   saveScannerCache,
   saveScannerFilters,
   saveSettings,
@@ -61,6 +65,7 @@ import {
   saveWatchlist,
   ScannerFilterState,
 } from './utils/storage';
+import { formatPrice } from './utils/format';
 import {
   deleteUserAiReport,
   ensureUserWorkspace,
@@ -153,12 +158,24 @@ export default function App() {
   const [universe, setUniverse] = useState<string[]>(FALLBACK_TOP_200_SYMBOLS);
   const [universeSource, setUniverseSource] = useState<string>('Yükleniyor');
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const wsConnectedRef = useRef<boolean>(false);
+  wsConnectedRef.current = wsConnected;
+  const pendingLiveCandleRef = useRef<Candle | null>(null);
+  const candleFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [watchlist, setWatchlist] = useState<string[]>(() => loadWatchlist());
   const [scannerFilters, setScannerFilters] = useState<ScannerFilterState>(() => loadScannerFilters());
   const [ledger, setLedger] = useState<TrackedSignalRecord[]>(() => loadSignalLedger());
   const [signalLocks, setSignalLocks] = useState<Record<string, SignalLockRecord>>(() => loadSignalLocks());
   const [volumeBursts, setVolumeBursts] = useState<VolumeBurstEvent[]>(() => loadVolumeBursts());
+  const [priceAlerts, setPriceAlerts] = useState<PriceAlertItem[]>(() => loadPriceAlerts());
+  const [alertBanner, setAlertBanner] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    tone: 'bull' | 'bear' | 'info';
+  } | null>(null);
+  const lastStrongSignalNotifiedRef = useRef<string>('');
   const [aiReports, setAiReports] = useState<Record<string, AiAnalysisReport>>(() => loadAiReports());
   const [calibrationModel, setCalibrationModel] = useState<ProbabilityCalibrationModel | null>(() =>
     loadCalibrationModel()
@@ -188,12 +205,38 @@ export default function App() {
   }, [candles]);
 
   const recordVolumeBurst = useCallback((ev: VolumeBurstEvent) => {
+    const minQuoteFloor =
+      ev.timeframe === '1m' || ev.timeframe === '5m'
+        ? 750_000
+        : ev.timeframe === '15m' || ev.timeframe === '30m'
+        ? 1_500_000
+        : 3_000_000;
+    if (
+      !Number.isFinite(ev.rvol) ||
+      ev.rvol < 2.4 ||
+      Math.abs(ev.priceChangePct) < 0.8 ||
+      !Number.isFinite(ev.quoteVolumeUsdt) ||
+      ev.quoteVolumeUsdt < minQuoteFloor
+    ) {
+      return;
+    }
+
     setVolumeBursts((prev) => {
-      const dedupKey = `${ev.symbol}-${ev.direction}-${ev.candleTime}`;
-      if (prev.some((p) => `${p.symbol}-${p.direction}-${p.candleTime}` === dedupKey)) {
+      const exactKey = `${ev.symbol}-${ev.timeframe}-${ev.candleTime}`;
+      if (prev.some((p) => `${p.symbol}-${p.timeframe}-${p.candleTime}` === exactKey)) {
         return prev;
       }
-      const next = [ev, ...prev].slice(0, 5);
+      // 30-minute per-symbol cooldown to prevent a single coin from spamming/rotating the top-5 list
+      const recentSameSymbol = prev.find(
+        (p) => p.symbol === ev.symbol && Math.abs(ev.detectedAt - p.detectedAt) < 30 * 60_000
+      );
+      if (recentSameSymbol && ev.rvol <= recentSameSymbol.rvol * 1.25) {
+        return prev;
+      }
+      const filtered = recentSameSymbol
+        ? prev.filter((p) => p.id !== recentSameSymbol.id)
+        : prev;
+      const next = [ev, ...filtered].slice(0, 5);
       saveVolumeBursts(next);
       return next;
     });
@@ -226,6 +269,43 @@ export default function App() {
   const handleUpdateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
     saveSettings(next);
+  }, []);
+
+  const handleUpdateNotificationPrefs = useCallback(
+    (
+      patch: Partial<
+        Pick<AppSettings, 'notificationsEnabled' | 'vibrationEnabled' | 'strongSignalAlertsOnly'>
+      >
+    ) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...patch };
+        saveSettings(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleAddPriceAlert = useCallback((alert: PriceAlertItem) => {
+    setPriceAlerts((prev) => {
+      const next = [alert, ...prev].slice(0, 60);
+      savePriceAlerts(next);
+      return next;
+    });
+    setAlertBanner({
+      id: alert.id,
+      title: `${alert.symbol} Fiyat Alarmı Kuruldu`,
+      body: `${alert.condition === 'ABOVE' ? 'Fiyat ≥' : 'Fiyat ≤'} $${formatPrice(alert.targetPrice)} seviyesine ulaştığında bildirim alacaksınız.`,
+      tone: alert.condition === 'ABOVE' ? 'bull' : 'bear',
+    });
+  }, []);
+
+  const handleRemovePriceAlert = useCallback((id: string) => {
+    setPriceAlerts((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      savePriceAlerts(next);
+      return next;
+    });
   }, []);
 
   const handleSelectSymbol = useCallback((nextSym: string) => {
@@ -726,11 +806,39 @@ export default function App() {
 
   // Real-time WebSocket stream (kline + depth20 + forceOrder) + 5s REST fallback polling
   useEffect(() => {
+    const flushLiveCandle = (liveCandle: Candle) => {
+      setCandles((prev) => {
+        if (prev.length === 0) return prev;
+        const last = prev[prev.length - 1];
+        if (liveCandle.time === last.time) {
+          if (
+            last.close === liveCandle.close &&
+            last.high === liveCandle.high &&
+            last.low === liveCandle.low &&
+            last.volume === liveCandle.volume &&
+            last.isClosed === liveCandle.isClosed
+          ) {
+            return prev;
+          }
+          const copy = prev.slice();
+          copy[copy.length - 1] = liveCandle;
+          return copy;
+        }
+        if (liveCandle.time > last.time) {
+          const copy = prev.slice();
+          copy[copy.length - 1] = { ...last, isClosed: true };
+          copy.push(liveCandle);
+          return copy;
+        }
+        return prev;
+      });
+    };
+
     const unsubscribe = subscribeLiveKlineStream(symbol, timeframe, {
       onStatusChange: (connected) => setWsConnected(connected),
       onDepth: (_sym, depth) => {
         const now = Date.now();
-        if (now - lastDepthUpdateRef.current >= 450) {
+        if (now - lastDepthUpdateRef.current >= 500) {
           lastDepthUpdateRef.current = now;
           setLiveDepth(depth);
         }
@@ -745,47 +853,64 @@ export default function App() {
       },
       onCandle: (wsSym, wsTf, liveCandle) => {
         const snapshot = candlesRef.current;
-        if (snapshot.length >= 22) {
-          const tail = snapshot.slice(-21, -1);
-          const avgVol = tail.reduce((acc, c) => acc + c.volume, 0) / tail.length;
-          const rvol = avgVol > 0 ? liveCandle.volume / avgVol : 0;
-          const pctMove = liveCandle.open > 0 ? ((liveCandle.close - liveCandle.open) / liveCandle.open) * 100 : 0;
-          if (rvol >= 2.0 && Math.abs(pctMove) >= 0.35) {
-            recordVolumeBurst({
-              id: `${wsSym}-${wsTf}-${liveCandle.time}-${liveCandle.close >= liveCandle.open ? 'UP' : 'DN'}`,
-              symbol: wsSym,
-              direction: liveCandle.close >= liveCandle.open ? 'YUKARI' : 'AŞAĞI',
-              rvol: Number(rvol.toFixed(2)),
-              priceChangePct: Number(pctMove.toFixed(2)),
-              price: liveCandle.close,
-              quoteVolumeUsdt: liveCandle.quoteVolume ?? liveCandle.volume * liveCandle.close,
-              timeframe: wsTf,
-              detectedAt: Date.now(),
-              candleTime: liveCandle.time,
-            });
+        const prevLast = snapshot[snapshot.length - 1];
+        if (snapshot.length >= 23 && prevLast) {
+          // Evaluate ONLY a genuinely closed candle (never noisy intra-bar ticks)
+          const closedCandidate = liveCandle.isClosed
+            ? liveCandle
+            : liveCandle.time > prevLast.time
+            ? { ...prevLast, isClosed: true }
+            : null;
+          if (closedCandidate) {
+            const tail = snapshot.slice(-22, -2);
+            const avgVol = tail.reduce((acc, c) => acc + c.volume, 0) / Math.max(1, tail.length);
+            const rvol = avgVol > 0 ? closedCandidate.volume / avgVol : 0;
+            const pctMove =
+              closedCandidate.open > 0
+                ? ((closedCandidate.close - closedCandidate.open) / closedCandidate.open) * 100
+                : 0;
+            const quoteVol = closedCandidate.quoteVolume ?? closedCandidate.volume * closedCandidate.close;
+            if (rvol >= 2.5 && Math.abs(pctMove) >= 0.8) {
+              recordVolumeBurst({
+                id: `${wsSym}-${wsTf}-${closedCandidate.time}-${closedCandidate.close >= closedCandidate.open ? 'UP' : 'DN'}`,
+                symbol: wsSym,
+                direction: closedCandidate.close >= closedCandidate.open ? 'YUKARI' : 'AŞAĞI',
+                rvol: Number(rvol.toFixed(2)),
+                priceChangePct: Number(pctMove.toFixed(2)),
+                price: closedCandidate.close,
+                quoteVolumeUsdt: quoteVol,
+                timeframe: wsTf,
+                detectedAt: Date.now(),
+                candleTime: closedCandidate.time,
+              });
+            }
           }
         }
-        setCandles((prev) => {
-          if (prev.length === 0) return prev;
-          const last = prev[prev.length - 1];
-          if (liveCandle.time === last.time) {
-            const copy = prev.slice();
-            copy[copy.length - 1] = liveCandle;
-            return copy;
+
+        // Flush immediately on bar close or new bar open; coalesce intra-bar open ticks to ~120ms to avoid React churn
+        if (liveCandle.isClosed || !prevLast || liveCandle.time > prevLast.time) {
+          if (candleFlushTimerRef.current) {
+            clearTimeout(candleFlushTimerRef.current);
+            candleFlushTimerRef.current = null;
           }
-          if (liveCandle.time > last.time) {
-            const copy = prev.slice();
-            copy[copy.length - 1] = { ...last, isClosed: true };
-            copy.push(liveCandle);
-            return copy;
+          pendingLiveCandleRef.current = null;
+          flushLiveCandle(liveCandle);
+        } else {
+          pendingLiveCandleRef.current = liveCandle;
+          if (!candleFlushTimerRef.current) {
+            candleFlushTimerRef.current = setTimeout(() => {
+              candleFlushTimerRef.current = null;
+              const queued = pendingLiveCandleRef.current;
+              pendingLiveCandleRef.current = null;
+              if (queued) flushLiveCandle(queued);
+            }, 120);
           }
-          return prev;
-        });
+        }
       },
     });
 
     const pollInterval = setInterval(async () => {
-      if (wsConnected) return;
+      if (wsConnectedRef.current) return;
       try {
         const latest = await fetchFuturesKlines(symbol, timeframe, 5);
         if (latest.candles.length > 0) {
@@ -799,8 +924,13 @@ export default function App() {
     return () => {
       unsubscribe();
       clearInterval(pollInterval);
+      if (candleFlushTimerRef.current) {
+        clearTimeout(candleFlushTimerRef.current);
+        candleFlushTimerRef.current = null;
+      }
+      pendingLiveCandleRef.current = null;
     };
-  }, [symbol, timeframe, wsConnected, recordVolumeBurst]);
+  }, [symbol, timeframe, recordVolumeBurst]);
 
   const liveDerivatives = useMemo<DerivativesData | null>(() => {
     if (!derivatives && !liveDepth) return null;
@@ -810,8 +940,8 @@ export default function App() {
       fundingRate8hAvg: 0,
       fundingZScore: 0,
       oiWeightedFunding: 0,
-      markPrice: candles[candles.length - 1]?.close || 0,
-      indexPrice: candles[candles.length - 1]?.close || 0,
+      markPrice: candlesRef.current[candlesRef.current.length - 1]?.close || 0,
+      indexPrice: candlesRef.current[candlesRef.current.length - 1]?.close || 0,
       basisPct: 0,
       basisMomentumPct: 0,
       openInterest: 0,
@@ -850,7 +980,27 @@ export default function App() {
       liquidationBuyUsd: liqTotals.buyUsd,
       liquidationSellUsd: liqTotals.sellUsd,
     };
-  }, [derivatives, liveDepth, liqTotals, symbol, candles]);
+  }, [derivatives, liveDepth, liqTotals, symbol]);
+
+  // Throttle derivatives snapshot fed to evaluateSignalEngine so micro L2 depth jitter doesn't stall UI
+  const [evalDerivatives, setEvalDerivatives] = useState<DerivativesData | null>(null);
+  const lastEvalDerivSyncRef = useRef<{ time: number; imb: number; sym: string }>({ time: 0, imb: 0, sym: '' });
+  useEffect(() => {
+    if (!liveDerivatives) {
+      setEvalDerivatives(null);
+      return;
+    }
+    const now = Date.now();
+    const prev = lastEvalDerivSyncRef.current;
+    if (
+      prev.sym !== symbol ||
+      now - prev.time >= 1400 ||
+      Math.abs(liveDerivatives.bidAskImbalance - prev.imb) >= 0.14
+    ) {
+      lastEvalDerivSyncRef.current = { time: now, imb: liveDerivatives.bidAskImbalance, sym: symbol };
+      setEvalDerivatives(liveDerivatives);
+    }
+  }, [liveDerivatives, symbol]);
 
   const configHash = useMemo(() => computeSignalConfigHash(settings), [settings]);
 
@@ -861,23 +1011,35 @@ export default function App() {
     return candles.length > 0 ? candles[candles.length - 1].time : 0;
   }, [candles]);
 
+  // Structural closed-bar signature so intra-bar live ticks never trigger full evaluateSignalEngine re-computation
+  const closedStructureKey = `${symbol}_${timeframe}_${candles.length}_${candles[0]?.time ?? 0}_${lastClosedBarTime}`;
+  const evalCandlesRef = useRef<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
+  const evalCandles = useMemo(() => {
+    if (evalCandlesRef.current.key !== closedStructureKey || evalCandlesRef.current.candles.length === 0) {
+      evalCandlesRef.current = { key: closedStructureKey, candles };
+    }
+    return evalCandlesRef.current.candles;
+  }, [closedStructureKey, candles]);
+
   const contextSettled =
     !chartLoading &&
     htfSettledKey === `${symbol}_${timeframe}` &&
     candles.length >= 55;
 
-  // Compute raw Signal Assessment for active symbol
+  const liveScoreboard = useMemo(() => computeScoreboardMetrics(ledger), [ledger]);
+
+  // Compute raw Signal Assessment ONLY when closed bars / HTF / macro / throttled derivatives change
   const rawAssessment: SignalAssessment | null = useMemo(() => {
-    if (candles.length < 40) return null;
+    if (evalCandles.length < 40) return null;
     try {
       return evaluateSignalEngine({
         symbol,
         timeframe,
-        candles,
+        candles: evalCandles,
         candles4H,
         candles1D,
         btcCandles: symbol === 'BTCUSDT' ? undefined : btcCandles,
-        derivatives: liveDerivatives,
+        derivatives: evalDerivatives,
         onChain,
         macro: enrichedMacro,
         weights: settings.weights,
@@ -888,6 +1050,8 @@ export default function App() {
         riskPerTradePct: settings.riskPerTradePct,
         featureFlags: settings.featureFlags,
         calibrationModel,
+        scoreboard: liveScoreboard,
+        scannerRows: settledScannerRows,
       });
     } catch {
       return null;
@@ -895,15 +1059,17 @@ export default function App() {
   }, [
     symbol,
     timeframe,
-    candles,
+    evalCandles,
     candles4H,
     candles1D,
     btcCandles,
-    liveDerivatives,
+    evalDerivatives,
     onChain,
     enrichedMacro,
     settings,
     calibrationModel,
+    liveScoreboard,
+    settledScannerRows,
   ]);
 
   const activeLockKey = `${symbol}_${timeframe}`;
@@ -961,6 +1127,22 @@ export default function App() {
       )
       .then(({ lock }) => {
         if (cancelled) return;
+        if (rawAssessment.commanderV3) {
+          appendDecisionJournal({
+            id: `${lock.symbol}-${lock.timeframe}-${lock.lockedBarTime}`,
+            snapshotId: rawAssessment.commanderV3.snapshotId,
+            configHash: rawAssessment.commanderV3.configHash,
+            invariantCoreHash: rawAssessment.commanderV3.invariantCoreHash,
+            symbol: lock.symbol,
+            timeframe: lock.timeframe,
+            barCloseAt: lock.lockedBarTime,
+            action: lock.action,
+            commanderClass: rawAssessment.commanderV3.statusLabel,
+            setupFamily: rawAssessment.commanderV3.setupFamily,
+            regimeCode: rawAssessment.commanderV3.regimeCode,
+            recordedAt: Date.now(),
+          });
+        }
         setSignalLocks((prev) => {
           const cur = prev[activeLockKey];
           if (
@@ -1107,6 +1289,123 @@ export default function App() {
     }
   }, [assessment, candles, contextSettled, currentSignalLock, lastClosedBarTime, configHash, cloudUser]);
 
+  // Auto-dismiss transient alert banner after 7s
+  useEffect(() => {
+    if (!alertBanner) return;
+    const t = setTimeout(() => setAlertBanner(null), 7000);
+    return () => clearTimeout(t);
+  }, [alertBanner]);
+
+  // Helper to dispatch browser push notification + device vibration safely
+  const dispatchPushAndVibrate = useCallback(
+    (title: string, body: string, tag: string, vibratePattern: number[] = [150, 60, 150]) => {
+      const s = settingsRef.current;
+      if (s.vibrationEnabled !== false && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(vibratePattern);
+        } catch {
+          // ignore vibration restrictions
+        }
+      }
+      if (
+        s.notificationsEnabled &&
+        typeof window !== 'undefined' &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        try {
+          new Notification(title, { body, tag });
+        } catch {
+          // ignore browser notification dispatch errors
+        }
+      }
+    },
+    []
+  );
+
+  // Evaluate active user price alerts against live chart price & 24h tickers
+  useEffect(() => {
+    const activeAlerts = priceAlerts.filter((a) => a.active);
+    if (activeAlerts.length === 0) return;
+
+    const activeChartClose = candles[candles.length - 1]?.close ?? 0;
+    const triggeredList: PriceAlertItem[] = [];
+
+    for (const al of activeAlerts) {
+      const liveSymPrice =
+        al.symbol === symbol && activeChartClose > 0
+          ? activeChartClose
+          : tickers.get(al.symbol)?.lastPrice ?? 0;
+      if (!Number.isFinite(liveSymPrice) || liveSymPrice <= 0) continue;
+
+      const hit =
+        al.condition === 'ABOVE'
+          ? liveSymPrice >= al.targetPrice
+          : liveSymPrice <= al.targetPrice;
+      if (hit) triggeredList.push(al);
+    }
+
+    if (triggeredList.length === 0) return;
+
+    const hitIds = new Set(triggeredList.map((t) => t.id));
+    const now = Date.now();
+    setPriceAlerts((prev) => {
+      const next = prev.map((item) =>
+        hitIds.has(item.id) ? { ...item, active: false, triggeredAt: now } : item
+      );
+      savePriceAlerts(next);
+      return next;
+    });
+
+    const first = triggeredList[0];
+    const dirText = first.condition === 'ABOVE' ? 'Üstüne Çıktı (≥)' : 'Altına İndi (≤)';
+    const title = `NEXUS Fiyat Alarmı · ${first.symbol}`;
+    const body = `${first.symbol} hedef seviye $${formatPrice(first.targetPrice)} ${dirText}.`;
+    setAlertBanner({
+      id: `hit-${first.id}`,
+      title,
+      body,
+      tone: first.condition === 'ABOVE' ? 'bull' : 'bear',
+    });
+    dispatchPushAndVibrate(title, body, `price-alert-${first.id}`, [180, 70, 180, 70, 180]);
+  }, [priceAlerts, candles, symbol, tickers, dispatchPushAndVibrate]);
+
+  // Trigger push notification & device vibration on strong closed-bar signals
+  useEffect(() => {
+    if (!contextSettled || !assessment || lastClosedBarTime <= 0) return;
+    if (!settings.notificationsEnabled && settings.vibrationEnabled === false) return;
+
+    const action = assessment.simpleVerdict.action;
+    if (action === 'BEKLE') return;
+
+    const isStrong =
+      assessment.finalClass === 'GÜÇLÜ AL' ||
+      assessment.finalClass === 'GÜÇLÜ SAT' ||
+      assessment.confidence >= 80;
+    if (settings.strongSignalAlertsOnly !== false && !isStrong) return;
+
+    const sigKey = `${assessment.symbol}-${assessment.timeframe}-${lastClosedBarTime}-${assessment.finalClass}`;
+    if (lastStrongSignalNotifiedRef.current === sigKey) return;
+    lastStrongSignalNotifiedRef.current = sigKey;
+
+    const title = `NEXUS Sinyal · ${assessment.symbol} (${assessment.timeframe})`;
+    const body = `${assessment.finalClass} · Güven %${assessment.confidence} · Giriş $${formatPrice(assessment.tradePlan.entry)} / TP1 $${formatPrice(assessment.tradePlan.tp1)}`;
+    dispatchPushAndVibrate(
+      title,
+      body,
+      `signal-${sigKey}`,
+      action === 'AL' ? [120, 50, 180] : [200, 60, 200]
+    );
+  }, [
+    contextSettled,
+    assessment,
+    lastClosedBarTime,
+    settings.notificationsEnabled,
+    settings.vibrationEnabled,
+    settings.strongSignalAlertsOnly,
+    dispatchPushAndVibrate,
+  ]);
+
   // 200-Coin × 6-TF Background Scanner
   const runFullScanner = useCallback(async () => {
     if (scanRunningRef.current) return;
@@ -1240,7 +1539,7 @@ export default function App() {
               navigator.vibrate?.(120);
             }
 
-            // Detect genuine recent 1h volume bursts (up or down) for FIFO top-5 feed
+            // Detect genuine recent 1h closed-bar volume bursts (up or down) for meaningful top-5 feed
             if (c1h.length >= 25) {
               const latestClosed = c1h[c1h.length - 2];
               const lookbackSlice = c1h.slice(-22, -2);
@@ -1249,7 +1548,8 @@ export default function App() {
               const rvolBar = meanVol > 0 ? latestClosed.volume / meanVol : 0;
               const movePct =
                 latestClosed.open > 0 ? ((latestClosed.close - latestClosed.open) / latestClosed.open) * 100 : 0;
-              if (rvolBar >= 2.0 && Math.abs(movePct) >= 0.45) {
+              const quoteVol = latestClosed.quoteVolume ?? latestClosed.volume * latestClosed.close;
+              if (rvolBar >= 2.4 && Math.abs(movePct) >= 0.85 && quoteVol >= 3_000_000) {
                 recordVolumeBurst({
                   id: `${sym}-1h-${latestClosed.time}-${latestClosed.close >= latestClosed.open ? 'UP' : 'DN'}`,
                   symbol: sym,
@@ -1257,7 +1557,7 @@ export default function App() {
                   rvol: Number(rvolBar.toFixed(2)),
                   priceChangePct: Number(movePct.toFixed(2)),
                   price: latestClosed.close,
-                  quoteVolumeUsdt: latestClosed.quoteVolume ?? latestClosed.volume * latestClosed.close,
+                  quoteVolumeUsdt: quoteVol,
                   timeframe: '1h',
                   detectedAt: Date.now(),
                   candleTime: latestClosed.time,
@@ -1357,7 +1657,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 pb-20 md:pb-8 [@media(orientation:landscape)_and_(max-height:430px)]:pb-3">
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 pb-20 md:pb-8 [@media(orientation:landscape)_and_(max-height:430px)]:pb-3 touch-interactive">
       <TopNav
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -1377,7 +1677,35 @@ export default function App() {
         }}
       />
 
-      <main className="mx-auto max-w-[1600px] px-2.5 sm:px-5 pt-2.5 sm:pt-3 space-y-3 sm:space-y-4 px-safe">
+      <main className="main-scroll-area mx-auto max-w-[1600px] px-2.5 sm:px-5 pt-2.5 sm:pt-3 space-y-3 sm:space-y-4 px-safe">
+        {alertBanner && (
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs shadow-sm ${
+              alertBanner.tone === 'bull'
+                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : alertBanner.tone === 'bear'
+                ? 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                : 'border-sky-500/45 bg-sky-500/10 text-sky-800 dark:text-sky-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Bell className="w-4 h-4 shrink-0" />
+              <div className="min-w-0">
+                <span className="font-bold mr-2">{alertBanner.title}:</span>
+                <span className="text-[11.5px] opacity-90">{alertBanner.body}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAlertBanner(null)}
+              aria-label="Bildirimi kapat"
+              className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {activeTab === 'DASHBOARD' && (
           <ModuleErrorBoundary name="Dashboard">
             <DashboardView
@@ -1426,6 +1754,8 @@ export default function App() {
                   ticker={tickers.get(symbol)}
                   assessment={assessment}
                   derivatives={liveDerivatives}
+                  macro={enrichedMacro}
+                  onChain={onChain}
                   allSymbols={universe}
                   watchlist={watchlist}
                   onToggleWatchlist={handleToggleWatchlist}
@@ -1443,6 +1773,9 @@ export default function App() {
                   wsConnected={wsConnected}
                   onLoadMoreHistory={handleLoadMoreHistory}
                   loadingHistory={loadingHistory}
+                  priceAlerts={priceAlerts}
+                  onAddPriceAlert={handleAddPriceAlert}
+                  onRemovePriceAlert={handleRemovePriceAlert}
                 />
                 {assessment && (
                   <SignalPanel
@@ -1458,6 +1791,17 @@ export default function App() {
                         overlays: { ...settings.overlays, tradePlan: !settings.overlays.tradePlan },
                       })
                     }
+                    notificationsEnabled={settings.notificationsEnabled}
+                    vibrationEnabled={settings.vibrationEnabled ?? true}
+                    strongSignalAlertsOnly={settings.strongSignalAlertsOnly ?? true}
+                    smartEntryEnabled={settings.smartEntryEnabled ?? true}
+                    onToggleSmartEntry={() =>
+                      handleUpdateSettings({
+                        ...settingsRef.current,
+                        smartEntryEnabled: !(settingsRef.current.smartEntryEnabled ?? true),
+                      })
+                    }
+                    onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
                   />
                 )}
               </>
@@ -1529,6 +1873,9 @@ export default function App() {
               universe={universe}
               tickers={tickers}
               macro={enrichedMacro}
+              scannerRows={settledScannerRows}
+              calibrationModel={calibrationModel}
+              scoreboard={liveScoreboard}
               onSelectSymbol={handleSelectSymbol}
               onOpenCoin={handleOpenCoin}
             />
@@ -1547,6 +1894,9 @@ export default function App() {
               derivatives={liveDerivatives}
               onChain={onChain}
               macro={enrichedMacro}
+              scannerRows={settledScannerRows}
+              calibrationModel={calibrationModel}
+              scoreboard={liveScoreboard}
               settings={settings}
               allSymbols={universe}
               tickers={tickers}

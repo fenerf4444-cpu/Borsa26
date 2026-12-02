@@ -1,12 +1,19 @@
 import {
+  AgentCoinLifecycleRecord,
+  AgentExchangeOrder,
+  AgentExecutionSafetyConfig,
+  AgentJournalRecord,
   AiAnalysisReport,
   AppSettings,
   GlobalCalibrationSummary,
   LayerWeights,
+  ManualPositionRecord,
+  PriceAlertItem,
   ProbabilityCalibrationModel,
   ScannerCoinRow,
   SignalLockRecord,
   TrackedSignalRecord,
+  V4ExecutionReport,
   VolumeBurstEvent,
 } from '../types/nexus';
 import { DEFAULT_FEATURE_FLAGS, NEXUS_CONFIG } from '../config/nexusConfig';
@@ -24,6 +31,13 @@ const KEYS = {
   GLOBAL_CALIBRATION: 'nexus_qe_global_calibration_v1',
   PROB_CALIBRATION: 'nexus_qe_prob_cal_v1',
   AI_REPORTS: 'nexus_qe_ai_reports_v1',
+  V4_REPORTS: 'nexus_qe_v4_reports_v1',
+  MANUAL_POSITIONS: 'nexus_qe_manual_positions_v1',
+  PRICE_ALERTS: 'nexus_qe_price_alerts_v1',
+  AGENT_LIFECYCLES: 'nexus_agent_lifecycles_v1',
+  AGENT_ORDERS: 'nexus_agent_orders_v1',
+  AGENT_JOURNAL: 'nexus_agent_journal_v1',
+  AGENT_SAFETY: 'nexus_agent_safety_v1',
 };
 
 export const DEFAULT_WEIGHTS: LayerWeights = {
@@ -48,6 +62,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   riskPerTradePct: NEXUS_CONFIG.risk.defaultRiskPct,
   mobileBottomNav: true,
   notificationsEnabled: false,
+  vibrationEnabled: true,
+  strongSignalAlertsOnly: true,
+  smartEntryEnabled: true,
   activeSymbol: 'BTCUSDT',
   activeTimeframe: '1h',
   subPanel1: 'COMPOSITE_REVERSAL',
@@ -64,28 +81,30 @@ export const DEFAULT_SETTINGS: AppSettings = {
   overlays: {
     ema: false,
     supertrend: false,
-    utBot: false,
+    utBot: true,
     hullSuite: false,
     sslHybrid: false,
     avwap: false,
     keltner: false,
     nwEnvelope: false,
     bollinger: false,
-    ichimoku: true,
+    ichimoku: false,
     vwap: false,
     volumeProfile: false,
     supportResistance: true,
-    fibonacci: true,
+    fibonacci: false,
     trendlines: false,
     obFvg: false,
     orderBookWalls: false,
-    tradePlan: true,
-    markers: true,
+    tradePlan: false,
+    markers: false,
     nqKernelFusion: false,
     nqUtFusionX: false,
     nqVectorTrend: false,
     nqStructureAtlas: false,
     nqCompressionCorridor: false,
+    nqIchimokuFusion: false,
+    utNadaraya: true,
     patternOverlay: true,
   },
 };
@@ -145,33 +164,19 @@ function safeWrite(key: string, value: unknown): void {
 
 export function loadSettings(): AppSettings {
   const saved = safeRead<Partial<AppSettings>>(KEYS.SETTINGS, {});
-  const mergedOverlays = { ...DEFAULT_SETTINGS.overlays, ...(saved.overlays || {}) };
-  let migrated = false;
+  let mergedOverlays = { ...DEFAULT_SETTINGS.overlays, ...(saved.overlays || {}) };
   try {
-    migrated = localStorage.getItem('nexus_qe_overlay_v3') === '1';
-    if (!migrated) {
-      mergedOverlays.supertrend = true;
-      mergedOverlays.utBot = true;
-      mergedOverlays.orderBookWalls = false;
-      localStorage.setItem('nexus_qe_overlay_v3', '1');
+    if (localStorage.getItem('nexus_qe_overlay_v8_default') !== '1') {
+      mergedOverlays = { ...DEFAULT_SETTINGS.overlays };
+      localStorage.setItem('nexus_qe_overlay_v8_default', '1');
     }
-    if (localStorage.getItem('nexus_qe_overlay_v4') !== '1') {
-      mergedOverlays.fibonacci = true;
-      mergedOverlays.trendlines = true;
-      mergedOverlays.supportResistance = true;
-      localStorage.setItem('nexus_qe_overlay_v4', '1');
-    }
-    if (localStorage.getItem('nexus_qe_overlay_v5') !== '1') {
-      mergedOverlays.hullSuite = true;
-      localStorage.setItem('nexus_qe_overlay_v5', '1');
-    }
-    if (localStorage.getItem('nexus_qe_overlay_v6') !== '1') {
-      mergedOverlays.avwap = true;
-      localStorage.setItem('nexus_qe_overlay_v6', '1');
-    }
-    if (localStorage.getItem('nexus_qe_overlay_v7') !== '1') {
-      mergedOverlays.patternOverlay = true;
-      localStorage.setItem('nexus_qe_overlay_v7', '1');
+    if (localStorage.getItem('nexus_qe_overlay_utnw_v1') !== '1') {
+      const hasAnyActiveOverlay = Object.values(mergedOverlays).some(Boolean);
+      if (hasAnyActiveOverlay || !saved.overlays) {
+        mergedOverlays.utNadaraya = true;
+        mergedOverlays.nqIchimokuFusion = false;
+      }
+      localStorage.setItem('nexus_qe_overlay_utnw_v1', '1');
     }
   } catch {
     // ignore
@@ -284,6 +289,24 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
+export function loadPriceAlerts(): PriceAlertItem[] {
+  const arr = safeRead<PriceAlertItem[]>(KEYS.PRICE_ALERTS, []);
+  return Array.isArray(arr)
+    ? arr.filter(
+        (a) =>
+          a &&
+          typeof a.id === 'string' &&
+          typeof a.symbol === 'string' &&
+          Number.isFinite(a.targetPrice) &&
+          a.targetPrice > 0
+      )
+    : [];
+}
+
+export function savePriceAlerts(alerts: PriceAlertItem[]): void {
+  safeWrite(KEYS.PRICE_ALERTS, alerts.slice(0, 60));
+}
+
 export function loadWatchlist(): string[] {
   return safeRead<string[]>(KEYS.WATCHLIST, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT']);
 }
@@ -384,6 +407,73 @@ export function loadAiReports(): Record<string, AiAnalysisReport> {
 
 export function saveAiReports(reports: Record<string, AiAnalysisReport>): void {
   safeWrite(KEYS.AI_REPORTS, reports);
+}
+
+export function loadV4Reports(): Record<string, V4ExecutionReport> {
+  return safeRead<Record<string, V4ExecutionReport>>(KEYS.V4_REPORTS, {});
+}
+
+export function saveV4Reports(reports: Record<string, V4ExecutionReport>): void {
+  safeWrite(KEYS.V4_REPORTS, reports);
+}
+
+export function loadManualPositions(): ManualPositionRecord[] {
+  const arr = safeRead<ManualPositionRecord[]>(KEYS.MANUAL_POSITIONS, []);
+  return Array.isArray(arr) ? arr.slice(0, 200) : [];
+}
+
+export function saveManualPositions(positions: ManualPositionRecord[]): void {
+  safeWrite(KEYS.MANUAL_POSITIONS, positions.slice(0, 200));
+}
+
+export const DEFAULT_AGENT_SAFETY_CONFIG: AgentExecutionSafetyConfig = {
+  mode: 'DANIŞMAN',
+  autoEnabled: false,
+  killSwitchActive: false,
+  maxDailyLossPct: 3,
+  maxConcurrentPositions: 3,
+  ladderEnabled: true,
+  trailingEnabled: true,
+};
+
+export function loadAgentLifecycles(): Record<string, AgentCoinLifecycleRecord> {
+  return safeRead<Record<string, AgentCoinLifecycleRecord>>(KEYS.AGENT_LIFECYCLES, {});
+}
+
+export function saveAgentLifecycles(map: Record<string, AgentCoinLifecycleRecord>): void {
+  safeWrite(KEYS.AGENT_LIFECYCLES, map);
+}
+
+export function loadAgentOrders(): AgentExchangeOrder[] {
+  const arr = safeRead<AgentExchangeOrder[]>(KEYS.AGENT_ORDERS, []);
+  return Array.isArray(arr) ? arr.slice(0, 150) : [];
+}
+
+export function saveAgentOrders(orders: AgentExchangeOrder[]): void {
+  safeWrite(KEYS.AGENT_ORDERS, orders.slice(0, 150));
+}
+
+export function loadAgentJournal(): AgentJournalRecord[] {
+  const arr = safeRead<AgentJournalRecord[]>(KEYS.AGENT_JOURNAL, []);
+  return Array.isArray(arr) ? arr.slice(0, 300) : [];
+}
+
+export function saveAgentJournal(entries: AgentJournalRecord[]): void {
+  safeWrite(KEYS.AGENT_JOURNAL, entries.slice(0, 300));
+}
+
+export function loadAgentSafetyConfig(): AgentExecutionSafetyConfig {
+  const saved = safeRead<Partial<AgentExecutionSafetyConfig>>(KEYS.AGENT_SAFETY, {});
+  return {
+    ...DEFAULT_AGENT_SAFETY_CONFIG,
+    ...saved,
+    // Safety invariant: OTO never stays enabled implicitly without explicit toggle
+    autoEnabled: saved.autoEnabled === true && saved.mode === 'OTO',
+  };
+}
+
+export function saveAgentSafetyConfig(cfg: AgentExecutionSafetyConfig): void {
+  safeWrite(KEYS.AGENT_SAFETY, cfg);
 }
 
 export function exportAllLocalData(): string {

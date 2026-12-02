@@ -473,6 +473,18 @@ export interface MacroIntelligence {
   macroLiquidityScore?: number;
   isUncalibratedScore?: boolean;
   horizonDiagnosis?: MarketHorizonDiagnosis;
+  marketCompass?: {
+    overallBias: 'AL' | 'SAT' | 'BEKLE';
+    headline: string;
+    summary: string;
+    regimeTag: string;
+    buyConfidence: number; // 0..100
+    buyConfidenceVerdict: string;
+    alSignalStrength: number; // 0..100
+    satSignalStrength: number; // 0..100
+    clarityScore: number; // 0..100
+    dataSourcesCount: number;
+  };
   updatedAt: number;
 }
 
@@ -831,6 +843,8 @@ export interface SignalAssessment {
   dualComparison?: DualEngineComparison;
   nqSuite?: NqSuiteOutput;
   nxOmega?: NxOmegaAssessment;
+  chartReadout?: import('../engine/chartReadout').ChartReadout;
+  commanderV3?: CommanderV3Assessment;
   structureForecast?: StructureBreakForecast;
   formations?: MultiCandleFormation[];
   ichimokuEarly?: {
@@ -840,6 +854,118 @@ export interface SignalAssessment {
     reason: string;
     turns?: { barIndex: number; time: number; direction: 'AL' | 'SAT'; price: number; reason: string }[];
   };
+  utNadarayaCombo?: UtNadarayaComboSummary;
+  subPanelConfluence?: SubPanelConfluenceSummary;
+}
+
+export type UtNadarayaSignalKind =
+  | 'NW_TOUCH_LOW'
+  | 'NW_TOUCH_HIGH'
+  | 'UT_BUY'
+  | 'UT_SELL'
+  | 'COMBO_BUY'
+  | 'COMBO_SELL'
+  | 'DIP_BUY'
+  | 'TOP_SELL'
+  | 'ENTRY_LONG'
+  | 'ENTRY_SHORT';
+
+export interface UtNadarayaPoint {
+  time: number;
+  nwMid: number;
+  nwUpper: number;
+  nwLower: number;
+  utFastStop: number;
+  utFastDir: 1 | -1;
+  utMainStop: number;
+  utMainDir: 1 | -1;
+}
+
+export interface UtNadarayaSignal {
+  barIndex: number;
+  time: number;
+  kind: UtNadarayaSignalKind;
+  direction: 'AL' | 'SAT';
+  label: string;
+  price: number;
+  confidence: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  riskReward: number;
+  reason: string;
+  isBigVolConfirmed: boolean;
+  isBandFusion?: boolean;
+  alignedIndicators?: string[];
+}
+
+export interface UtNadarayaComboSummary {
+  series: UtNadarayaPoint[];
+  signals: UtNadarayaSignal[];
+  latestSignal: UtNadarayaSignal | null;
+  currentDirection: TrendDirection;
+  currentZone: 'ALT BANT DİBİ' | 'ÜST BANT TEPESİ' | 'ORTA TREND' | 'GEÇİŞ';
+  strength: number;
+  headline: string;
+  reason: string;
+  alignedIndicators?: string[];
+  fusionCount?: number;
+}
+
+export type CommanderV3RegimeCode =
+  | 'TREND_UP'
+  | 'TREND_DOWN'
+  | 'RANGE'
+  | 'CHOP'
+  | 'EXPANSION_SHOCK'
+  | 'LOW_LIQUIDITY';
+
+export type CommanderV3SetupFamily =
+  | 'PULLBACK_CONTINUATION'
+  | 'BREAKOUT_RETEST'
+  | 'ZONE_REJECTION_SWEEP'
+  | 'NONE';
+
+export type CommanderV3ClassLabel =
+  | 'İŞLEM ADAYI'
+  | 'İZLE (KALİBRASYON YOK)'
+  | 'İZLE (HTF / REJİM)'
+  | 'RİSK VETOSU'
+  | 'VERİ YETERSİZ'
+  | 'BEKLE';
+
+export interface CommanderV3GateItem {
+  id: 'G0' | 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10';
+  label: string;
+  passed: boolean;
+  blocking: boolean;
+  detail: string;
+}
+
+export interface CommanderV3Assessment {
+  snapshotId: string;
+  configHash: string;
+  invariantCoreHash: string;
+  regimeCode: CommanderV3RegimeCode;
+  setupFamily: CommanderV3SetupFamily;
+  statusLabel: CommanderV3ClassLabel;
+  actionableCandidate: boolean;
+  calibrated: boolean;
+  calibrationLabel: string;
+  sampleCount: number;
+  pLowerPct: number | null;
+  evLowerR: number | null;
+  ece: number | null;
+  netRR: number;
+  costEstR: number;
+  gates: CommanderV3GateItem[];
+  bullCase: string[];
+  bearCase: string[];
+  weakestAssumption: string;
+  whatWouldChangeMyMind: string;
+  invariantPassed: boolean;
+  invariantVetoCodes: string[];
+  disclaimer: string;
 }
 
 export type SignalAuditVerdict = 'DOĞRU' | 'KISMİ DOĞRU' | 'HATALI' | 'BEKLİYOR';
@@ -984,6 +1110,8 @@ export interface OverlayConfig {
   nqVectorTrend: boolean;
   nqStructureAtlas: boolean;
   nqCompressionCorridor: boolean;
+  nqIchimokuFusion: boolean;
+  utNadaraya: boolean;
   patternOverlay: boolean;
 }
 
@@ -1008,6 +1136,17 @@ export interface SignalLockRecord {
   updatedAt: number;
 }
 
+export interface PriceAlertItem {
+  id: string;
+  symbol: string;
+  targetPrice: number;
+  condition: 'ABOVE' | 'BELOW';
+  note?: string;
+  createdAt: number;
+  triggeredAt?: number;
+  active: boolean;
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light';
   language: 'tr';
@@ -1019,6 +1158,9 @@ export interface AppSettings {
   riskPerTradePct: number;
   mobileBottomNav: boolean;
   notificationsEnabled: boolean;
+  vibrationEnabled?: boolean;
+  strongSignalAlertsOnly?: boolean;
+  smartEntryEnabled?: boolean;
   activeSymbol?: string;
   activeTimeframe?: Timeframe;
   subPanel1?: SubPanelType;
@@ -1179,6 +1321,7 @@ export interface SystemEvidenceItem {
   id: string;
   label: string;
   status: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
+  direction?: 'LONG' | 'SHORT' | 'NÖTR';
   detail: string;
   featured: boolean;
   chartLayer?: 'trendlines' | 'fibonacci' | 'supportResistance' | 'supertrend' | 'utBot' | 'markers' | 'patternOverlay';
@@ -1203,6 +1346,7 @@ export interface AutoChartGeometry {
   confirmCount: number;
   conflictCount: number;
   neutralCount: number;
+  subPanelConfluence?: SubPanelConfluenceSummary;
 }
 
 export interface TokenCalibrationSummary {
@@ -1275,6 +1419,33 @@ export interface AiTemporalItem {
   summary: string;
 }
 
+export interface AiQuantDeskSummary {
+  regimeMode: 'YEŞİL' | 'SESSİZ' | 'KIRMIZI' | 'PANİK';
+  regimeNote: string;
+  deskScore: number;
+  deterministicVerdict: 'GÜÇLÜ AL' | 'AL' | 'BEKLE' | 'SAT' | 'GÜÇLÜ SAT';
+  sizeMultiplier: number;
+  skepticVeto: boolean;
+  skepticObjections: string[];
+  confirmations: string[];
+  guardRule: string;
+  tradeLevels: {
+    direction: 'AL' | 'SAT' | 'BEKLE';
+    entry: number;
+    stopLoss: number;
+    tp1: number;
+    tp2: number;
+    riskReward: number;
+    positionUsdt: number;
+  };
+  formationsUsed: {
+    name: string;
+    direction: 'YUKARI' | 'AŞAĞI' | 'NÖTR';
+    stage: 'OLUŞUYOR' | 'TAMAMLANDI';
+    confidence: number;
+  }[];
+}
+
 export interface AiAnalysisReport {
   symbol: string;
   timeframe: Timeframe;
@@ -1296,6 +1467,7 @@ export interface AiAnalysisReport {
   macroAndWhaleImpact: string;
   actionPlan: string;
   riskWarnings: string[];
+  quantDesk?: AiQuantDeskSummary;
   snapshotIndicators: {
     finalClass: SignalClass;
     unifiedScore: number;
@@ -1377,6 +1549,8 @@ export interface NqVectorTrendPoint {
   pullbackMid: number;
   phase: NqTrendPhase;
   inPullbackZone: boolean;
+  bandSignal?: 'BAND_AL' | 'BAND_SAT' | null;
+  bandSignalConf?: number;
 }
 
 export interface NqVectorTrendSummary {
@@ -1385,6 +1559,12 @@ export interface NqVectorTrendSummary {
   currentPhase: NqTrendPhase;
   inPullbackZone: boolean;
   distanceAtr: number;
+  lastBandSignal?: {
+    type: 'BAND_AL' | 'BAND_SAT';
+    time: number;
+    price: number;
+    confidence: number;
+  } | null;
 }
 
 export interface NqConfirmedPivotEvent {
@@ -1484,6 +1664,8 @@ export interface NqFlowPulsePoint {
   absorbLong: number; // 0..1
   absorbShort: number; // 0..1
   absorptionTag: 'BULL_ABSORB' | 'BEAR_ABSORB' | null;
+  flowScore?: number; // -100..+100 normalized buyer/seller pressure
+  flowSignal?: 'DİP AL' | 'TEPE SAT' | 'AL' | 'SAT' | null;
 }
 
 export interface NqFlowPulseSummary {
@@ -1495,6 +1677,8 @@ export interface NqFlowPulseSummary {
   liveL2Imbalance: number | null;
   liveSpreadBps: number | null;
   lastAbsorption: { type: 'BULL_ABSORB' | 'BEAR_ABSORB'; time: number; price: number } | null;
+  currentFlowScore?: number;
+  lastFlowSignal?: { type: 'DİP AL' | 'TEPE SAT' | 'AL' | 'SAT'; time: number; barsAgo: number } | null;
 }
 
 export interface NqMomentumVectorPoint {
@@ -1506,6 +1690,7 @@ export interface NqMomentumVectorPoint {
   lowerBand: number; // rolling p15
   validFeatureCount: number;
   signal: 'BULL_TURN' | 'BEAR_TURN' | null;
+  actionTag?: 'DİP AL' | 'TEPE SAT' | 'AL' | 'SAT' | null;
 }
 
 export interface NqMomentumVectorSummary {
@@ -1514,6 +1699,7 @@ export interface NqMomentumVectorSummary {
   currentVelocity: number;
   currentAccel: number;
   validFeatureCount: number;
+  lastAction?: { type: 'DİP AL' | 'TEPE SAT' | 'AL' | 'SAT'; time: number; barsAgo: number } | null;
 }
 
 export interface NqDivergenceEvent {
@@ -1583,6 +1769,7 @@ export interface NqImpulseCompressionPoint {
   squeezeSlopeAtr: number;
   composite: number; // -1..+1
   phase: NqImpulsePhase;
+  signal?: 'PATLAMA AL' | 'PATLAMA SAT' | 'DİP AL' | 'TEPE SAT' | 'SIKIŞMA' | null;
 }
 
 export interface NqImpulseCompressionSummary {
@@ -1590,6 +1777,7 @@ export interface NqImpulseCompressionSummary {
   currentComposite: number;
   currentVolAccel: number;
   currentPhase: NqImpulsePhase;
+  lastSignal?: { type: 'PATLAMA AL' | 'PATLAMA SAT' | 'DİP AL' | 'TEPE SAT' | 'SIKIŞMA'; time: number; barsAgo: number } | null;
 }
 
 export interface NqProbabilityCompassPoint {
@@ -1613,6 +1801,57 @@ export interface NqProbabilityCompassSummary {
   statusLabel: string; // e.g. "YETERSİZ ÖRNEKLEM (N<25)" or "Ampirik Benzerlik P≈%64 (N=42)"
 }
 
+export type NqIchimokuCloudPos = 'BULUT ÜSTÜ' | 'BULUT İÇİ' | 'BULUT ALTI';
+
+export type NqTtmSqueezeColor = 'LIME' | 'GREEN' | 'RED' | 'MAROON';
+
+export interface NqIchimokuFusionSignal {
+  barIndex: number;
+  time: number;
+  kind: 'ENTRY_LONG' | 'ENTRY_SHORT' | 'EARLY_LONG' | 'EARLY_SHORT' | 'EXIT_LONG' | 'EXIT_SHORT';
+  label: string;
+  price: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  riskReward: number;
+  confidence: number;
+  reason: string;
+  ttmColor?: NqTtmSqueezeColor;
+  qqeAligned?: boolean;
+  chikouConfirmed?: boolean;
+  macroAligned?: boolean;
+}
+
+export interface NqIchimokuFusionPoint {
+  time: number;
+  tenkan: number;
+  kijun: number;
+  spanA: number;
+  spanB: number;
+  cloudPos: NqIchimokuCloudPos;
+  momentumDir: 'BULL' | 'BEAR' | 'NEUTRAL';
+  ttmColor: NqTtmSqueezeColor;
+  qqeHist: number;
+  squeezeVal: number;
+  squeezeOn: boolean;
+  event: NqIchimokuFusionSignal['kind'] | null;
+}
+
+export interface NqIchimokuFusionSummary {
+  series: NqIchimokuFusionPoint[];
+  signals: NqIchimokuFusionSignal[];
+  positionState: 'LONG' | 'SHORT' | 'FLAT';
+  cloudPos: NqIchimokuCloudPos;
+  ttmColor: NqTtmSqueezeColor;
+  qqeAligned: boolean;
+  macroAligned: boolean;
+  momentumConfirmed: boolean;
+  momentumLabel: string;
+  latestSignal: NqIchimokuFusionSignal | null;
+  earlySignal?: NqIchimokuFusionSignal | null;
+}
+
 export interface NqSuiteOutput {
   tempoClock: NqTempoClockPoint[];
   kernelFusion: NqKernelFusionSummary;
@@ -1627,6 +1866,7 @@ export interface NqSuiteOutput {
   pressureRadar: NqPressureRadarSummary;
   impulseCompression: NqImpulseCompressionSummary;
   probabilityCompass: NqProbabilityCompassSummary;
+  ichimokuFusion?: NqIchimokuFusionSummary;
 }
 
 // =============================================================================
@@ -1643,7 +1883,6 @@ export type DataBrainProviderId =
   | 'defillama'
   | 'alternative_fng'
   | 'deribit_dvol'
-  | 'fred_macro'
   | 'binance_vision_archive';
 
 export interface DataBrainProviderHealth {
@@ -1794,6 +2033,32 @@ export type NxOmegaStateLabel =
   | 'YATAY — İŞLEM YOK'
   | 'İPTAL';
 
+export interface SubPanelConfluenceSummary {
+  direction: 'AL' | 'SAT' | 'NÖTR';
+  netScore: number; // -100..+100
+  confidencePct: number; // 0..100
+  alignedCount: number;
+  totalCount: number;
+  macroAligned: boolean;
+  consensus:
+    | 'GÜÇLÜ ALIM BAĞLAMI'
+    | 'TOPLAMA / ERKEN AL'
+    | 'SIKIŞMA / PATLAMA HAZIRLIĞI'
+    | 'DAĞITIM / SATIŞ BASKISI'
+    | 'GÜÇLÜ SATIŞ BAĞLAMI'
+    | 'ÇELİŞKİLİ / YATAY';
+  summary: string;
+  tags: { name: string; vote: 'AL' | 'SAT' | 'NÖTR'; detail: string }[];
+}
+
+export interface AiBotChatMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  timestamp: number;
+  model?: string;
+}
+
 export interface NxOmegaAssessment {
   stateLabel: NxOmegaStateLabel;
   isPreview: boolean;
@@ -1808,6 +2073,568 @@ export interface NxOmegaAssessment {
   missingFamilies: string[];
   chartReadNarrative: string;
   invalidations: string[];
+  subPanelConfluence?: SubPanelConfluenceSummary;
+}
+
+// =============================================================================
+// NEXUS QUANT EXECUTION AGENT v4.0 — AI Execution & Position Guardian Types
+// =============================================================================
+
+export type V4Decision = 'LONG' | 'SHORT' | 'BEKLE';
+
+export type V4DecisionState =
+  | 'WATCH'
+  | 'READY'
+  | 'TRIGGERED'
+  | 'CONFIRMED'
+  | 'PUBLISHED'
+  | 'MISSED'
+  | 'INVALIDATED';
+
+export type V4TradeClass = 'SCALP' | 'ORTA_VADE' | 'SWING' | 'NONE';
+
+export type V4EntryLocationState =
+  | 'FAR_FROM_LEVEL'
+  | 'APPROACHING'
+  | 'IN_ZONE'
+  | 'TRIGGERED'
+  | 'CONFIRMED'
+  | 'MISSED'
+  | 'INVALIDATED';
+
+export type V4OrderStyle = 'PASSIVE_LIMIT' | 'MARKETABLE_LIMIT' | 'MARKET' | 'NONE';
+
+export type V4PlaybookId = 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'NONE';
+
+export type V4CausalRegime = 'STRONG_TREND' | 'TREND' | 'RANGE_MR' | 'COMPRESSION' | 'CHAOS';
+
+export type V4VenueId = 'BINANCE' | 'BYBIT' | 'OKX';
+
+export type V4WaitReasonCode =
+  | 'WAIT_FOR_LEVEL'
+  | 'WAIT_FOR_CLOSE'
+  | 'WAIT_FOR_RETEST'
+  | 'WAIT_FOR_RECLAIM'
+  | 'WAIT_FOR_FLOW'
+  | 'WAIT_FOR_HTF'
+  | 'WAIT_FOR_COST'
+  | 'WAIT_FOR_EVENT'
+  | 'WAIT_FOR_DATA'
+  | 'WAIT_FOR_SAMPLE'
+  | 'INSUFFICIENT_HISTORY'
+  | 'NO_EDGE';
+
+export interface V4VenueSnapshot {
+  venue: V4VenueId;
+  label: string;
+  instrumentId: string;
+  lastClose: number | null;
+  spreadVsMedianBps: number | null;
+  latencyMs: number | null;
+  barCount: number;
+  lastClosedTimeMs: number | null;
+  dataAgeSec: number | null;
+  status: 'LIVE' | 'DEGRADED' | 'OFFLINE';
+  healthLabel: string;
+  note: string;
+  error?: string;
+}
+
+export interface V4LevelZone {
+  id: string;
+  kind: 'SUPPORT' | 'RESISTANCE' | 'POC_VALUE' | 'AVWAP' | 'FIB_GOLDEN' | 'SMC_OB_FVG';
+  label: string;
+  low: number;
+  high: number;
+  center: number;
+  timeframe: string;
+  sources: string[];
+  knownAt: number;
+  qualityScore: number;
+}
+
+export interface V4ExecutionCostBreakdown {
+  venue: V4VenueId;
+  feeTierAssumed: boolean;
+  feeLabel: string;
+  entryFeeBps: number;
+  exitFeeBps: number;
+  spreadBps: number | null;
+  slippageBps: number;
+  fundingCostBps: number;
+  totalCostR: number;
+  grossRR: number;
+  netRR: number;
+  netEV_R: number | null;
+}
+
+export interface V4OrderFlowMicrostructure {
+  status: 'OK' | 'STALE' | 'UNKNOWN';
+  venue: V4VenueId;
+  spreadBps: number | null;
+  bidAskImbalance: number | null;
+  imbalanceScore: number | null;
+  takerBuySellRatio: number | null;
+  cvdDelta: number | null;
+  wallNote: string | null;
+  rpiCaveat: string;
+  updatedAt: number | null;
+  ageSec: number | null;
+}
+
+export interface V4AlternativeCandidate {
+  symbol: string;
+  decision: 'LONG' | 'SHORT';
+  tradeClass: V4TradeClass;
+  confidence: number;
+  netRR: number;
+  regime: MarketRegime;
+  htfAligned: boolean;
+  rankScore: number;
+  reasonSummary: string;
+  riskCleared: boolean;
+}
+
+export interface V4ExecutionAgentSnapshot {
+  signalId: string;
+  snapshotId: string;
+  inputHash: string;
+  configHash: string;
+  invariantCoreHash: string;
+  symbol: string;
+  timeframe: Timeframe;
+  mode: 'ADVISOR';
+  asOfUTC: string;
+  generatedAt: number;
+  closedBarCount: number;
+  targetClosedBars: number;
+  historyStatus: 'OK_500' | 'INSUFFICIENT_HISTORY';
+  isPreviewBarPresent: boolean;
+  dataQuality: number;
+  coveragePct: number;
+  nActive: number;
+  nEffCorr: number | null;
+  degradedLayers: string[];
+  eventRisk: {
+    active: boolean;
+    eventLabel: string | null;
+    minutesDelta: number | null;
+  };
+  causalRegime: V4CausalRegime;
+  legacyRegime: MarketRegime;
+  htfAlignmentLabel: string;
+  htfAligned: boolean;
+  decision: V4Decision;
+  decisionState: V4DecisionState;
+  tradeClass: V4TradeClass;
+  playbookId: V4PlaybookId;
+  playbookLabel: string;
+  entryLocationState: V4EntryLocationState;
+  levelZones: V4LevelZone[];
+  nearestSupportZone: V4LevelZone | null;
+  nearestResistanceZone: V4LevelZone | null;
+  triggerDescription: string;
+  confirmationDescription: string;
+  entryZone: [number, number] | null;
+  referencePrice: number;
+  change24h: number | null;
+  orderStyle: V4OrderStyle;
+  stopLoss: number | null;
+  tp1: number | null;
+  tp2: number | null;
+  tp3: number | null;
+  invalidationText: string;
+  validUntilUTC: string;
+  executionCost: V4ExecutionCostBreakdown;
+  riskPct: number;
+  maxRiskCapPct: number;
+  riskAmountUsdt: number;
+  estimatedQty: number | null;
+  recommendedLeverageRange: string;
+  portfolioImpact: {
+    activePositionsCount: number;
+    openRiskPct: number;
+    correlatedSymbols: string[];
+    riskReducedOrBlocked: boolean;
+    note: string;
+  };
+  signalStrength: number;
+  setupQuality: number;
+  entryQuality: number;
+  pCal: number | null;
+  pCalCI: [number, number] | null;
+  calibrationLabel: string;
+  waitReasons: V4WaitReasonCode[];
+  vetoCodes: string[];
+  crossVenue: {
+    venues: V4VenueSnapshot[];
+    medianClose: number | null;
+    maxDivergenceBps: number | null;
+    sanityStatus: 'UYUMLU' | 'SAPMA_VAR' | 'YETERSİZ';
+    divergenceAlert: boolean;
+    note: string;
+  };
+  orderFlow: V4OrderFlowMicrostructure;
+  gates: CommanderV3GateItem[];
+  mtfSummary: {
+    tf: Timeframe;
+    direction: TrendDirection;
+    score: number;
+    confidence: number;
+    regime: string;
+  }[];
+  oscillators: {
+    rsi: number;
+    adx: number;
+    choppiness: number;
+    rvol: number;
+    stcValue: number;
+    stcZone: string;
+    qqeHist: number;
+    qqeZone: string;
+    tdiVbQuality: string;
+  };
+  geometrySummary: {
+    patternLabel: string;
+    fibStatus: string;
+    goldenZoneBottom: number | null;
+    goldenZoneTop: number | null;
+    pivotPrice: number | null;
+    r1Price: number | null;
+    s1Price: number | null;
+    poc: number | null;
+    confirmCount: number;
+    conflictCount: number;
+  };
+  pattern500Summary: {
+    lookbackBars: number;
+    formationsCount: number;
+    topFormations: { name: string; stage: string; direction: string; confidence: number }[];
+    structureHeadline: string;
+  };
+  alternatives: V4AlternativeCandidate[];
+  deterministicExplanation: {
+    headline: string;
+    decisionExplanation: string;
+    supportingReasons: string[];
+    risks: string[];
+    conflicts: string[];
+    dataWarnings: string[];
+    nextRequiredTrigger: string;
+    plainLanguageSummary: string;
+    temporalAnalysis: {
+      shortTerm: AiTemporalItem;
+      mediumTerm: AiTemporalItem;
+      longTerm: AiTemporalItem;
+    };
+    indicatorSynthesis: string;
+    fibonacciAndStructure: string;
+    macroAndWhaleImpact: string;
+    actionPlan: string;
+  };
+}
+
+export interface V4LlmExplanation {
+  available: boolean;
+  aiOfflineReason?: string | null;
+  model: string;
+  validatedDecision: V4Decision;
+  downgradeRecommended: boolean;
+  downgradeReason: string | null;
+  headline: string;
+  decisionExplanation: string;
+  supportingReasons: string[];
+  risks: string[];
+  conflicts: string[];
+  dataWarnings: string[];
+  positionAdviceExplanation: string;
+  plainLanguageSummary: string;
+  nextRequiredTrigger: string;
+  temporalAnalysis: {
+    shortTerm: AiTemporalItem;
+    mediumTerm: AiTemporalItem;
+    longTerm: AiTemporalItem;
+  };
+  indicatorSynthesis: string;
+  fibonacciAndStructure: string;
+  macroAndWhaleImpact: string;
+  actionPlan: string;
+}
+
+export type PositionGuardianAction =
+  | 'HOLD'
+  | 'TIGHTEN_STOP'
+  | 'PARTIAL_TAKE_PROFIT'
+  | 'CLOSE'
+  | 'EMERGENCY_CLOSE'
+  | 'REVIEW';
+
+export interface PositionGuardianAdvice {
+  action: PositionGuardianAction;
+  actionLabelTr: string;
+  urgency: 'INFO' | 'WARNING' | 'CRITICAL';
+  closePct: number | null;
+  newStop: number | null;
+  reasonCodes: string[];
+  alerts: string[];
+  explanation: string;
+  planStillValid: boolean;
+  pnlR: number | null;
+  pnlPct: number | null;
+  pnlQuote: number | null;
+  priceType: 'MARK' | 'LAST';
+  venue: V4VenueId;
+  sourceTimestamp: number;
+  dataAgeSec: number | null;
+  disclaimer: string;
+}
+
+export interface ManualPositionRecord {
+  positionId: string;
+  signalId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  direction: 'AL' | 'SAT';
+  venue: V4VenueId;
+  entryPrice: number;
+  entryPriceTag: 'USER_FILL_PRICE' | 'REFERENCE_NOT_EXECUTION_PRICE';
+  quantity: number | null;
+  leverage: number | null;
+  marginUsdt: number | null;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  invalidationText: string;
+  strategyVersion: string;
+  configHash: string;
+  manual: true;
+  verificationStatus: 'MANUAL_UNVERIFIED';
+  status: 'MONITORING' | 'EXIT_ADVISED' | 'USER_PAUSED' | 'USER_CONFIRMED_CLOSED';
+  createdAt: number;
+  updatedAt: number;
+  closedAt?: number | null;
+  exitPrice?: number | null;
+  realizedPnlR?: number | null;
+  realizedPnlPct?: number | null;
+  lastObservedPrice?: number | null;
+  lastPriceType?: 'MARK' | 'LAST' | null;
+  lastPriceSource?: string | null;
+  lastPriceAt?: number | null;
+  lastPriceAgeSec?: number | null;
+  guardianAdvice?: PositionGuardianAdvice | null;
+}
+
+export interface V4ExecutionReport {
+  symbol: string;
+  timeframe: Timeframe;
+  generatedAt: number;
+  snapshot: V4ExecutionAgentSnapshot;
+  llm: V4LlmExplanation;
+}
+
+// =============================================================================
+// NEXUS AGENT — AI AL/SAT AJANI (Lifecycles, Risk Governor, Funnel & Exchange)
+// =============================================================================
+
+export type AgentLifecycleState = 'İZLE' | 'HAZIR' | 'GİRİŞ' | 'AKTİF' | 'ÇIKIŞ' | 'SOĞUMA';
+
+export type AgentExecutionMode = 'DANIŞMAN' | 'PAPER' | 'YARI_OTO' | 'OTO';
+
+export type AgentTradeMode = 'SCALP' | 'SWING';
+
+export type AgentEntryType = 'LIMIT' | 'MARKET' | 'LADDER';
+
+export interface AgentLastChange {
+  at: number;
+  barTime: number;
+  fromState: AgentLifecycleState;
+  toState: AgentLifecycleState;
+  why: string;
+}
+
+export interface AgentCoinLifecycleRecord {
+  key: string; // `${symbol}|${timeframe}`
+  symbol: string;
+  timeframe: Timeframe;
+  state: AgentLifecycleState;
+  side: 'LONG' | 'SHORT' | 'BEKLE';
+  mode: AgentTradeMode;
+  emaScore: number;
+  rawScore: number;
+  oppositeCloseCount: number;
+  lastClosedBarTime: number;
+  cooldownRemainingBars: number;
+  validUntilMs: number;
+  lastChange: AgentLastChange;
+  flipTimestamps24h: number[];
+  jumpWarning: string | null;
+}
+
+export interface AgentFamilyVote {
+  family: string;
+  direction: 'LONG' | 'SHORT' | 'NÖTR';
+  score: number;
+  detail: string;
+}
+
+export interface AgentVisualSecondOpinion {
+  verdict: 'UYUŞUYOR' | 'ÇELİŞİYOR' | 'BELİRSİZ';
+  detectedNames: string[];
+  note: string;
+  checkedAt: number;
+  model?: string;
+}
+
+export interface AgentTradeCall {
+  id: string;
+  asOfUTC: string;
+  symbol: string;
+  timeframe: Timeframe;
+  side: 'LONG' | 'SHORT' | 'BEKLE';
+  mode: AgentTradeMode;
+  state: AgentLifecycleState;
+  entryZone: [number, number];
+  entryPrice: number;
+  entryType: AgentEntryType;
+  stop: number;
+  targets: { label: string; price: number; pct: number }[];
+  leverage: number;
+  maxSafeLeverage: number;
+  liqPrice: number | null;
+  liqDistPct: number | null;
+  stopDistPct: number;
+  riskPct: number;
+  maxLossUSD: number;
+  positionSizeUsd: number;
+  score: number;
+  emaScore: number;
+  calibratedP: number | null;
+  ciP: [number, number] | null;
+  netRR: number;
+  netEV_R: number;
+  validUntilMs: number;
+  expectedDuration: string;
+  invalidation: string;
+  reasons: string[];
+  risks: string[];
+  conflicts: string[];
+  familyVotes: AgentFamilyVote[];
+  nEff: number;
+  patterns: { name: string; qScore: number; stage: string; direction: string }[];
+  visualSecondOpinion?: AgentVisualSecondOpinion | null;
+  regime: string;
+  htfBias: string;
+  dataQuality: number;
+  degradedLayers: string[];
+  vetoReasons: string[];
+  lastChange: AgentLastChange;
+  flipRate24h: number;
+  jumpWarning: string | null;
+  strategyVersion: string;
+  configHash: string;
+  inputHash: string;
+  aiOnline: boolean;
+  rankScore: number;
+}
+
+export interface AgentFunnelResult {
+  universeCount: number;
+  stage0Count: number;
+  stage1Count: number;
+  stage2Count: number;
+  opportunities: AgentTradeCall[];
+  scannedAt: number;
+  aiOnline: boolean;
+}
+
+export interface AgentExchangeOrder {
+  id: string;
+  tradeCallId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  side: 'LONG' | 'SHORT';
+  mode: AgentExecutionMode;
+  tradeMode: AgentTradeMode;
+  entryType: AgentEntryType;
+  entryPrice: number;
+  ladderTranches?: { price: number; pct: number; filled: boolean }[];
+  stopLoss: number;
+  initialStopLoss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  leverage: number;
+  marginUsdt: number;
+  notionalUsdt: number;
+  liqPrice: number | null;
+  trailingActive: boolean;
+  partialTp1Done: boolean;
+  status: 'PENDING_CONFIRM' | 'OPEN' | 'CLOSED' | 'CANCELLED';
+  createdAt: number;
+  updatedAt: number;
+  closedAt?: number | null;
+  exitPrice?: number | null;
+  realizedPnlUsd?: number | null;
+  realizedPnlR?: number | null;
+  closeReason?: string | null;
+}
+
+export interface AgentGuardianEval {
+  positionId: string;
+  symbol: string;
+  action: 'TUT' | 'STOP_SIKI' | 'KISMI_KAR' | 'CIK' | 'TERS_DONUS';
+  urgency: 'BİLGİ' | 'DİKKAT' | 'ACİL';
+  priorityStep:
+    | 'INVALIDATION'
+    | 'LIQ_SAFETY'
+    | 'TARGETS_TRAILING'
+    | 'EXHAUSTION'
+    | 'NO_MARTINGALE'
+    | 'TIME_STOP'
+    | 'EVENT_RISK'
+    | 'MACRO_SHIFT'
+    | 'HEALTHY';
+  newStop: number | null;
+  closePct: number | null;
+  reasonCodes: string[];
+  explanation: string;
+  planStillValid: boolean;
+  martingaleWarning: string | null;
+  pnlR: number;
+  pnlPct: number;
+  pnlUsd: number;
+  liqDistancePct: number | null;
+  liqToStopRatio: number | null;
+  nextCheck: string;
+}
+
+export interface AgentJournalRecord {
+  id: string;
+  eventId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  mode: AgentTradeMode;
+  side: 'LONG' | 'SHORT';
+  source: 'PAPER' | 'ADVISOR' | 'YARI_OTO' | 'OTO';
+  entryPrice: number;
+  exitPrice: number;
+  pnlR: number;
+  pnlPct: number;
+  pnlUsd: number;
+  closedAt: number;
+  reason: string;
+  playbookOrPattern?: string;
+}
+
+export interface AgentExecutionSafetyConfig {
+  mode: AgentExecutionMode;
+  autoEnabled: boolean;
+  killSwitchActive: boolean;
+  maxDailyLossPct: number;
+  maxConcurrentPositions: number;
+  ladderEnabled: boolean;
+  trailingEnabled: boolean;
 }
 
 

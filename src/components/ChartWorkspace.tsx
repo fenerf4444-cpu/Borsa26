@@ -13,10 +13,14 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Bell,
+  Bot,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
   Compass,
+  Copy,
   Cpu,
   Eraser,
   Eye,
@@ -27,18 +31,27 @@ import {
   Minimize2,
   Minus,
   Plus,
+  RotateCcw,
   Rows2,
   Search,
+  Send,
+  Shapes,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
+  AiBotChatMessage,
   AutoChartGeometry,
   Candle,
   ChartSignalMarker,
   DerivativesData,
   IndicatorParams,
+  MacroData,
+  MultiCandleFormation,
+  OnChainWhaleData,
   OverlayConfig,
+  PriceAlertItem,
   SignalAssessment,
   SubPanelType,
   SystemEvidenceItem,
@@ -49,7 +62,6 @@ import {
   calcAnchoredSwingVWAP,
   calcBollinger,
   calcCVD,
-  calcConnorsRSI,
   calcEMA,
   calcHullSuite,
   calcIchimoku,
@@ -58,7 +70,6 @@ import {
   calcMACD,
   calcMcGinley,
   calcNonRepaintingNW,
-  calcOBV,
   calcRSI,
   calcRVOL,
   calcSMA,
@@ -79,13 +90,218 @@ import {
   computeQuantumTrendOscillator,
   computeSchaffTrendCycle,
   computeSmartFlowOscillator,
+  computeSubPanelConfluence,
 } from '../engine/quantumOscillators';
 import { computeTdiPro } from '../engine/tdiPro';
+import { computeClassicComboSuite, resolveSubPanelLiveVerdict, SubPanelLiveVerdict } from '../engine/subPanelProEngine';
 import { computeAutoChartGeometry } from '../engine/chartGeometry';
 import { NexusAutoGeoPrimitive } from '../engine/chartPrimitive';
 import { computeNqSuite } from '../engine/nqSubPanels';
+import { computeUtNadarayaCombo } from '../engine/utNadarayaCombo';
+import { computeTimeframeRankings } from '../engine/timeframeRanker';
 import { formatPct, formatPrice, formatShortDateTime } from '../utils/format';
 import { CoinLogo } from './CoinLogo';
+import { ChartCaptureOptions, ChartShareModal } from './ChartShareModal';
+import { PatternOverlay } from './PatternOverlay';
+
+interface BuildOverlaysFlags {
+  needNw: boolean;
+  needEma: boolean;
+  needEmaAll: boolean;
+  needSt: boolean;
+  needUt: boolean;
+  needHull: boolean;
+  needSsl: boolean;
+  needAvwap: boolean;
+  needKc: boolean;
+  needBb: boolean;
+  needIchi: boolean;
+  needVwap: boolean;
+  needRsi: boolean;
+  needStoch: boolean;
+  needMacd: boolean;
+  needCvd: boolean;
+  needCvdEma: boolean;
+  needVol: boolean;
+  needVolSma: boolean;
+  needInvFisher: boolean;
+  needWt: boolean;
+  needSqz: boolean;
+  needSmartFlow: boolean;
+  needQuantumTrend: boolean;
+  needMarketRegime: boolean;
+  needCompositeReversal: boolean;
+  needQqeMod: boolean;
+  needStc: boolean;
+  needNqSuite: boolean;
+  needSubConfluence: boolean;
+  needClassicCombo: boolean;
+  needUtNadaraya: boolean;
+}
+
+function buildChartOverlays(
+  safeCandles: Candle[],
+  nwBandwidth: number,
+  nwMultiplier: number,
+  macroScoreRaw: number,
+  derivatives: DerivativesData | null,
+  assessment: SignalAssessment | null,
+  macro: MacroData | null | undefined,
+  flags: BuildOverlaysFlags
+) {
+  const n = safeCandles.length;
+  const arr = candlesToArrays(safeCandles);
+  const EMPTY_F64 = new Float64Array(0);
+  const EMPTY_I8 = new Int8Array(0);
+
+  const nw = flags.needNw
+    ? calcNonRepaintingNW(arr.high, arr.low, arr.close, nwBandwidth, nwMultiplier)
+    : { upper: EMPTY_F64, mid: EMPTY_F64, lower: EMPTY_F64 };
+  const ema9 = flags.needEmaAll ? calcEMA(arr.close, 9) : EMPTY_F64;
+  const ema21 = flags.needEma ? calcEMA(arr.close, 21) : EMPTY_F64;
+  const ema50 = flags.needEma ? calcEMA(arr.close, 50) : EMPTY_F64;
+  const ema200 = flags.needEmaAll ? calcEMA(arr.close, 200) : EMPTY_F64;
+  const st = flags.needSt ? calcSupertrend(arr.high, arr.low, arr.close, 10, 3) : { line: EMPTY_F64, direction: EMPTY_I8 };
+  const ut = flags.needUt ? calcUTBot(arr.high, arr.low, arr.close, 1.45, 10, 2) : { stop: EMPTY_F64, direction: EMPTY_I8, signal: EMPTY_I8 };
+  const hull = flags.needHull ? calcHullSuite(arr.close, 55) : { mhull: EMPTY_F64, shull: EMPTY_F64, trend: EMPTY_I8 };
+  const ssl = flags.needSsl ? calcSSLHybrid(arr.high, arr.low, arr.close, 60) : { baseline: EMPTY_F64, sslUp: EMPTY_F64, sslDown: EMPTY_F64 };
+  const avwap = flags.needAvwap ? calcAnchoredSwingVWAP(arr.high, arr.low, arr.close, arr.volume, 140) : { avwapHigh: EMPTY_F64, avwapLow: EMPTY_F64 };
+  const kc = flags.needKc ? calcKeltner(arr.high, arr.low, arr.close, 20, 2.0) : { upper: EMPTY_F64, mid: EMPTY_F64, lower: EMPTY_F64 };
+  const mcGinley = flags.needKc ? calcMcGinley(arr.close, 14) : EMPTY_F64;
+  const bb = flags.needBb ? calcBollinger(arr.close, 20, 2) : { upper: EMPTY_F64, mid: EMPTY_F64, lower: EMPTY_F64, widthPct: EMPTY_F64 };
+  const ichi = flags.needIchi ? calcIchimoku(arr.high, arr.low) : { tenkan: EMPTY_F64, kijun: EMPTY_F64, spanA: EMPTY_F64, spanB: EMPTY_F64 };
+  const vwap = flags.needVwap ? calcVWAP(arr.high, arr.low, arr.close, arr.volume, 96) : EMPTY_F64;
+  const rsi = flags.needRsi ? calcRSI(arr.close, 14) : EMPTY_F64;
+  const rsiSignal = flags.needRsi ? calcEMA(rsi, 9) : EMPTY_F64;
+  const stoch = flags.needStoch ? calcStochRSI(arr.close, 14, 14, 3, 3) : { k: EMPTY_F64, d: EMPTY_F64 };
+  const macd = flags.needMacd ? calcMACD(arr.close, 12, 26, 9) : { macd: EMPTY_F64, signal: EMPTY_F64, hist: EMPTY_F64 };
+  const { delta: cvdDelta, cvd } = flags.needCvd ? calcCVD(arr.volume, arr.takerBuy) : { delta: EMPTY_F64, cvd: EMPTY_F64 };
+  const cvdEma = flags.needCvdEma ? calcEMA(cvd, 20) : EMPTY_F64;
+  const rvol = flags.needVol ? calcRVOL(arr.volume, 20) : EMPTY_F64;
+  const volSma20 = flags.needVolSma ? calcSMA(arr.volume, 20) : EMPTY_F64;
+  const invFisher = flags.needInvFisher ? calcInverseFisherRSI(arr.close, 5, 9) : EMPTY_F64;
+  const wt = flags.needWt ? calcWaveTrend(arr.high, arr.low, arr.close, 10, 21) : { wt1: EMPTY_F64, wt2: EMPTY_F64 };
+  const sqz = flags.needSqz ? calcSqueezeMomentum(arr.high, arr.low, arr.close, 20) : { momentum: EMPTY_F64, squeezeOn: EMPTY_I8 };
+
+  const macroBiasNorm = Math.max(-1, Math.min(1, (macroScoreRaw - 50) / 22));
+  const smartFlow = flags.needSmartFlow
+    ? computeSmartFlowOscillator(safeCandles, arr)
+    : { series: [], currentFlow: 0, currentCmf: 0, currentMfi: 50, phase: 'NÖTR', lastSignal: null };
+  const quantumTrend = flags.needQuantumTrend
+    ? computeQuantumTrendOscillator(safeCandles, arr)
+    : { series: [], currentWt1: 0, currentWt2: 0, squeezeActive: false, phase: 'NÖTR', lastSignal: null };
+  const marketRegimeSub = flags.needMarketRegime ? computeMarketRegimeSeries(safeCandles, arr) : [];
+  const compositeReversal = flags.needCompositeReversal
+    ? computeCompositeReversalOscillator(safeCandles, arr, macroBiasNorm)
+    : { series: [], currentComposite: 0, currentSignal: 0, zone: 'NÖTR', lastSignal: null };
+  const qqeMod = flags.needQqeMod
+    ? computeQQEMod(safeCandles, arr)
+    : { series: [], currentQqeLine: 0, zone: 'NÖTR', lastSignal: null };
+  const stcSummary = flags.needStc
+    ? computeSchaffTrendCycle(safeCandles, arr)
+    : { series: [], currentStc: 50, zone: 'NÖTR', lastSignal: null };
+
+  const nqSuite =
+    assessment?.nqSuite && !assessment.isPreview && assessment.nqSuite.kernelFusion.series.length === n
+      ? assessment.nqSuite
+      : flags.needNqSuite
+      ? computeNqSuite(safeCandles, derivatives, assessment?.regime ?? 'RANGE', {
+          macroBiasNorm,
+          liquidityPulseScore: macro?.intelligence?.liquidityPulse?.score,
+        })
+      : ({
+          kernelFusion: { series: [] },
+          utFusionX: { series: [] },
+          vectorTrend: { series: [] },
+          structureAtlas: { series: [], events: [], currentPoc: null, currentVah: null, currentVal: null, nearestSupport: null, nearestResistance: null },
+          compressionCorridor: { series: [], isSqueeze: false, squeezeBars: 0 },
+          reversalMatrix: { series: [], currentBottomScore: 0, currentTopScore: 0, netBias: 0, currentSignal: null, zoneLabel: 'NÖTR' },
+          flowPulse: { series: [], phase: 'NÖTR', flowScore: 0, imbalanceZ: 0, currentSignal: null },
+          momentumVector: { series: [], currentM: 0, currentV: 0, phase: 'NÖTR', squeezeState: 'YOK' },
+          divergenceGraph: { events: [], lastEvent: null },
+          pressureRadar: { series: [], oiPriceRegime: 'NÖTR', fundingRatePct: null, completenessPct: 0, missingFields: [] },
+          impulseCompression: { series: [], phase: 'NÖTR', currentComposite: 0, currentSignal: null },
+          probabilityCompass: { series: [], isInsufficientSample: true, currentPNetWin: null, statusLabel: 'VERİ BEKLENİYOR', similarSamples: 0, regime: 'RANGE' },
+          ichimokuFusion: { series: [], signals: [], stateLabel: 'NÖTR', trendBias: 'NÖTR' },
+        } as unknown as ReturnType<typeof computeNqSuite>);
+
+  const utNadarayaCombo = flags.needUtNadaraya
+    ? assessment?.utNadarayaCombo &&
+      !assessment.isPreview &&
+      assessment.utNadarayaCombo.series.length === n
+      ? assessment.utNadarayaCombo
+      : computeUtNadarayaCombo({
+          candles: safeCandles,
+          arr,
+          nwBandwidth,
+          nwMultiplier,
+          derivatives,
+        })
+    : null;
+
+  const subPanelConfluence =
+    assessment?.subPanelConfluence && !assessment.isPreview
+      ? assessment.subPanelConfluence
+      : flags.needSubConfluence
+      ? computeSubPanelConfluence({
+          candles: safeCandles,
+          compositeReversal: compositeReversal as ReturnType<typeof computeCompositeReversalOscillator>,
+          quantumTrend: quantumTrend as ReturnType<typeof computeQuantumTrendOscillator>,
+          smartFlow: smartFlow as ReturnType<typeof computeSmartFlowOscillator>,
+          qqeMod: qqeMod as ReturnType<typeof computeQQEMod>,
+          stcSummary: stcSummary as ReturnType<typeof computeSchaffTrendCycle>,
+          marketRegimeSub,
+          macroBiasNorm,
+          ichimokuFusion: nqSuite.ichimokuFusion,
+          utNadarayaCombo,
+        })
+      : null;
+
+  const classicCombo = flags.needClassicCombo
+    ? computeClassicComboSuite(safeCandles, arr, macroScoreRaw)
+    : null;
+
+  return {
+    arr,
+    nw,
+    ema9,
+    ema21,
+    ema50,
+    ema200,
+    st,
+    ut,
+    hull,
+    ssl,
+    avwap,
+    kc,
+    mcGinley,
+    bb,
+    ichi,
+    vwap,
+    rsi,
+    rsiSignal,
+    stoch,
+    macd,
+    cvdDelta,
+    cvd,
+    cvdEma,
+    rvol,
+    volSma20,
+    invFisher,
+    wt,
+    sqz,
+    smartFlow: smartFlow as ReturnType<typeof computeSmartFlowOscillator>,
+    quantumTrend: quantumTrend as ReturnType<typeof computeQuantumTrendOscillator>,
+    marketRegimeSub,
+    compositeReversal: compositeReversal as ReturnType<typeof computeCompositeReversalOscillator>,
+    qqeMod: qqeMod as ReturnType<typeof computeQQEMod>,
+    stcSummary: stcSummary as ReturnType<typeof computeSchaffTrendCycle>,
+    subPanelConfluence,
+    nqSuite,
+    classicCombo,
+    utNadarayaCombo,
+  };
+}
 
 interface ChartWorkspaceProps {
   symbol: string;
@@ -94,6 +310,8 @@ interface ChartWorkspaceProps {
   ticker: Ticker24h | undefined;
   assessment: SignalAssessment | null;
   derivatives: DerivativesData | null;
+  macro?: MacroData | null;
+  onChain?: OnChainWhaleData | null;
   allSymbols: string[];
   watchlist: string[];
   onToggleWatchlist: (symbol: string) => void;
@@ -111,6 +329,9 @@ interface ChartWorkspaceProps {
   wsConnected: boolean;
   onLoadMoreHistory: () => void;
   loadingHistory: boolean;
+  priceAlerts?: PriceAlertItem[];
+  onAddPriceAlert?: (alert: PriceAlertItem) => void;
+  onRemovePriceAlert?: (id: string) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
@@ -136,6 +357,15 @@ function getIntervalSeconds(tf: Timeframe): number {
   }
 }
 
+function formatEditablePrice(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '0';
+  if (price >= 1000) return price.toFixed(2);
+  if (price >= 10) return price.toFixed(3);
+  if (price >= 1) return price.toFixed(4);
+  if (price >= 0.01) return price.toFixed(5);
+  return price.toFixed(6);
+}
+
 const SUB_PANEL_OPTIONS: { key: SubPanelType; label: string }[] = [
   { key: 'COMPOSITE_REVERSAL', label: 'Bileşik Tepe/Dip & AL/SAT (RSI·MACD·WT·OBV)' },
   { key: 'NQ_REVERSAL_MATRIX', label: 'NQ-Reversal Matrix · Tepe/Dip Tükenme Skoru' },
@@ -154,51 +384,206 @@ const SUB_PANEL_OPTIONS: { key: SubPanelType; label: string }[] = [
   { key: 'MARKET_REGIME', label: 'Rejim Radarı (ADX · DI+ · DI- · CHOP)' },
   { key: 'NEXUS_POWER', label: 'NEXUS Güç (BUB3 + CVD)' },
   { key: 'BUB3', label: 'BUB3 · RSI + Stoch + MACD' },
-  { key: 'RSI', label: 'RSI(14) + EMA(9)' },
-  { key: 'STOCHRSI', label: 'StochRSI (14,14,3,3)' },
-  { key: 'MACD', label: 'MACD (12,26,9)' },
-  { key: 'OBV_CVD', label: 'CVD Net Akış + EMA(20)' },
-  { key: 'WAVETREND', label: 'WaveTrend (10,21)' },
-  { key: 'SQUEEZE', label: 'Squeeze Momentum' },
-  { key: 'VOLUME', label: 'Hacim + SMA(20) + RVOL' },
+  { key: 'RSI', label: 'RSI Pro Combo (RSI·EMA9·BB·Div·MACD)' },
+  { key: 'STOCHRSI', label: 'StochRSI Combo (K/D·RSI·MACD)' },
+  { key: 'MACD', label: 'MACD Combo (Sıfır·CMF·RVOL)' },
+  { key: 'OBV_CVD', label: 'CVD Net Akış Combo (EMA20·CMF·Emilim)' },
+  { key: 'WAVETREND', label: 'WaveTrend Combo (WT·MFI·MACD)' },
+  { key: 'SQUEEZE', label: 'Squeeze Combo (TTM·ADX·RVOL)' },
+  { key: 'VOLUME', label: 'Hacim + RVOL Combo (Taker·Emilim)' },
 ];
 
-const OVERLAY_OPTIONS: { key: keyof OverlayConfig; label: string; group: 'NQ' | 'LEGACY' }[] = [
-  { key: 'nqKernelFusion', label: 'NQ-KernelFusion PRO', group: 'NQ' },
-  { key: 'nqUtFusionX', label: 'NQ-UT Fusion X', group: 'NQ' },
-  { key: 'nqVectorTrend', label: 'NQ-VectorTrend', group: 'NQ' },
-  { key: 'nqStructureAtlas', label: 'NQ-Structure & Liquidity Atlas', group: 'NQ' },
-  { key: 'nqCompressionCorridor', label: 'NQ-Compression Breakout Corridor', group: 'NQ' },
-  { key: 'nwEnvelope', label: 'NW Zarfı (Repaintsiz)', group: 'LEGACY' },
-  { key: 'markers', label: 'Sinyal İşaretleri', group: 'LEGACY' },
-  { key: 'tradePlan', label: 'İşlem Planı (SL/TP)', group: 'LEGACY' },
-  { key: 'ema', label: 'EMA Seti (Veride Aktif · Opsiyonel Çizgi)', group: 'LEGACY' },
-  { key: 'supertrend', label: 'Supertrend (Adaptif)', group: 'LEGACY' },
-  { key: 'utBot', label: 'UT Bot (AL/SAT + Mum)', group: 'LEGACY' },
-  { key: 'hullSuite', label: 'Hull Suite (HMA 55 Trend)', group: 'LEGACY' },
-  { key: 'sslHybrid', label: 'SSL Hybrid Kanalı', group: 'LEGACY' },
-  { key: 'avwap', label: 'Oto Swing AVWAP (Maliyet)', group: 'LEGACY' },
-  { key: 'keltner', label: 'Keltner Kanalı + McGinley', group: 'LEGACY' },
-  { key: 'bollinger', label: 'Bollinger Bantları', group: 'LEGACY' },
-  { key: 'ichimoku', label: 'Ichimoku Kumo', group: 'LEGACY' },
-  { key: 'vwap', label: 'VWAP', group: 'LEGACY' },
-  { key: 'volumeProfile', label: 'Hacim Profili (POC/VA)', group: 'LEGACY' },
-  { key: 'supportResistance', label: 'Destek / Direnç & Pivot', group: 'LEGACY' },
-  { key: 'fibonacci', label: 'AutoFib (Düzeltme & Genişleme)', group: 'LEGACY' },
-  { key: 'trendlines', label: 'Otomatik Trend Çizgileri', group: 'LEGACY' },
-  { key: 'patternOverlay', label: 'Mum Formasyonları (PatternOverlay)', group: 'LEGACY' },
-  { key: 'obFvg', label: 'Order Block / FVG (SMC)', group: 'LEGACY' },
-];
-
-const OVERLAY_PRESETS: { label: string; keys: (keyof OverlayConfig)[] }[] = [
-  { label: 'Temiz', keys: [] },
-  { label: 'Sade', keys: ['markers', 'tradePlan'] },
-  { label: 'Trend', keys: ['markers', 'tradePlan', 'ema', 'supertrend', 'utBot', 'trendlines', 'patternOverlay'] },
-  { label: 'Tepe/Dip', keys: ['markers', 'tradePlan', 'nwEnvelope', 'supportResistance', 'fibonacci', 'patternOverlay'] },
-  { label: 'NQ Pro', keys: ['markers', 'tradePlan', 'nqKernelFusion', 'nqUtFusionX', 'nqStructureAtlas', 'patternOverlay'] },
+const OVERLAY_OPTIONS: {
+  key: keyof OverlayConfig;
+  label: string;
+  desc: string;
+  group: 'COMBO' | 'STRUCTURE' | 'TREND';
+}[] = [
   {
-    label: 'Uzman',
-    keys: ['markers', 'tradePlan', 'supportResistance', 'ichimoku', 'patternOverlay'],
+    key: 'utNadaraya',
+    label: 'UT + Nadaraya (Erken Tepe / Dip & AL / SAT)',
+    desc: 'UT Bot + nedensel Nadaraya-Watson bandı birleşimi · büyük hacim tuzak korumalı erken dönüş ve net giriş noktaları',
+    group: 'COMBO',
+  },
+  {
+    key: 'nqIchimokuFusion',
+    label: 'NQ-Ichimoku-Fusion (Kumo + TTM)',
+    desc: 'Bulut kırılımı + LazyBear TTM Squeeze + QQE birleşik AL/SAT (ikincil)',
+    group: 'COMBO',
+  },
+  {
+    key: 'nqUtFusionX',
+    label: 'NQ-UT Fusion X',
+    desc: 'Çift ATR + Chandelier + hacim onaylı akıllı trend dönüşleri',
+    group: 'COMBO',
+  },
+  {
+    key: 'nqKernelFusion',
+    label: 'NQ-KernelFusion PRO',
+    desc: 'Adaptif çekirdek kanalı & aşırı uç Tepe/Dip geri dönüşleri',
+    group: 'COMBO',
+  },
+  {
+    key: 'markers',
+    label: 'Kombinasyon Sinyal (AL/SAT/TEPE/DİP)',
+    desc: 'Çoklu indikatör konsensüsü ile filtrelenmiş net AL, SAT, TEPE ve DİP',
+    group: 'COMBO',
+  },
+  {
+    key: 'tradePlan',
+    label: 'İşlem Planı (SL / TP1 / TP2)',
+    desc: 'Aktif sinyal için otomatik Stop Loss ve kâr alma çizgileri',
+    group: 'COMBO',
+  },
+  {
+    key: 'nqStructureAtlas',
+    label: 'NQ-Structure & Liquidity Atlas',
+    desc: 'Kurumsal POC, VAH/VAL, likidite süpürme (Sweep) ve BOS/CHoCH',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'nqCompressionCorridor',
+    label: 'NQ-Compression Breakout Corridor',
+    desc: 'Bollinger/Keltner sıkışma patlaması & sahte kırılım (Tuzak) tespiti',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'patternOverlay',
+    label: '100+ Mum Formasyonları (PatternOverlay)',
+    desc: 'Omuz-Baş-Omuz, Takoz, Bayrak, Çift Tepe/Dip formasyon çizimi',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'supportResistance',
+    label: 'Destek / Direnç & Pivot Hafızası',
+    desc: 'Çoklu temaslı dinamik destek, direnç ve pivot bölgeleri',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'obFvg',
+    label: 'Order Block / FVG (SMC)',
+    desc: 'Kurumsal emir blokları, fiyat boşlukları ve Breaker bölgeleri',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'trendlines',
+    label: 'Otomatik Trend Çizgileri',
+    desc: 'Pivot tepelerden ve diplerden çizilen dinamik kırılım çizgileri',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'fibonacci',
+    label: 'AutoFib (Altın Cep & Hedef)',
+    desc: 'Onaylı swing bacağına kilitli 0.618–0.786 düzeltme & 1.618 hedef',
+    group: 'STRUCTURE',
+  },
+  {
+    key: 'utBot',
+    label: 'UT Bot (ATR İzleyen Stop)',
+    desc: 'ATR tabanlı dinamik stop çizgisi ve trend takip sinyalleri',
+    group: 'TREND',
+  },
+  {
+    key: 'supertrend',
+    label: 'Supertrend (Adaptif)',
+    desc: 'Yön kırılımını ve ana taşıyıcı trend yönünü gösteren çizgi',
+    group: 'TREND',
+  },
+  {
+    key: 'nqVectorTrend',
+    label: 'NQ-VectorTrend',
+    desc: 'Hacim ağırlıklı geri çekilme koridoru ve trend eğimi',
+    group: 'TREND',
+  },
+  {
+    key: 'ichimoku',
+    label: 'Ichimoku Kumo Bulutu',
+    desc: 'Klasik Senkou Span A/B destek-direnç bulutu',
+    group: 'TREND',
+  },
+  {
+    key: 'nwEnvelope',
+    label: 'Nadaraya-Watson Zarfı (Repaintsiz)',
+    desc: 'Nedensel (sıfır repaint) kernel bantları ile aşırı alım/satım',
+    group: 'TREND',
+  },
+  {
+    key: 'hullSuite',
+    label: 'Hull Suite (HMA 55)',
+    desc: 'Düşük gecikmeli yumuşak trend yön çizgisi',
+    group: 'TREND',
+  },
+  {
+    key: 'sslHybrid',
+    label: 'SSL Hybrid Kanalı',
+    desc: 'Baseline ve üst/alt kanal kırılım filtresi',
+    group: 'TREND',
+  },
+  {
+    key: 'ema',
+    label: 'EMA Seti (9 / 21 / 50 / 200)',
+    desc: 'Kısa, orta ve uzun vadeli üstel hareketli ortalamalar',
+    group: 'TREND',
+  },
+  {
+    key: 'avwap',
+    label: 'Oto Swing AVWAP',
+    desc: 'Son ana tepe ve dipten demirlenen kurumsal ortalama maliyet',
+    group: 'TREND',
+  },
+  {
+    key: 'vwap',
+    label: 'VWAP',
+    desc: 'Hacim ağırlıklı günlük ortalama fiyat çizgisi',
+    group: 'TREND',
+  },
+  {
+    key: 'keltner',
+    label: 'Keltner Kanalı + McGinley',
+    desc: 'ATR bazlı volatilite kanalı ve dinamik McGinley eğrisi',
+    group: 'TREND',
+  },
+  {
+    key: 'bollinger',
+    label: 'Bollinger Bantları',
+    desc: '20 barlık standart sapma volatilite zarfı',
+    group: 'TREND',
+  },
+  {
+    key: 'volumeProfile',
+    label: 'Hacim Profili (POC / VAH / VAL)',
+    desc: 'En yoğun işlem bölgesi ve değer alanı sınırları',
+    group: 'TREND',
+  },
+];
+
+const OVERLAY_PRESETS: { label: 'Temiz' | 'Ajan' | 'Scalp' | 'Swing' | 'Pro'; keys: (keyof OverlayConfig)[] }[] = [
+  { label: 'Temiz', keys: [] },
+  {
+    label: 'Ajan',
+    keys: ['utNadaraya', 'supportResistance', 'patternOverlay', 'tradePlan'],
+  },
+  {
+    label: 'Scalp',
+    keys: ['utNadaraya', 'markers', 'tradePlan', 'supportResistance', 'nqCompressionCorridor'],
+  },
+  {
+    label: 'Swing',
+    keys: ['utNadaraya', 'supportResistance', 'fibonacci', 'patternOverlay', 'tradePlan'],
+  },
+  {
+    label: 'Pro',
+    keys: [
+      'utNadaraya',
+      'markers',
+      'tradePlan',
+      'nqUtFusionX',
+      'nqKernelFusion',
+      'nqStructureAtlas',
+      'supportResistance',
+      'fibonacci',
+      'patternOverlay',
+    ],
   },
 ];
 
@@ -209,6 +594,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   ticker,
   assessment,
   derivatives,
+  macro,
+  onChain,
   allSymbols,
   watchlist,
   onToggleWatchlist,
@@ -226,48 +613,140 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   wsConnected,
   onLoadMoreHistory,
   loadingHistory,
+  priceAlerts = [],
+  onAddPriceAlert,
+  onRemovePriceAlert,
 }) => {
   const [searchText, setSearchText] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [overlayMenuOpen, setOverlayMenuOpen] = useState(false);
+  const [layerGroupFilter, setLayerGroupFilter] = useState<'ALL' | 'TOP' | 'COMBO' | 'STRUCTURE' | 'TREND'>('ALL');
+  const [layerSearchQuery, setLayerSearchQuery] = useState('');
+  const [subPanelsHiddenByClean, setSubPanelsHiddenByClean] = useState(false);
+  const [hasUndoSnapshot, setHasUndoSnapshot] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && Boolean(localStorage.getItem('nexus_qe_pre_clean_overlays_v1'));
+    } catch {
+      return false;
+    }
+  });
   const [algoInfoOpen, setAlgoInfoOpen] = useState(false);
-  const [barGuideOpen, setBarGuideOpen] = useState(false);
   const [inspectedMarker, setInspectedMarker] = useState<ChartSignalMarker | null>(null);
   const [isYZoomed, setIsYZoomed] = useState(false);
   const [focusedEvidenceId, setFocusedEvidenceId] = useState<string | null>(null);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
   const [selectedFormationIdx, setSelectedFormationIdx] = useState(0);
+  const [inspectedFormation, setInspectedFormation] = useState<MultiCandleFormation | null>(null);
   const [forecastExpanded, setForecastExpanded] = useState(false);
   const [formationsExpanded, setFormationsExpanded] = useState(false);
+  const [botOpen, setBotOpen] = useState(false);
+  const [botMessages, setBotMessages] = useState<AiBotChatMessage[]>([]);
+  const [botInput, setBotInput] = useState('');
+  const [botLoading, setBotLoading] = useState(false);
+  const [botError, setBotError] = useState<string | null>(null);
+  const [priceContextMenu, setPriceContextMenu] = useState<{
+    x: number;
+    y: number;
+    price: number;
+    draftPrice: string;
+  } | null>(null);
+  const [copiedPriceFlag, setCopiedPriceFlag] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [captureMode, setCaptureMode] = useState(false);
+  const [captureOptions, setCaptureOptions] = useState<ChartCaptureOptions>({
+    showSub1: true,
+    showSub2: true,
+    showGuideHeader: true,
+  });
+  const botScrollRef = useRef<HTMLDivElement | null>(null);
   const savedOverlaysRef = useRef<OverlayConfig | null>(null);
 
   const isCleanChart = useMemo(
-    () => Object.values(overlays).every((v) => !v),
+    () => (Object.keys(overlays) as (keyof OverlayConfig)[]).every((k) => overlays[k] === false),
     [overlays]
   );
 
-  const toggleCleanChart = () => {
-    if (isCleanChart) {
-      const restore = savedOverlaysRef.current;
-      if (restore && Object.values(restore).some(Boolean)) {
-        onUpdateOverlays(restore);
-      } else {
-        onUpdateOverlays({
-          ...overlays,
-          markers: true,
-          tradePlan: true,
-          supportResistance: true,
-          trendlines: true,
-          patternOverlay: true,
-        });
+  const activeLayerCount = useMemo(
+    () => (Object.keys(overlays) as (keyof OverlayConfig)[]).filter((k) => overlays[k]).length,
+    [overlays]
+  );
+
+  const isProView = useMemo(
+    () => activeLayerCount >= 8 || OVERLAY_PRESETS[4].keys.every((k) => overlays[k]),
+    [activeLayerCount, overlays]
+  );
+
+  const applyPreset = (preset: (typeof OVERLAY_PRESETS)[number]) => {
+    if (preset.label === 'Temiz') {
+      if (!isCleanChart || !subPanelsHiddenByClean) {
+        triggerCleanChart();
       }
-    } else {
+      return;
+    }
+    setSubPanelsHiddenByClean(false);
+    const next = { ...overlays };
+    (Object.keys(next) as (keyof OverlayConfig)[]).forEach((ok) => {
+      next[ok] = preset.keys.includes(ok);
+    });
+    onUpdateOverlays(next);
+  };
+
+  const triggerCleanChart = () => {
+    const PRE_CLEAN_KEY = 'nexus_qe_pre_clean_overlays_v1';
+    if (!isCleanChart) {
       savedOverlaysRef.current = { ...overlays };
-      const cleared = { ...overlays };
-      (Object.keys(cleared) as (keyof OverlayConfig)[]).forEach((k) => {
-        cleared[k] = false;
+      setHasUndoSnapshot(true);
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(PRE_CLEAN_KEY, JSON.stringify(overlays));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+      const cleanNext = { ...overlays };
+      (Object.keys(cleanNext) as (keyof OverlayConfig)[]).forEach((k) => {
+        cleanNext[k] = false;
       });
-      onUpdateOverlays(cleared);
+      setInspectedFormation(null);
+      setInspectedMarker(null);
+      onUpdateOverlays(cleanNext);
+    }
+    setSubPanelsHiddenByClean(true);
+  };
+
+  const handleUndoCleanChart = () => {
+    const PRE_CLEAN_KEY = 'nexus_qe_pre_clean_overlays_v1';
+    setSubPanelsHiddenByClean(false);
+    let restore: OverlayConfig | null = savedOverlaysRef.current;
+    if (!restore && typeof window !== 'undefined') {
+      try {
+        const raw = localStorage.getItem(PRE_CLEAN_KEY);
+        if (raw) restore = JSON.parse(raw) as OverlayConfig;
+      } catch {
+        restore = null;
+      }
+    }
+    const hasRestoreContent =
+      restore &&
+      (Object.keys(restore) as (keyof OverlayConfig)[]).some((k) => Boolean(restore?.[k]));
+    if (restore && hasRestoreContent) {
+      onUpdateOverlays({ ...overlays, ...restore });
+    } else if (isCleanChart) {
+      onUpdateOverlays({
+        ...overlays,
+        markers: true,
+        tradePlan: true,
+        supportResistance: true,
+        patternOverlay: true,
+      });
+    }
+  };
+
+  const toggleCleanChart = () => {
+    if (isCleanChart && subPanelsHiddenByClean) {
+      handleUndoCleanChart();
+    } else {
+      triggerCleanChart();
     }
   };
 
@@ -284,7 +763,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const fsSearchBoxRef = useRef<HTMLDivElement | null>(null);
   const overlayBoxRef = useRef<HTMLDivElement | null>(null);
   const fsOverlayBoxRef = useRef<HTMLDivElement | null>(null);
-  const barGuideBoxRef = useRef<HTMLDivElement | null>(null);
+  const katmanlarPanelRef = useRef<HTMLDivElement | null>(null);
+  const mainChartWrapperRef = useRef<HTMLDivElement | null>(null);
+  const priceMenuRef = useRef<HTMLDivElement | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const enteredNativeFsRef = useRef(false);
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const geoPrimitiveRef = useRef<NexusAutoGeoPrimitive | null>(null);
@@ -330,10 +813,25 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
   }, []);
 
-  // Reset inspected marker and landscape auto-dismiss appropriately
+  // Lock background page scroll while fullscreen or clean capture mode is active so background tabs never shift
+  useEffect(() => {
+    if (!isFullscreenLayout && !captureMode) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+    };
+  }, [isFullscreenLayout, captureMode]);
+
+  // Reset inspected marker/formation appropriately
   useEffect(() => {
     setInspectedMarker(null);
+    setInspectedFormation(null);
     setSelectedFormationIdx(0);
+    setPriceContextMenu(null);
   }, [symbol, timeframe]);
 
   useEffect(() => {
@@ -343,7 +841,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   }, [isLandscapeMobile, autoLandscapeDismissed]);
 
   useEffect(() => {
-    if (!searchOpen && !overlayMenuOpen && !barGuideOpen) return;
+    if (!searchOpen && !overlayMenuOpen && !priceContextMenu && !captureMode) return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target) return;
@@ -357,19 +855,22 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (
         overlayMenuOpen &&
         !overlayBoxRef.current?.contains(target) &&
-        !fsOverlayBoxRef.current?.contains(target)
+        !fsOverlayBoxRef.current?.contains(target) &&
+        !katmanlarPanelRef.current?.contains(target) &&
+        !mainChartWrapperRef.current?.contains(target)
       ) {
         setOverlayMenuOpen(false);
       }
-      if (barGuideOpen && !barGuideBoxRef.current?.contains(target)) {
-        setBarGuideOpen(false);
+      if (priceContextMenu && !priceMenuRef.current?.contains(target)) {
+        setPriceContextMenu(null);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setSearchOpen(false);
         setOverlayMenuOpen(false);
-        setBarGuideOpen(false);
+        setPriceContextMenu(null);
+        setCaptureMode(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -378,7 +879,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [searchOpen, overlayMenuOpen, barGuideOpen]);
+  }, [searchOpen, overlayMenuOpen, priceContextMenu, captureMode]);
 
   const toggleFullscreen = async () => {
     if (isFullscreenLayout) {
@@ -410,6 +911,35 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const getChartHeights = () => {
     const vw = viewport.width;
     const vh = viewport.height;
+    if (captureMode) {
+      const hasSub1 = captureOptions.showSub1;
+      const hasSub2 = Boolean(subPanel2) && captureOptions.showSub2;
+      const reserve =
+        (captureOptions.showGuideHeader ? 54 : 38) +
+        (hasSub1 ? 30 : 0) +
+        (hasSub2 ? 30 : 0) +
+        18;
+      const avail = Math.max(260, vh - reserve);
+      if (hasSub1 && hasSub2) {
+        return {
+          mainH: Math.max(190, Math.round(avail * 0.50)),
+          sub1H: Math.max(115, Math.round(avail * 0.25)),
+          sub2H: Math.max(115, Math.round(avail * 0.25)),
+        };
+      }
+      if (hasSub1 || hasSub2) {
+        return {
+          mainH: Math.max(220, Math.round(avail * 0.64)),
+          sub1H: hasSub1 ? Math.max(130, Math.round(avail * 0.36)) : 140,
+          sub2H: hasSub2 ? Math.max(130, Math.round(avail * 0.36)) : 140,
+        };
+      }
+      return {
+        mainH: Math.max(280, avail),
+        sub1H: 140,
+        sub2H: 140,
+      };
+    }
     if (isFullscreenLayout) {
       if (vh <= 560) {
         // Mobile / compact landscape: full-screen main chart with indicator chart cleanly visible underneath
@@ -427,6 +957,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         };
       }
       // Portrait mobile / Desktop fullscreen: main chart + indicator sub-chart directly underneath fit cleanly inside 100dvh
+      if (overlayMenuOpen && vw < 768) {
+        return {
+          mainH: Math.max(200, Math.round((vh - 104) * 0.42)),
+          sub1H: Math.max(130, Math.round((vh - 104) * 0.24)),
+          sub2H: Math.max(125, Math.round((vh - 104) * 0.20)),
+        };
+      }
       return {
         mainH: Math.max(290, Math.round((vh - 104) * (subPanel2 ? 0.50 : 0.60))),
         sub1H: Math.max(165, Math.round((vh - 104) * (subPanel2 ? 0.24 : 0.33))),
@@ -435,7 +972,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
     if (vw < 640) {
       return {
-        mainH: Math.min(370, Math.max(275, Math.round(vh * 0.43))),
+        mainH: Math.min(370, Math.max(255, Math.round(vh * (overlayMenuOpen ? 0.36 : 0.43)))),
         sub1H: 165,
         sub2H: 165,
       };
@@ -458,6 +995,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     isDark: theme === 'dark',
     focusedEvidenceId: null as string | null,
     selectedFormationId: null as string | null,
+    ichimokuSignals: [] as ChartSignalMarker[],
+    utNadarayaSignals: [] as ChartSignalMarker[],
   });
   latestPropsRef.current.assessment = assessment;
   latestPropsRef.current.timeframe = timeframe;
@@ -497,6 +1036,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     bbLower?: ISeriesApi<'Line'>;
     ichiA?: ISeriesApi<'Line'>;
     ichiB?: ISeriesApi<'Line'>;
+    ichiKijun?: ISeriesApi<'Line'>;
     vwap?: ISeriesApi<'Line'>;
     nqKfMid?: ISeriesApi<'Line'>;
     nqKfUpper90?: ISeriesApi<'Line'>;
@@ -513,6 +1053,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     nqCcDcHigh?: ISeriesApi<'Line'>;
     nqCcDcLow?: ISeriesApi<'Line'>;
     nqCcDcMid?: ISeriesApi<'Line'>;
+    utNwUpper?: ISeriesApi<'Line'>;
+    utNwMid?: ISeriesApi<'Line'>;
+    utNwLower?: ISeriesApi<'Line'>;
+    utNwStopBull?: ISeriesApi<'Line'>;
+    utNwStopBear?: ISeriesApi<'Line'>;
   }
 
   interface SubSeriesSet {
@@ -529,6 +1074,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const sub1SeriesRef = useRef<SubSeriesSet | null>(null);
   const sub2SeriesRef = useRef<SubSeriesSet | null>(null);
   const priceLinesRef = useRef<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>[]>([]);
+  const lastFullRenderRef = useRef<string>('');
+  const lastRenderedCandleTimeRef = useRef<number>(-Infinity);
+  const lastRenderedFirstTimeRef = useRef<number>(-Infinity);
+  const closedOverlayCacheRef = useRef<{ key: string; value: ReturnType<typeof buildChartOverlays> } | null>(null);
+  const closedGeoRef = useRef<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
 
   const filteredSymbols = useMemo(() => {
     const q = searchText.trim().toUpperCase();
@@ -559,102 +1109,218 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return out;
   }, [candles]);
 
-  // Compute chart indicator overlays cleanly
-  const computedOverlays = useMemo(() => {
-    if (safeCandles.length < 10) return null;
-    const arr = candlesToArrays(safeCandles);
-    const nw = calcNonRepaintingNW(
-      arr.high,
-      arr.low,
-      arr.close,
-      indicatorParams.nwBandwidth,
-      indicatorParams.nwMultiplier
-    );
-    const ema9 = calcEMA(arr.close, 9);
-    const ema21 = calcEMA(arr.close, 21);
-    const ema50 = calcEMA(arr.close, 50);
-    const ema200 = calcEMA(arr.close, 200);
-    const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
-    const ut = calcUTBot(arr.high, arr.low, arr.close, 1.45, 10, 2);
-    const hull = calcHullSuite(arr.close, 55);
-    const ssl = calcSSLHybrid(arr.high, arr.low, arr.close, 60);
-    const avwap = calcAnchoredSwingVWAP(arr.high, arr.low, arr.close, arr.volume, 140);
-    const kc = calcKeltner(arr.high, arr.low, arr.close, 20, 2.0);
-    const mcGinley = calcMcGinley(arr.close, 14);
-    const bb = calcBollinger(arr.close, 20, 2);
-    const ichi = calcIchimoku(arr.high, arr.low);
-    const vwap = calcVWAP(arr.high, arr.low, arr.close, arr.volume, 96);
-    const rsi = calcRSI(arr.close, 14);
-    const rsiSignal = calcEMA(rsi, 9);
-    const stoch = calcStochRSI(arr.close, 14, 14, 3, 3);
-    const macd = calcMACD(arr.close, 12, 26, 9);
-    const obv = calcOBV(arr.close, arr.volume);
-    const { delta: cvdDelta, cvd } = calcCVD(arr.volume, arr.takerBuy);
-    const cvdEma = calcEMA(cvd, 20);
-    const rvol = calcRVOL(arr.volume, 20);
-    const volSma20 = calcSMA(arr.volume, 20);
-    const invFisher = calcInverseFisherRSI(arr.close, 5, 9);
-    const connors = calcConnorsRSI(arr.close, 3, 2, 100);
-    const wt = calcWaveTrend(arr.high, arr.low, arr.close, 10, 21);
-    const sqz = calcSqueezeMomentum(arr.high, arr.low, arr.close, 20);
-    const smartFlow = computeSmartFlowOscillator(safeCandles, arr);
-    const quantumTrend = computeQuantumTrendOscillator(safeCandles, arr);
-    const marketRegimeSub = computeMarketRegimeSeries(safeCandles, arr);
-    const compositeReversal = computeCompositeReversalOscillator(safeCandles, arr);
-    const qqeMod = computeQQEMod(safeCandles, arr);
-    const stcSummary = computeSchaffTrendCycle(safeCandles, arr);
-    const nqSuite =
-      assessment?.nqSuite &&
-      !assessment.isPreview &&
-      assessment.nqSuite.kernelFusion.series.length === safeCandles.length
-        ? assessment.nqSuite
-        : computeNqSuite(safeCandles, derivatives, assessment?.regime ?? 'RANGE');
+  // Stabilized closed-bar candle array so heavy pattern/geometry detection never re-runs on intra-bar live ticks
+  const closedGeoCandles = useMemo(() => {
+    const n = safeCandles.length;
+    const last = n > 0 ? safeCandles[n - 1] : null;
+    const prev = n > 1 ? safeCandles[n - 2] : null;
+    const lastClosedTime = last?.isClosed ? last.time : (prev?.time ?? 0);
+    const key = `${n}|${safeCandles[0]?.time ?? 0}|${last?.time ?? 0}|${lastClosedTime}|${last?.isClosed ? 1 : 0}`;
+    if (closedGeoRef.current.key === key) {
+      return closedGeoRef.current.candles;
+    }
+    closedGeoRef.current = { key, candles: safeCandles };
+    return safeCandles;
+  }, [safeCandles]);
 
-    return {
-      arr,
-      nw,
-      ema9,
-      ema21,
-      ema50,
-      ema200,
-      st,
-      ut,
-      hull,
-      ssl,
-      avwap,
-      kc,
-      mcGinley,
-      bb,
-      ichi,
-      vwap,
-      rsi,
-      rsiSignal,
-      stoch,
-      macd,
-      obv,
-      cvdDelta,
-      cvd,
-      cvdEma,
-      rvol,
-      volSma20,
-      invFisher,
-      connors,
-      wt,
-      sqz,
-      smartFlow,
-      quantumTrend,
-      marketRegimeSub,
-      compositeReversal,
-      qqeMod,
-      stcSummary,
-      nqSuite,
-    };
-  }, [safeCandles, indicatorParams.nwBandwidth, indicatorParams.nwMultiplier, derivatives, assessment]);
+  // Compute chart indicator overlays lazily & cache across intra-bar ticks
+  const computedOverlays = useMemo(() => {
+    const n = safeCandles.length;
+    if (n < 10) return null;
+
+    const showOverlays = !isCleanChart;
+    const p1 = subPanel1;
+    const p2 = subPanel2;
+    const hasPanel = (p: SubPanelType) => p1 === p || p2 === p;
+
+    const needNw = showOverlays && overlays.nwEnvelope;
+    const needEmaAll = showOverlays && overlays.ema;
+    const needEma = needEmaAll || (showOverlays && overlays.utBot && (overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion));
+    const needSt = showOverlays && (overlays.supertrend || (overlays.utBot && (overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion)));
+    const needUt = showOverlays && overlays.utBot;
+    const needHull = showOverlays && overlays.hullSuite;
+    const needSsl = showOverlays && overlays.sslHybrid;
+    const needAvwap = showOverlays && overlays.avwap;
+    const needKc = showOverlays && overlays.keltner;
+    const needBb = showOverlays && overlays.bollinger;
+    const needIchi = showOverlays && (overlays.ichimoku || overlays.nqIchimokuFusion);
+    const needVwap = showOverlays && overlays.vwap;
+    const needUtNadaraya = showOverlays && overlays.utNadaraya;
+
+    const needRsi = hasPanel('RSI');
+    const needStoch = hasPanel('STOCHRSI') || hasPanel('BUB3');
+    const needMacd = hasPanel('MACD') || hasPanel('BUB3');
+    const needCvd = hasPanel('OBV_CVD') || hasPanel('NEXUS_POWER');
+    const needCvdEma = hasPanel('OBV_CVD');
+    const needVol = hasPanel('VOLUME') || (showOverlays && overlays.utBot && (overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion));
+    const needVolSma = hasPanel('VOLUME') || hasPanel('NEXUS_POWER');
+    const needInvFisher = hasPanel('NEXUS_POWER') || hasPanel('BUB3');
+    const needWt = hasPanel('WAVETREND') || hasPanel('NEXUS_POWER') || (showOverlays && overlays.markers);
+    const needSqz = hasPanel('SQUEEZE') || (showOverlays && overlays.utBot && (overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion));
+
+    const needNqSuite =
+      (showOverlays &&
+        (overlays.markers ||
+          overlays.nqKernelFusion ||
+          overlays.nqUtFusionX ||
+          overlays.nqVectorTrend ||
+          overlays.nqStructureAtlas ||
+          overlays.nqCompressionCorridor ||
+          overlays.nqIchimokuFusion)) ||
+      hasPanel('NQ_REVERSAL_MATRIX') ||
+      hasPanel('NQ_FLOW_PULSE') ||
+      hasPanel('NQ_MOMENTUM_VECTOR') ||
+      hasPanel('NQ_DIVERGENCE_GRAPH') ||
+      hasPanel('NQ_PRESSURE_RADAR') ||
+      hasPanel('NQ_IMPULSE_COMPRESSION') ||
+      hasPanel('NQ_PROBABILITY_COMPASS');
+
+    const needSubConfluence = Boolean((needNqSuite || needUtNadaraya) && (!assessment?.subPanelConfluence || assessment.isPreview));
+    const needSmartFlow = hasPanel('SMART_FLOW') || needSubConfluence;
+    const needQuantumTrend = hasPanel('QUANTUM_TREND') || needSubConfluence;
+    const needMarketRegime = hasPanel('MARKET_REGIME') || needSubConfluence;
+    const needCompositeReversal = hasPanel('COMPOSITE_REVERSAL') || (showOverlays && overlays.markers) || needSubConfluence;
+    const needQqeMod = hasPanel('QQE_MOD') || needSubConfluence;
+    const needStc = hasPanel('STC') || needSubConfluence;
+    const needClassicCombo =
+      hasPanel('RSI') ||
+      hasPanel('STOCHRSI') ||
+      hasPanel('MACD') ||
+      hasPanel('OBV_CVD') ||
+      hasPanel('WAVETREND') ||
+      hasPanel('SQUEEZE') ||
+      hasPanel('VOLUME') ||
+      hasPanel('MARKET_REGIME');
+
+    const macroScoreRaw = assessment?.macroImpact?.macroScore ?? macro?.intelligence?.macroScore ?? 50;
+    const lastCandle = safeCandles[n - 1];
+    const prevCandle = safeCandles[n - 2];
+    const lastClosedTime = lastCandle?.isClosed ? lastCandle.time : (prevCandle?.time ?? 0);
+
+    const activeMask =
+      (needNw ? 1 : 0) |
+      ((needEma ? 1 : 0) << 1) |
+      ((needEmaAll ? 1 : 0) << 2) |
+      ((needSt ? 1 : 0) << 3) |
+      ((needUt ? 1 : 0) << 4) |
+      ((needHull ? 1 : 0) << 5) |
+      ((needSsl ? 1 : 0) << 6) |
+      ((needAvwap ? 1 : 0) << 7) |
+      ((needKc ? 1 : 0) << 8) |
+      ((needBb ? 1 : 0) << 9) |
+      ((needIchi ? 1 : 0) << 10) |
+      ((needVwap ? 1 : 0) << 11) |
+      ((needRsi ? 1 : 0) << 12) |
+      ((needStoch ? 1 : 0) << 13) |
+      ((needMacd ? 1 : 0) << 14) |
+      ((needCvd ? 1 : 0) << 15) |
+      ((needCvdEma ? 1 : 0) << 16) |
+      ((needVol ? 1 : 0) << 17) |
+      ((needVolSma ? 1 : 0) << 18) |
+      ((needInvFisher ? 1 : 0) << 19) |
+      ((needWt ? 1 : 0) << 20) |
+      ((needSqz ? 1 : 0) << 21) |
+      ((needSmartFlow ? 1 : 0) << 22) |
+      ((needQuantumTrend ? 1 : 0) << 23) |
+      ((needMarketRegime ? 1 : 0) << 24) |
+      ((needCompositeReversal ? 1 : 0) << 25) |
+      ((needQqeMod ? 1 : 0) << 26) |
+      ((needStc ? 1 : 0) << 27) |
+      ((needNqSuite ? 1 : 0) << 28) |
+      ((needSubConfluence ? 1 : 0) << 29) |
+      ((needUtNadaraya ? 1 : 0) << 30);
+
+    const cacheKey = `${n}|${safeCandles[0]?.time ?? 0}|${lastCandle?.time ?? 0}|${lastClosedTime}|${lastCandle?.isClosed ? 1 : 0}|${indicatorParams.nwBandwidth}|${indicatorParams.nwMultiplier}|${Math.round(macroScoreRaw)}|${activeMask}|${needClassicCombo ? 1 : 0}|${assessment?.timestamp ?? 0}`;
+    if (closedOverlayCacheRef.current?.key === cacheKey) {
+      return closedOverlayCacheRef.current.value;
+    }
+
+    const result = buildChartOverlays(
+      safeCandles,
+      indicatorParams.nwBandwidth,
+      indicatorParams.nwMultiplier,
+      macroScoreRaw,
+      derivatives,
+      assessment,
+      macro,
+      {
+        needNw,
+        needEma,
+        needEmaAll,
+        needSt,
+        needUt,
+        needHull,
+        needSsl,
+        needAvwap,
+        needKc,
+        needBb,
+        needIchi,
+        needVwap,
+        needRsi,
+        needStoch,
+        needMacd,
+        needCvd,
+        needCvdEma,
+        needVol,
+        needVolSma,
+        needInvFisher,
+        needWt,
+        needSqz,
+        needSmartFlow,
+        needQuantumTrend,
+        needMarketRegime,
+        needCompositeReversal,
+        needQqeMod,
+        needStc,
+        needNqSuite,
+        needSubConfluence,
+        needClassicCombo,
+        needUtNadaraya,
+      }
+    );
+
+    closedOverlayCacheRef.current = { key: cacheKey, value: result };
+    return result;
+  }, [
+    safeCandles,
+    indicatorParams.nwBandwidth,
+    indicatorParams.nwMultiplier,
+    derivatives,
+    assessment,
+    macro,
+    isCleanChart,
+    overlays.nwEnvelope,
+    overlays.ema,
+    overlays.supertrend,
+    overlays.utBot,
+    overlays.hullSuite,
+    overlays.sslHybrid,
+    overlays.avwap,
+    overlays.keltner,
+    overlays.bollinger,
+    overlays.ichimoku,
+    overlays.nqIchimokuFusion,
+    overlays.utNadaraya,
+    overlays.vwap,
+    overlays.markers,
+    overlays.nqKernelFusion,
+    overlays.nqUtFusionX,
+    overlays.nqVectorTrend,
+    overlays.nqStructureAtlas,
+    overlays.nqCompressionCorridor,
+    subPanel1,
+    subPanel2,
+  ]);
 
   const autoGeometry = useMemo<AutoChartGeometry | null>(() => {
-    if (safeCandles.length < 35) return null;
-    return computeAutoChartGeometry(safeCandles, timeframe, assessment);
-  }, [safeCandles, timeframe, assessment]);
+    if (closedGeoCandles.length < 35) return null;
+    return computeAutoChartGeometry(
+      closedGeoCandles,
+      timeframe,
+      assessment,
+      computedOverlays?.subPanelConfluence ?? assessment?.subPanelConfluence ?? null
+    );
+  }, [closedGeoCandles, timeframe, assessment, computedOverlays?.subPanelConfluence]);
 
   const selectedFormationId = useMemo(() => {
     const list = autoGeometry?.formations;
@@ -663,9 +1329,125 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return list[safeIdx]?.id ?? null;
   }, [autoGeometry, selectedFormationIdx]);
 
+  const tfRankings = useMemo(
+    () =>
+      computeTimeframeRankings(
+        closedGeoCandles,
+        timeframe,
+        computedOverlays?.utNadarayaCombo ?? assessment?.utNadarayaCombo ?? null
+      ),
+    [closedGeoCandles, timeframe, computedOverlays?.utNadarayaCombo, assessment?.utNadarayaCombo]
+  );
+
+  const sortedSubPanelOptions = useMemo(() => {
+    return [...SUB_PANEL_OPTIONS]
+      .map((opt) => {
+        const meta = tfRankings.subPanelMap[opt.key];
+        return {
+          ...opt,
+          accuracyPct: meta?.accuracyPct ?? 65,
+          rank: meta?.rank ?? 99,
+          isTopForTf: meta?.isTopForTf ?? false,
+        };
+      })
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : b.accuracyPct - a.accuracyPct));
+  }, [tfRankings]);
+
+  const sortedOverlayOptions = useMemo(() => {
+    return [...OVERLAY_OPTIONS]
+      .map((opt) => {
+        const meta = tfRankings.overlayMap[opt.key];
+        return {
+          ...opt,
+          accuracyPct: meta?.accuracyPct ?? 65,
+          rank: meta?.rank ?? 99,
+          isTopForTf: meta?.isTopForTf ?? false,
+        };
+      })
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : b.accuracyPct - a.accuracyPct));
+  }, [tfRankings]);
+
   latestPropsRef.current.safeCandles = safeCandles;
   latestPropsRef.current.autoGeometry = autoGeometry;
   latestPropsRef.current.selectedFormationId = selectedFormationId;
+  latestPropsRef.current.ichimokuSignals = useMemo(() => {
+    const sigs = computedOverlays?.nqSuite?.ichimokuFusion?.signals;
+    if (!sigs || sigs.length === 0) return [];
+    return sigs.map((sig): ChartSignalMarker => {
+      const isBull = sig.kind === 'ENTRY_LONG' || sig.kind === 'EXIT_SHORT';
+      const isExit = sig.kind === 'EXIT_LONG' || sig.kind === 'EXIT_SHORT';
+      return {
+        barIndex: sig.barIndex,
+        time: sig.time,
+        direction: isBull ? 'AL' : 'SAT',
+        confidence: sig.confidence,
+        score: isBull ? sig.confidence : -sig.confidence,
+        isEarly: false,
+        isCandidate: false,
+        isCounterTrend: false,
+        label: sig.label,
+        position: isBull ? 'belowBar' : 'aboveBar',
+        reasons: [sig.reason],
+        plan: {
+          direction: isExit ? 'BEKLE' : isBull ? 'LONG' : 'SHORT',
+          entry: sig.price,
+          retestZoneLow: sig.price * 0.998,
+          retestZoneHigh: sig.price * 1.002,
+          stopLoss: sig.stopLoss,
+          tp1: sig.tp1,
+          tp2: sig.tp2,
+          tp3: sig.tp2,
+          riskReward: sig.riskReward,
+          estimatedDuration: timeframe,
+          invalidation: sig.reason,
+          positionSizeUsdt: 0,
+          positionQty: 0,
+          riskAmountUsdt: 0,
+        },
+      };
+    });
+  }, [computedOverlays?.nqSuite?.ichimokuFusion?.signals, timeframe]);
+  latestPropsRef.current.utNadarayaSignals = useMemo(() => {
+    const sigs = computedOverlays?.utNadarayaCombo?.signals;
+    if (!sigs || sigs.length === 0) return [];
+    return sigs.map((sig): ChartSignalMarker => {
+      const isBull = sig.direction === 'AL';
+      const isEarly =
+        sig.kind === 'NW_TOUCH_LOW' ||
+        sig.kind === 'NW_TOUCH_HIGH' ||
+        sig.kind === 'DIP_BUY' ||
+        sig.kind === 'TOP_SELL';
+      return {
+        barIndex: sig.barIndex,
+        time: sig.time,
+        direction: sig.direction,
+        confidence: sig.confidence,
+        score: isBull ? sig.confidence : -sig.confidence,
+        isEarly,
+        isCandidate: isEarly,
+        isCounterTrend: isEarly,
+        label: sig.label,
+        position: isBull ? 'belowBar' : 'aboveBar',
+        reasons: [sig.reason],
+        plan: {
+          direction: isBull ? 'LONG' : 'SHORT',
+          entry: sig.price,
+          retestZoneLow: sig.price * 0.998,
+          retestZoneHigh: sig.price * 1.002,
+          stopLoss: sig.stopLoss,
+          tp1: sig.tp1,
+          tp2: sig.tp2,
+          tp3: sig.tp2,
+          riskReward: sig.riskReward,
+          estimatedDuration: timeframe,
+          invalidation: sig.reason,
+          positionSizeUsdt: 0,
+          positionQty: 0,
+          riskAmountUsdt: 0,
+        },
+      };
+    });
+  }, [computedOverlays?.utNadarayaCombo?.signals, timeframe]);
 
   // Helper for shared chart options (mobile touch safe + identical rightPriceScale width for alignment)
   const buildChartOptions = (height: number, showTimeScale: boolean, width?: number) => ({
@@ -791,289 +1573,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     });
 
     const mainSeries: MainSeriesSet = { candle, volume };
-
-    if (overlays.nwEnvelope) {
-      mainSeries.nwUpper = mainChart.addLineSeries({
-        color: 'rgba(129, 140, 248, 0.32)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nwMid = mainChart.addLineSeries({
-        color: 'rgba(148, 163, 184, 0.18)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nwLower = mainChart.addLineSeries({
-        color: 'rgba(45, 212, 191, 0.32)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.ema) {
-      mainSeries.ema9 = mainChart.addLineSeries({ color: 'rgba(56, 189, 248, 0.50)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-      mainSeries.ema21 = mainChart.addLineSeries({ color: 'rgba(245, 158, 11, 0.50)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-      mainSeries.ema50 = mainChart.addLineSeries({ color: 'rgba(168, 85, 247, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-      mainSeries.ema200 = mainChart.addLineSeries({ color: 'rgba(99, 102, 241, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    }
-
-    if (overlays.supertrend) {
-      mainSeries.stBull = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.78)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.stBear = mainChart.addLineSeries({
-        color: 'rgba(245, 158, 11, 0.78)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.utBot) {
-      mainSeries.utBull = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.72)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.utBear = mainChart.addLineSeries({
-        color: 'rgba(244, 63, 94, 0.72)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.hullSuite) {
-      mainSeries.hullShull = mainChart.addLineSeries({
-        color: 'rgba(148, 163, 184, 0.42)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.hullBull = mainChart.addLineSeries({
-        color: '#10b981',
-        lineWidth: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.hullBear = mainChart.addLineSeries({
-        color: '#f43f5e',
-        lineWidth: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.sslHybrid) {
-      mainSeries.sslBaseline = mainChart.addLineSeries({
-        color: '#38bdf8',
-        lineWidth: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.sslUp = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.65)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.sslDown = mainChart.addLineSeries({
-        color: 'rgba(244, 63, 94, 0.65)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.avwap) {
-      mainSeries.avwapHigh = mainChart.addLineSeries({
-        color: 'rgba(244, 63, 94, 0.72)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.avwapLow = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.72)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.keltner) {
-      mainSeries.kcUpper = mainChart.addLineSeries({
-        color: 'rgba(14, 165, 233, 0.42)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.kcMid = mainChart.addLineSeries({
-        color: 'rgba(14, 165, 233, 0.25)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.kcLower = mainChart.addLineSeries({
-        color: 'rgba(14, 165, 233, 0.42)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.mcGinley = mainChart.addLineSeries({
-        color: '#a855f7',
-        lineWidth: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.bollinger) {
-      mainSeries.bbUpper = mainChart.addLineSeries({ color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-      mainSeries.bbLower = mainChart.addLineSeries({ color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    }
-
-    if (overlays.ichimoku) {
-      mainSeries.ichiA = mainChart.addLineSeries({ color: 'rgba(16, 185, 129, 0.22)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-      mainSeries.ichiB = mainChart.addLineSeries({ color: 'rgba(244, 63, 94, 0.22)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    }
-
-    if (overlays.vwap) {
-      mainSeries.vwap = mainChart.addLineSeries({ color: 'rgba(234, 179, 8, 0.55)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    }
-
-    if (overlays.nqKernelFusion) {
-      mainSeries.nqKfUpper97 = mainChart.addLineSeries({
-        color: 'rgba(244, 63, 94, 0.42)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqKfUpper90 = mainChart.addLineSeries({
-        color: 'rgba(245, 158, 11, 0.38)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqKfMid = mainChart.addLineSeries({
-        color: 'rgba(56, 189, 248, 0.72)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqKfLower90 = mainChart.addLineSeries({
-        color: 'rgba(45, 212, 191, 0.38)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqKfLower97 = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.42)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.nqUtFusionX) {
-      mainSeries.nqUtBull = mainChart.addLineSeries({
-        color: 'rgba(16, 185, 129, 0.75)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqUtBear = mainChart.addLineSeries({
-        color: 'rgba(244, 63, 94, 0.75)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqUtChand = mainChart.addLineSeries({
-        color: 'rgba(245, 158, 11, 0.42)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.nqVectorTrend) {
-      mainSeries.nqVtCorridorHi = mainChart.addLineSeries({
-        color: 'rgba(168, 85, 247, 0.34)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqVtAvwap = mainChart.addLineSeries({
-        color: 'rgba(168, 85, 247, 0.72)',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqVtCorridorLo = mainChart.addLineSeries({
-        color: 'rgba(168, 85, 247, 0.45)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.nqStructureAtlas) {
-      mainSeries.nqStAvwap = mainChart.addLineSeries({
-        color: 'rgba(56, 189, 248, 0.78)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
-    if (overlays.nqCompressionCorridor) {
-      mainSeries.nqCcDcHigh = mainChart.addLineSeries({
-        color: 'rgba(245, 158, 11, 0.65)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqCcDcMid = mainChart.addLineSeries({
-        color: 'rgba(148, 163, 184, 0.35)',
-        lineWidth: 1,
-        lineStyle: 3,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      mainSeries.nqCcDcLow = mainChart.addLineSeries({
-        color: 'rgba(245, 158, 11, 0.65)',
-        lineWidth: 1,
-        lineStyle: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-    }
-
     mainSeriesRef.current = mainSeries;
     priceLinesRef.current = [];
+    lastFullRenderRef.current = '';
 
     const createSubSeries = (chart: IChartApi, panelType: SubPanelType): SubSeriesSet => {
       if (panelType === 'STC') {
@@ -1350,6 +1852,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
 
       if (panelType === 'RSI') {
+        const bbUpper = chart.addLineSeries({
+          color: 'rgba(244,63,94,0.42)',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        const bbLower = chart.addLineSeries({
+          color: 'rgba(16,185,129,0.42)',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
         const s = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
         const sig = chart.addLineSeries({
           color: '#f59e0b',
@@ -1360,7 +1876,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         s.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
         s.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
         s.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: s, aux1: sig };
+        return { panelType, primary: s, aux1: sig, aux2: bbUpper, aux3: bbLower };
       }
 
       if (panelType === 'STOCHRSI') {
@@ -1429,8 +1945,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           priceLineVisible: false,
           lastValueVisible: true,
         });
-        bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.55)', lineWidth: 1, lineStyle: 2, title: 'CT 82', axisLabelVisible: false });
-        bottomLine.createPriceLine({ price: 65, color: 'rgba(148,163,184,0.35)', lineWidth: 1, lineStyle: 3, title: '65', axisLabelVisible: false });
+        bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.6)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 82', axisLabelVisible: false });
+        bottomLine.createPriceLine({ price: 65, color: 'rgba(56,189,248,0.45)', lineWidth: 1, lineStyle: 2, title: 'AL/SAT 65', axisLabelVisible: false });
         return { panelType, primary: bottomLine, aux1: topLine, hist: netHist };
       }
 
@@ -1440,21 +1956,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           lastValueVisible: false,
           priceScaleId: 'nq_fp_hist',
         });
-        deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.65, bottom: 0 } });
+        deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
         const imbLine = chart.addLineSeries({
-          color: '#f59e0b',
+          color: 'rgba(245,158,11,0.72)',
           lineWidth: 1,
           priceLineVisible: false,
           lastValueVisible: false,
         });
-        const cvdLine = chart.addLineSeries({
+        const flowLine = chart.addLineSeries({
           color: '#38bdf8',
           lineWidth: 2,
           priceLineVisible: false,
           lastValueVisible: true,
         });
-        cvdLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        return { panelType, primary: cvdLine, aux1: imbLine, hist: deltaHist };
+        flowLine.createPriceLine({ price: 55, color: 'rgba(244,63,94,0.48)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+        flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+        flowLine.createPriceLine({ price: -55, color: 'rgba(16,185,129,0.48)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+        return { panelType, primary: flowLine, aux1: imbLine, hist: deltaHist };
       }
 
       if (panelType === 'NQ_MOMENTUM_VECTOR') {
@@ -1465,14 +1983,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         });
         velHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
         const upBand = chart.addLineSeries({
-          color: 'rgba(244,63,94,0.50)',
+          color: 'rgba(244,63,94,0.55)',
           lineWidth: 1,
           lineStyle: 2,
           priceLineVisible: false,
           lastValueVisible: false,
         });
         const loBand = chart.addLineSeries({
-          color: 'rgba(16,185,129,0.50)',
+          color: 'rgba(16,185,129,0.55)',
           lineWidth: 1,
           lineStyle: 2,
           priceLineVisible: false,
@@ -1484,7 +2002,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
         mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+        mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
         return { panelType, primary: mLine, aux1: upBand, aux2: loBand, hist: velHist };
       }
 
@@ -1502,7 +2022,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
         mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+        mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
         return { panelType, primary: mLine, aux1: cvdNormLine };
       }
 
@@ -1549,7 +2071,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        compLine.createPriceLine({ price: 65, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+        compLine.createPriceLine({ price: 35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 3, title: 'AL', axisLabelVisible: false });
         compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+        compLine.createPriceLine({ price: -35, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 3, title: 'SAT', axisLabelVisible: false });
+        compLine.createPriceLine({ price: -65, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
         return { panelType, primary: compLine, aux1: volLine, hist: impHist };
       }
 
@@ -1567,6 +2093,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        winLine.createPriceLine({ price: 60, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 60%', axisLabelVisible: false });
         winLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.40)', lineWidth: 1, lineStyle: 2, title: '50%', axisLabelVisible: false });
         return { panelType, primary: winLine, aux1: tpLine };
       }
@@ -1590,11 +2117,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
     sub2SeriesRef.current = sub2Set;
 
+    let isDisposed = false;
+
     // Bidirectional Time Scale Sync with re-entry guard + Lazy History Fetch
     const charts: IChartApi[] = [mainChart, sub1Chart, ...(sub2Chart ? [sub2Chart] : [])];
     charts.forEach((sourceChart, idx) => {
       sourceChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-        if (!range || syncLockRef.current) return;
+        if (isDisposed || !range || syncLockRef.current) return;
         syncLockRef.current = true;
         try {
           charts.forEach((target, tIdx) => {
@@ -1626,7 +2155,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     primarySeriesList.forEach(({ chart }, idx) => {
       chart.subscribeCrosshairMove((param) => {
-        if (syncLockRef.current) return;
+        if (isDisposed || syncLockRef.current) return;
         syncLockRef.current = true;
         try {
           primarySeriesList.forEach((target, tIdx) => {
@@ -1647,36 +2176,65 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       });
     });
 
-    // Tap / Click marker inspection (timeframe-scaled distance tolerance)
+    // Tap / Click marker & PatternOverlay formation inspection
     mainChart.subscribeClick((param) => {
+      if (isDisposed) return;
       const currentAssessment = latestPropsRef.current.assessment;
       const currentTf = latestPropsRef.current.timeframe;
-      if (!param.time || !currentAssessment) return;
-      const clickTime = Number(param.time);
-      let nearest: ChartSignalMarker | null = null;
-      let minDist = Infinity;
-      for (const m of currentAssessment.markers) {
-        const d = Math.abs(m.time - clickTime);
-        if (d < minDist) {
-          minDist = d;
-          nearest = m;
+      const currentOverlays = latestPropsRef.current.overlays;
+      const currentGeo = latestPropsRef.current.autoGeometry;
+      const candidateMarkers: ChartSignalMarker[] = [
+        ...(currentAssessment?.markers ?? []),
+        ...(currentOverlays.utNadaraya ? latestPropsRef.current.utNadarayaSignals : []),
+        ...(currentOverlays.nqIchimokuFusion ? latestPropsRef.current.ichimokuSignals : []),
+      ];
+
+      if (param.time && candidateMarkers.length > 0) {
+        const clickTime = Number(param.time);
+        let nearest: ChartSignalMarker | null = null;
+        let minDist = Infinity;
+        for (const m of candidateMarkers) {
+          const d = Math.abs(m.time - clickTime);
+          if (d < minDist) {
+            minDist = d;
+            nearest = m;
+          }
+        }
+        const maxClickWindow = Math.max(3600, getIntervalSeconds(currentTf) * 2.5);
+        if (nearest && minDist <= maxClickWindow) {
+          setInspectedMarker(nearest);
+          return;
         }
       }
-      const maxClickWindow = Math.max(3600, getIntervalSeconds(currentTf) * 2.5);
-      if (nearest && minDist <= maxClickWindow) {
-        setInspectedMarker(nearest);
+
+      if (param.point && currentOverlays.patternOverlay && geoPrimitiveRef.current) {
+        const hit = geoPrimitiveRef.current.hitTestPattern(param.point.x, param.point.y);
+        if (hit) {
+          setInspectedFormation(hit);
+          const idx = currentGeo?.formations?.findIndex((f) => f.id === hit.id) ?? -1;
+          if (idx >= 0) setSelectedFormationIdx(idx);
+          setFormationsExpanded(true);
+          setFocusedEvidenceId('pattern');
+        } else {
+          setInspectedFormation(null);
+        }
       }
     });
 
     const handleResize = () => {
-      if (mainContainerRef.current && mainContainerRef.current.clientWidth > 0) {
-        mainChart.applyOptions({ width: mainContainerRef.current.clientWidth });
-      }
-      if (sub1ContainerRef.current && sub1ContainerRef.current.clientWidth > 0) {
-        sub1Chart.applyOptions({ width: sub1ContainerRef.current.clientWidth });
-      }
-      if (sub2Chart && sub2ContainerRef.current && sub2ContainerRef.current.clientWidth > 0) {
-        sub2Chart.applyOptions({ width: sub2ContainerRef.current.clientWidth });
+      if (isDisposed) return;
+      try {
+        if (mainContainerRef.current && mainContainerRef.current.clientWidth > 0) {
+          mainChart.applyOptions({ width: mainContainerRef.current.clientWidth });
+        }
+        if (sub1ContainerRef.current && sub1ContainerRef.current.clientWidth > 0) {
+          sub1Chart.applyOptions({ width: sub1ContainerRef.current.clientWidth });
+        }
+        if (sub2Chart && sub2ContainerRef.current && sub2ContainerRef.current.clientWidth > 0) {
+          sub2Chart.applyOptions({ width: sub2ContainerRef.current.clientWidth });
+        }
+      } catch {
+        // Ignore resize errors if charts were disposed
       }
     };
 
@@ -1689,7 +2247,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
 
     let axisTouchActive = false;
-    let isDisposed = false;
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
     const syncYZoomFlag = () => {
       if (isDisposed) return;
@@ -1701,15 +2258,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
     };
     const scheduleSyncYZoom = (delayMs: number) => {
+      if (isDisposed) return;
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(syncYZoomFlag, delayMs);
     };
     const onAxisPointerStart = (clientX: number, clientY: number, isTouch: boolean) => {
+      if (isDisposed) return;
       const rect = mainHostEl.getBoundingClientRect();
       if (clientX >= rect.right - 74 && clientY <= rect.bottom - 28) {
         axisTouchActive = true;
         if (isTouch) {
-          mainChart.applyOptions({ handleScroll: { vertTouchDrag: true } });
+          try {
+            mainChart.applyOptions({ handleScroll: { vertTouchDrag: true } });
+          } catch {
+            // Ignore if chart was disposed
+          }
         }
       }
     };
@@ -1724,7 +2287,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const onAxisPointerEnd = () => {
       if (axisTouchActive && !isDisposed) {
         axisTouchActive = false;
-        mainChart.applyOptions({ handleScroll: { vertTouchDrag: false } });
+        try {
+          mainChart.applyOptions({ handleScroll: { vertTouchDrag: false } });
+        } catch {
+          // Ignore if chart was disposed
+        }
         scheduleSyncYZoom(30);
       }
     };
@@ -1775,54 +2342,73 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       mainChartRef.current = null;
       sub1ChartRef.current = null;
       sub2ChartRef.current = null;
-      mainChart.remove();
-      sub1Chart.remove();
-      sub2Chart?.remove();
+      lastFullRenderRef.current = '';
+      lastRenderedCandleTimeRef.current = -Infinity;
+      lastRenderedFirstTimeRef.current = -Infinity;
+      try {
+        mainChart.remove();
+      } catch {
+        // ignore if already disposed
+      }
+      try {
+        sub1Chart.remove();
+      } catch {
+        // ignore if already disposed
+      }
+      try {
+        sub2Chart?.remove();
+      } catch {
+        // ignore if already disposed
+      }
+    };
+  }, [theme, subPanel1, subPanel2]);
+
+  // Dynamically update chart width & height on mobile rotation / fullscreen / docked Katmanlar toggle without resetting zoom
+  useEffect(() => {
+    const applyChartSizes = () => {
+      const { mainH, sub1H, sub2H } = getChartHeights();
+      try {
+        if (mainChartRef.current && mainContainerRef.current) {
+          mainChartRef.current.applyOptions({
+            width: mainContainerRef.current.clientWidth || viewport.width,
+            height: mainH,
+          });
+        }
+        if (sub1ChartRef.current && sub1ContainerRef.current) {
+          sub1ChartRef.current.applyOptions({
+            width: sub1ContainerRef.current.clientWidth || viewport.width,
+            height: sub1H,
+          });
+        }
+        if (sub2ChartRef.current && sub2ContainerRef.current) {
+          sub2ChartRef.current.applyOptions({
+            width: sub2ContainerRef.current.clientWidth || viewport.width,
+            height: sub2H,
+          });
+        }
+      } catch {
+        // ignore if chart was disposed
+      }
+    };
+    applyChartSizes();
+    const rafId = requestAnimationFrame(applyChartSizes);
+    const settleTimer = setTimeout(applyChartSizes, 120);
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(settleTimer);
     };
   }, [
-    theme,
-    subPanel1,
+    viewport.width,
+    viewport.height,
+    isFullscreenLayout,
+    landscapeSplitMode,
+    overlayMenuOpen,
     subPanel2,
-    overlays.nwEnvelope,
-    overlays.ema,
-    overlays.supertrend,
-    overlays.utBot,
-    overlays.hullSuite,
-    overlays.sslHybrid,
-    overlays.avwap,
-    overlays.keltner,
-    overlays.bollinger,
-    overlays.ichimoku,
-    overlays.vwap,
-    overlays.nqKernelFusion,
-    overlays.nqUtFusionX,
-    overlays.nqVectorTrend,
-    overlays.nqStructureAtlas,
-    overlays.nqCompressionCorridor,
+    captureMode,
+    captureOptions.showSub1,
+    captureOptions.showSub2,
+    captureOptions.showGuideHeader,
   ]);
-
-  // Dynamically update chart width & height on mobile rotation / fullscreen toggle without resetting zoom
-  useEffect(() => {
-    const { mainH, sub1H, sub2H } = getChartHeights();
-    if (mainChartRef.current && mainContainerRef.current) {
-      mainChartRef.current.applyOptions({
-        width: mainContainerRef.current.clientWidth || viewport.width,
-        height: mainH,
-      });
-    }
-    if (sub1ChartRef.current && sub1ContainerRef.current) {
-      sub1ChartRef.current.applyOptions({
-        width: sub1ContainerRef.current.clientWidth || viewport.width,
-        height: sub1H,
-      });
-    }
-    if (sub2ChartRef.current && sub2ContainerRef.current) {
-      sub2ChartRef.current.applyOptions({
-        width: sub2ContainerRef.current.clientWidth || viewport.width,
-        height: sub2H,
-      });
-    }
-  }, [viewport.width, viewport.height, isFullscreenLayout, landscapeSplitMode, subPanel2]);
 
   // Effect 2: Sync candle, overlay, indicator, marker, and price-line data in-place without recreating charts
   useEffect(() => {
@@ -1839,210 +2425,510 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     historyRequestedRef.current = false;
 
+    const n = safeCandles.length;
+    const lastC = safeCandles[n - 1];
+    const prevC = n > 1 ? safeCandles[n - 2] : null;
+    const lastClosedT = lastC?.isClosed ? lastC.time : (prevC?.time ?? 0);
+    const activeAlertsForSym = priceAlerts.filter((a) => a.symbol === symbol && a.active);
+    const alertsSig = activeAlertsForSym.map((a) => `${a.id}:${a.targetPrice}:${a.condition}`).join(',');
+    const overlaySig = [
+      overlays.nwEnvelope ? 1 : 0,
+      overlays.ema ? 1 : 0,
+      overlays.supertrend ? 1 : 0,
+      overlays.utBot ? 1 : 0,
+      overlays.hullSuite ? 1 : 0,
+      overlays.sslHybrid ? 1 : 0,
+      overlays.avwap ? 1 : 0,
+      overlays.keltner ? 1 : 0,
+      overlays.bollinger ? 1 : 0,
+      overlays.ichimoku ? 1 : 0,
+      overlays.nqIchimokuFusion ? 1 : 0,
+      overlays.utNadaraya ? 1 : 0,
+      overlays.vwap ? 1 : 0,
+      overlays.nqKernelFusion ? 1 : 0,
+      overlays.nqUtFusionX ? 1 : 0,
+      overlays.nqVectorTrend ? 1 : 0,
+      overlays.nqStructureAtlas ? 1 : 0,
+      overlays.nqCompressionCorridor ? 1 : 0,
+      overlays.volumeProfile ? 1 : 0,
+      overlays.supportResistance ? 1 : 0,
+      overlays.tradePlan ? 1 : 0,
+      overlays.obFvg ? 1 : 0,
+      overlays.markers ? 1 : 0,
+    ].join('');
+    const renderStructKey = `${symbol}|${timeframe}|${theme}|${subPanel1}|${subPanel2 ?? ''}|${isCleanChart ? 1 : 0}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.isClosed ? 1 : 0}|${overlaySig}|${assessment?.timestamp ?? 0}|${alertsSig}`;
+
+    // O(1) live intra-bar tick fast path: update ONLY the active candle + volume bar instead of resetting 1000+ bars & markers
+    if (
+      lastFullRenderRef.current === renderStructKey &&
+      lastC &&
+      Number.isFinite(lastC.time) &&
+      lastC.time === lastRenderedCandleTimeRef.current &&
+      safeCandles[0]?.time === lastRenderedFirstTimeRef.current
+    ) {
+      try {
+        const stopVal = computedOverlays.ut.stop[n - 1];
+        const useUtColor =
+          !isCleanChart &&
+          overlays.utBot &&
+          computedOverlays.ut.stop.length === n &&
+          Number.isFinite(stopVal);
+        const isUtBull = useUtColor && lastC.close > stopVal;
+        mainSeries.candle.update(
+          useUtColor
+            ? {
+                time: lastC.time as Time,
+                open: lastC.open,
+                high: lastC.high,
+                low: lastC.low,
+                close: lastC.close,
+                color: isUtBull ? '#10b981' : '#f43f5e',
+                borderColor: isUtBull ? '#10b981' : '#f43f5e',
+                wickColor: isUtBull ? '#34d399' : '#fb7185',
+              }
+            : {
+                time: lastC.time as Time,
+                open: lastC.open,
+                high: lastC.high,
+                low: lastC.low,
+                close: lastC.close,
+              }
+        );
+        if (!isCleanChart) {
+          mainSeries.volume.update({
+            time: lastC.time as Time,
+            value: Number.isFinite(lastC.volume) ? lastC.volume : 0,
+            color: lastC.close >= lastC.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
+          });
+        }
+        return;
+      } catch {
+        // Fallback cleanly to full setData re-sync below
+        lastFullRenderRef.current = '';
+        lastRenderedCandleTimeRef.current = -Infinity;
+        lastRenderedFirstTimeRef.current = -Infinity;
+      }
+    }
+
+    const sanitizeLineData = (
+      items: Array<{ time: Time; value?: number }>
+    ): Array<{ time: Time; value?: number }> => {
+      const out: Array<{ time: Time; value?: number }> = [];
+      let prevT = -Infinity;
+      for (const item of items) {
+        const t = Number(item.time);
+        if (!Number.isFinite(t)) continue;
+        const clean =
+          item.value !== undefined && Number.isFinite(item.value)
+            ? { time: item.time, value: item.value }
+            : { time: item.time };
+        if (t > prevT) {
+          out.push(clean);
+          prevT = t;
+        } else if (t === prevT && out.length > 0) {
+          out[out.length - 1] = clean;
+        }
+      }
+      return out;
+    };
+
+    const sanitizeHistData = (
+      items: Array<{ time: Time; value: number; color?: string }>
+    ): Array<{ time: Time; value: number; color?: string }> => {
+      const out: Array<{ time: Time; value: number; color?: string }> = [];
+      let prevT = -Infinity;
+      for (const item of items) {
+        const t = Number(item.time);
+        if (!Number.isFinite(t)) continue;
+        const clean = {
+          time: item.time,
+          value: Number.isFinite(item.value) ? item.value : 0,
+          ...(item.color ? { color: item.color } : {}),
+        };
+        if (t > prevT) {
+          out.push(clean);
+          prevT = t;
+        } else if (t === prevT && out.length > 0) {
+          out[out.length - 1] = clean;
+        }
+      }
+      return out;
+    };
+
+    const sanitizeMarkers = (markers: SeriesMarker<Time>[]): SeriesMarker<Time>[] =>
+      markers
+        .filter((m) => Number.isFinite(Number(m.time)))
+        .sort((a, b) => Number(a.time) - Number(b.time));
+
     const toLineData = (arr: Float64Array) =>
       safeCandles.map((c, i) =>
         Number.isFinite(arr[i]) ? { time: c.time as Time, value: arr[i] } : { time: c.time as Time }
       );
 
-    mainSeries.candle.setData(
-      safeCandles.map((c, idx) => {
-        if (overlays.utBot) {
-          const isUtBull = c.close > computedOverlays.ut.stop[idx];
+    const ensureLine = (
+      key: keyof MainSeriesSet,
+      opts: Parameters<IChartApi['addLineSeries']>[0]
+    ): ISeriesApi<'Line'> => {
+      const existing = mainSeries[key] as ISeriesApi<'Line'> | undefined;
+      if (existing) return existing;
+      const created = mainChart.addLineSeries(opts);
+      (mainSeries as unknown as Record<string, unknown>)[key as string] = created;
+      return created;
+    };
+
+    const setLineVisible = (key: keyof MainSeriesSet, visible: boolean) => {
+      const existing = mainSeries[key] as ISeriesApi<'Line'> | undefined;
+      if (existing) existing.applyOptions({ visible });
+    };
+
+    const showOv = !isCleanChart;
+
+    try {
+      mainSeries.candle.setData(
+        safeCandles.map((c, idx) => {
+          if (showOv && overlays.utBot && computedOverlays.ut.stop.length === n) {
+            const stopVal = computedOverlays.ut.stop[idx];
+            if (Number.isFinite(stopVal)) {
+              const isUtBull = c.close > stopVal;
+              return {
+                time: c.time as Time,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                color: isUtBull ? '#10b981' : '#f43f5e',
+                borderColor: isUtBull ? '#10b981' : '#f43f5e',
+                wickColor: isUtBull ? '#34d399' : '#fb7185',
+              };
+            }
+          }
           return {
             time: c.time as Time,
             open: c.open,
             high: c.high,
             low: c.low,
             close: c.close,
-            color: isUtBull ? '#10b981' : '#f43f5e',
-            borderColor: isUtBull ? '#10b981' : '#f43f5e',
-            wickColor: isUtBull ? '#34d399' : '#fb7185',
           };
+        })
+      );
+
+      mainSeries.volume.applyOptions({ visible: showOv });
+      mainSeries.volume.setData(
+        showOv
+          ? sanitizeHistData(
+              safeCandles.map((c) => ({
+                time: c.time as Time,
+                value: Number.isFinite(c.volume) ? c.volume : 0,
+                color: c.close >= c.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
+              }))
+            )
+          : []
+      );
+
+      if (showOv && overlays.nwEnvelope) {
+        const u = ensureLine('nwUpper', { color: 'rgba(129, 140, 248, 0.32)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const m = ensureLine('nwMid', { color: 'rgba(148, 163, 184, 0.18)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        const l = ensureLine('nwLower', { color: 'rgba(45, 212, 191, 0.32)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        u.applyOptions({ visible: true }); m.applyOptions({ visible: true }); l.applyOptions({ visible: true });
+        u.setData(toLineData(computedOverlays.nw.upper));
+        m.setData(toLineData(computedOverlays.nw.mid));
+        l.setData(toLineData(computedOverlays.nw.lower));
+      } else {
+        setLineVisible('nwUpper', false); setLineVisible('nwMid', false); setLineVisible('nwLower', false);
+      }
+
+      if (showOv && overlays.utNadaraya && computedOverlays.utNadarayaCombo?.series.length) {
+        const utNwSeries = computedOverlays.utNadarayaCombo.series;
+        if (!overlays.nwEnvelope) {
+          const nu = ensureLine('utNwUpper', { color: 'rgba(20, 184, 166, 0.84)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+          const nl = ensureLine('utNwLower', { color: 'rgba(244, 63, 94, 0.84)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+          nu.applyOptions({ visible: true, color: 'rgba(20, 184, 166, 0.84)', lineStyle: 2, lineWidth: 1 });
+          nl.applyOptions({ visible: true, color: 'rgba(244, 63, 94, 0.84)', lineStyle: 2, lineWidth: 1 });
+          nu.setData(sanitizeLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwUpper }))));
+          nl.setData(sanitizeLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwLower }))));
+        } else {
+          setLineVisible('utNwUpper', false);
+          setLineVisible('utNwLower', false);
         }
-        return {
-          time: c.time as Time,
-          open: c.open,
-          high: c.high,
-          low: c.low,
-          close: c.close,
-        };
-      })
-    );
+        setLineVisible('utNwMid', false);
+        setLineVisible('utNwStopBull', false);
+        setLineVisible('utNwStopBear', false);
+      } else {
+        setLineVisible('utNwUpper', false);
+        setLineVisible('utNwMid', false);
+        setLineVisible('utNwLower', false);
+        setLineVisible('utNwStopBull', false);
+        setLineVisible('utNwStopBear', false);
+      }
 
-    mainSeries.volume.setData(
-      safeCandles.map((c) => ({
-        time: c.time as Time,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
-      }))
-    );
+      if (showOv && overlays.ema) {
+        const e9 = ensureLine('ema9', { color: 'rgba(56, 189, 248, 0.50)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const e21 = ensureLine('ema21', { color: 'rgba(245, 158, 11, 0.50)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const e50 = ensureLine('ema50', { color: 'rgba(168, 85, 247, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const e200 = ensureLine('ema200', { color: 'rgba(99, 102, 241, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        e9.applyOptions({ visible: true }); e21.applyOptions({ visible: true }); e50.applyOptions({ visible: true }); e200.applyOptions({ visible: true });
+        e9.setData(toLineData(computedOverlays.ema9));
+        e21.setData(toLineData(computedOverlays.ema21));
+        e50.setData(toLineData(computedOverlays.ema50));
+        e200.setData(toLineData(computedOverlays.ema200));
+      } else {
+        setLineVisible('ema9', false); setLineVisible('ema21', false); setLineVisible('ema50', false); setLineVisible('ema200', false);
+      }
 
-    if (overlays.nwEnvelope && mainSeries.nwUpper && mainSeries.nwMid && mainSeries.nwLower) {
-      mainSeries.nwUpper.setData(toLineData(computedOverlays.nw.upper));
-      mainSeries.nwMid.setData(toLineData(computedOverlays.nw.mid));
-      mainSeries.nwLower.setData(toLineData(computedOverlays.nw.lower));
-    }
+      if (showOv && overlays.supertrend) {
+        const sb = ensureLine('stBull', { color: 'rgba(16, 185, 129, 0.78)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const sr = ensureLine('stBear', { color: 'rgba(245, 158, 11, 0.78)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        sb.applyOptions({ visible: true }); sr.applyOptions({ visible: true });
+        sb.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.st.direction[i] === 1 && Number.isFinite(computedOverlays.st.line[i])
+                ? { time: c.time as Time, value: computedOverlays.st.line[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+        sr.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.st.direction[i] === -1 && Number.isFinite(computedOverlays.st.line[i])
+                ? { time: c.time as Time, value: computedOverlays.st.line[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+      } else {
+        setLineVisible('stBull', false); setLineVisible('stBear', false);
+      }
 
-    if (overlays.ema && mainSeries.ema9 && mainSeries.ema21 && mainSeries.ema50 && mainSeries.ema200) {
-      mainSeries.ema9.setData(toLineData(computedOverlays.ema9));
-      mainSeries.ema21.setData(toLineData(computedOverlays.ema21));
-      mainSeries.ema50.setData(toLineData(computedOverlays.ema50));
-      mainSeries.ema200.setData(toLineData(computedOverlays.ema200));
-    }
+      if (showOv && overlays.utBot) {
+        const ub = ensureLine('utBull', { color: 'rgba(16, 185, 129, 0.72)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        const ur = ensureLine('utBear', { color: 'rgba(244, 63, 94, 0.72)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        ub.applyOptions({ visible: true }); ur.applyOptions({ visible: true });
+        ub.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.ut.direction[i] === 1 && Number.isFinite(computedOverlays.ut.stop[i])
+                ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+        ur.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.ut.direction[i] === -1 && Number.isFinite(computedOverlays.ut.stop[i])
+                ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+      } else {
+        setLineVisible('utBull', false); setLineVisible('utBear', false);
+      }
 
-    if (overlays.supertrend && mainSeries.stBull && mainSeries.stBear) {
-      mainSeries.stBull.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.st.direction[i] === 1 && Number.isFinite(computedOverlays.st.line[i])
-            ? { time: c.time as Time, value: computedOverlays.st.line[i] }
-            : { time: c.time as Time }
-        )
-      );
-      mainSeries.stBear.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.st.direction[i] === -1 && Number.isFinite(computedOverlays.st.line[i])
-            ? { time: c.time as Time, value: computedOverlays.st.line[i] }
-            : { time: c.time as Time }
-        )
-      );
-    }
+      if (showOv && overlays.hullSuite) {
+        const hs = ensureLine('hullShull', { color: 'rgba(148, 163, 184, 0.42)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const hb = ensureLine('hullBull', { color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+        const hr = ensureLine('hullBear', { color: '#f43f5e', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+        hs.applyOptions({ visible: true }); hb.applyOptions({ visible: true }); hr.applyOptions({ visible: true });
+        hs.setData(toLineData(computedOverlays.hull.shull));
+        hb.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.hull.trend[i] === 1 && Number.isFinite(computedOverlays.hull.mhull[i])
+                ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+        hr.setData(
+          sanitizeLineData(
+            safeCandles.map((c, i) =>
+              computedOverlays.hull.trend[i] === -1 && Number.isFinite(computedOverlays.hull.mhull[i])
+                ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
+                : { time: c.time as Time }
+            )
+          )
+        );
+      } else {
+        setLineVisible('hullShull', false); setLineVisible('hullBull', false); setLineVisible('hullBear', false);
+      }
 
-    if (overlays.utBot && mainSeries.utBull && mainSeries.utBear) {
-      mainSeries.utBull.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.ut.direction[i] === 1 && Number.isFinite(computedOverlays.ut.stop[i])
-            ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
-            : { time: c.time as Time }
-        )
-      );
-      mainSeries.utBear.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.ut.direction[i] === -1 && Number.isFinite(computedOverlays.ut.stop[i])
-            ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
-            : { time: c.time as Time }
-        )
-      );
-    }
+      if (showOv && overlays.sslHybrid) {
+        const sBase = ensureLine('sslBaseline', { color: '#38bdf8', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+        const sUp = ensureLine('sslUp', { color: 'rgba(16, 185, 129, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const sDn = ensureLine('sslDown', { color: 'rgba(244, 63, 94, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        sBase.applyOptions({ visible: true }); sUp.applyOptions({ visible: true }); sDn.applyOptions({ visible: true });
+        sBase.setData(toLineData(computedOverlays.ssl.baseline));
+        sUp.setData(toLineData(computedOverlays.ssl.sslUp));
+        sDn.setData(toLineData(computedOverlays.ssl.sslDown));
+      } else {
+        setLineVisible('sslBaseline', false); setLineVisible('sslUp', false); setLineVisible('sslDown', false);
+      }
 
-    if (overlays.hullSuite && mainSeries.hullBull && mainSeries.hullBear && mainSeries.hullShull) {
-      mainSeries.hullShull.setData(toLineData(computedOverlays.hull.shull));
-      mainSeries.hullBull.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.hull.trend[i] === 1 && Number.isFinite(computedOverlays.hull.mhull[i])
-            ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
-            : { time: c.time as Time }
-        )
-      );
-      mainSeries.hullBear.setData(
-        safeCandles.map((c, i) =>
-          computedOverlays.hull.trend[i] === -1 && Number.isFinite(computedOverlays.hull.mhull[i])
-            ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
-            : { time: c.time as Time }
-        )
-      );
-    }
+      if (showOv && overlays.avwap) {
+        const ah = ensureLine('avwapHigh', { color: 'rgba(244, 63, 94, 0.72)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const al = ensureLine('avwapLow', { color: 'rgba(16, 185, 129, 0.72)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        ah.applyOptions({ visible: true }); al.applyOptions({ visible: true });
+        ah.setData(toLineData(computedOverlays.avwap.avwapHigh));
+        al.setData(toLineData(computedOverlays.avwap.avwapLow));
+      } else {
+        setLineVisible('avwapHigh', false); setLineVisible('avwapLow', false);
+      }
 
-    if (overlays.sslHybrid && mainSeries.sslBaseline && mainSeries.sslUp && mainSeries.sslDown) {
-      mainSeries.sslBaseline.setData(toLineData(computedOverlays.ssl.baseline));
-      mainSeries.sslUp.setData(toLineData(computedOverlays.ssl.sslUp));
-      mainSeries.sslDown.setData(toLineData(computedOverlays.ssl.sslDown));
-    }
+      if (showOv && overlays.keltner) {
+        const ku = ensureLine('kcUpper', { color: 'rgba(14, 165, 233, 0.42)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const km = ensureLine('kcMid', { color: 'rgba(14, 165, 233, 0.25)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        const kl = ensureLine('kcLower', { color: 'rgba(14, 165, 233, 0.42)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const mg = ensureLine('mcGinley', { color: '#a855f7', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+        ku.applyOptions({ visible: true }); km.applyOptions({ visible: true }); kl.applyOptions({ visible: true }); mg.applyOptions({ visible: true });
+        ku.setData(toLineData(computedOverlays.kc.upper));
+        km.setData(toLineData(computedOverlays.kc.mid));
+        kl.setData(toLineData(computedOverlays.kc.lower));
+        mg.setData(toLineData(computedOverlays.mcGinley));
+      } else {
+        setLineVisible('kcUpper', false); setLineVisible('kcMid', false); setLineVisible('kcLower', false); setLineVisible('mcGinley', false);
+      }
 
-    if (overlays.avwap && mainSeries.avwapHigh && mainSeries.avwapLow) {
-      mainSeries.avwapHigh.setData(toLineData(computedOverlays.avwap.avwapHigh));
-      mainSeries.avwapLow.setData(toLineData(computedOverlays.avwap.avwapLow));
-    }
+      if (showOv && overlays.bollinger) {
+        const bu = ensureLine('bbUpper', { color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const bl = ensureLine('bbLower', { color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        bu.applyOptions({ visible: true }); bl.applyOptions({ visible: true });
+        bu.setData(toLineData(computedOverlays.bb.upper));
+        bl.setData(toLineData(computedOverlays.bb.lower));
+      } else {
+        setLineVisible('bbUpper', false); setLineVisible('bbLower', false);
+      }
 
-    if (overlays.keltner && mainSeries.kcUpper && mainSeries.kcMid && mainSeries.kcLower && mainSeries.mcGinley) {
-      mainSeries.kcUpper.setData(toLineData(computedOverlays.kc.upper));
-      mainSeries.kcMid.setData(toLineData(computedOverlays.kc.mid));
-      mainSeries.kcLower.setData(toLineData(computedOverlays.kc.lower));
-      mainSeries.mcGinley.setData(toLineData(computedOverlays.mcGinley));
-    }
+      if (showOv && (overlays.ichimoku || overlays.nqIchimokuFusion)) {
+        const ia = ensureLine('ichiA', { color: 'rgba(16, 185, 129, 0.28)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const ib = ensureLine('ichiB', { color: 'rgba(244, 63, 94, 0.28)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        ia.applyOptions({ visible: true }); ib.applyOptions({ visible: true });
+        ia.setData(toLineData(computedOverlays.ichi.spanA));
+        ib.setData(toLineData(computedOverlays.ichi.spanB));
+      } else {
+        setLineVisible('ichiA', false); setLineVisible('ichiB', false);
+      }
 
-    if (overlays.bollinger && mainSeries.bbUpper && mainSeries.bbLower) {
-      mainSeries.bbUpper.setData(toLineData(computedOverlays.bb.upper));
-      mainSeries.bbLower.setData(toLineData(computedOverlays.bb.lower));
-    }
+      if (showOv && overlays.nqIchimokuFusion) {
+        const ik = ensureLine('ichiKijun', { color: 'rgba(56, 189, 248, 0.62)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        ik.applyOptions({ visible: true });
+        ik.setData(
+          sanitizeLineData(
+            computedOverlays.nqSuite.ichimokuFusion?.series.map((p) => ({
+              time: p.time as Time,
+              value: p.kijun,
+            })) ?? []
+          )
+        );
+      } else {
+        setLineVisible('ichiKijun', false);
+      }
 
-    if (overlays.ichimoku && mainSeries.ichiA && mainSeries.ichiB) {
-      mainSeries.ichiA.setData(toLineData(computedOverlays.ichi.spanA));
-      mainSeries.ichiB.setData(toLineData(computedOverlays.ichi.spanB));
-    }
+      if (showOv && overlays.vwap) {
+        const vw = ensureLine('vwap', { color: 'rgba(234, 179, 8, 0.55)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        vw.applyOptions({ visible: true });
+        vw.setData(toLineData(computedOverlays.vwap));
+      } else {
+        setLineVisible('vwap', false);
+      }
 
-    if (overlays.vwap && mainSeries.vwap) {
-      mainSeries.vwap.setData(toLineData(computedOverlays.vwap));
-    }
+      const nqSuite = computedOverlays.nqSuite;
+      if (showOv && overlays.nqKernelFusion) {
+        const ku97 = ensureLine('nqKfUpper97', { color: 'rgba(244, 63, 94, 0.42)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        const ku90 = ensureLine('nqKfUpper90', { color: 'rgba(245, 158, 11, 0.38)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const km = ensureLine('nqKfMid', { color: 'rgba(56, 189, 248, 0.72)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const kl90 = ensureLine('nqKfLower90', { color: 'rgba(45, 212, 191, 0.38)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const kl97 = ensureLine('nqKfLower97', { color: 'rgba(16, 185, 129, 0.42)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        ku97.applyOptions({ visible: true }); ku90.applyOptions({ visible: true }); km.applyOptions({ visible: true }); kl90.applyOptions({ visible: true }); kl97.applyOptions({ visible: true });
+        const kf = nqSuite.kernelFusion.series;
+        km.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.base }))));
+        ku90.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper90 }))));
+        kl90.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower90 }))));
+        ku97.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper97 }))));
+        kl97.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower97 }))));
+      } else {
+        setLineVisible('nqKfUpper97', false); setLineVisible('nqKfUpper90', false); setLineVisible('nqKfMid', false); setLineVisible('nqKfLower90', false); setLineVisible('nqKfLower97', false);
+      }
 
-    const nqSuite = computedOverlays.nqSuite;
-    if (
-      overlays.nqKernelFusion &&
-      mainSeries.nqKfMid &&
-      mainSeries.nqKfUpper90 &&
-      mainSeries.nqKfLower90 &&
-      mainSeries.nqKfUpper97 &&
-      mainSeries.nqKfLower97
-    ) {
-      const kf = nqSuite.kernelFusion.series;
-      mainSeries.nqKfMid.setData(kf.map((p) => ({ time: p.time as Time, value: p.base })));
-      mainSeries.nqKfUpper90.setData(kf.map((p) => ({ time: p.time as Time, value: p.upper90 })));
-      mainSeries.nqKfLower90.setData(kf.map((p) => ({ time: p.time as Time, value: p.lower90 })));
-      mainSeries.nqKfUpper97.setData(kf.map((p) => ({ time: p.time as Time, value: p.upper97 })));
-      mainSeries.nqKfLower97.setData(kf.map((p) => ({ time: p.time as Time, value: p.lower97 })));
-    }
+      if (showOv && overlays.nqUtFusionX) {
+        const nub = ensureLine('nqUtBull', { color: 'rgba(16, 185, 129, 0.75)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const nur = ensureLine('nqUtBear', { color: 'rgba(244, 63, 94, 0.75)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const nuc = ensureLine('nqUtChand', { color: 'rgba(245, 158, 11, 0.42)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        nub.applyOptions({ visible: true }); nur.applyOptions({ visible: true }); nuc.applyOptions({ visible: true });
+        const utx = nqSuite.utFusionX.series;
+        nub.setData(
+          sanitizeLineData(
+            utx.map((p) =>
+              p.slowDir === 1 && Number.isFinite(p.slowStop)
+                ? { time: p.time as Time, value: p.slowStop }
+                : { time: p.time as Time }
+            )
+          )
+        );
+        nur.setData(
+          sanitizeLineData(
+            utx.map((p) =>
+              p.slowDir === -1 && Number.isFinite(p.slowStop)
+                ? { time: p.time as Time, value: p.slowStop }
+                : { time: p.time as Time }
+            )
+          )
+        );
+        nuc.setData(
+          sanitizeLineData(
+            utx.map((p) => ({
+              time: p.time as Time,
+              value: p.slowDir === 1 ? p.chandelierLong : p.chandelierShort,
+            }))
+          )
+        );
+      } else {
+        setLineVisible('nqUtBull', false); setLineVisible('nqUtBear', false); setLineVisible('nqUtChand', false);
+      }
 
-    if (overlays.nqUtFusionX && mainSeries.nqUtBull && mainSeries.nqUtBear && mainSeries.nqUtChand) {
-      const utx = nqSuite.utFusionX.series;
-      mainSeries.nqUtBull.setData(
-        utx.map((p) =>
-          p.slowDir === 1 && Number.isFinite(p.slowStop)
-            ? { time: p.time as Time, value: p.slowStop }
-            : { time: p.time as Time }
-        )
-      );
-      mainSeries.nqUtBear.setData(
-        utx.map((p) =>
-          p.slowDir === -1 && Number.isFinite(p.slowStop)
-            ? { time: p.time as Time, value: p.slowStop }
-            : { time: p.time as Time }
-        )
-      );
-      mainSeries.nqUtChand.setData(
-        utx.map((p) => ({
-          time: p.time as Time,
-          value: p.slowDir === 1 ? p.chandelierLong : p.chandelierShort,
-        }))
-      );
-    }
+      if (showOv && overlays.nqVectorTrend) {
+        const nvHi = ensureLine('nqVtCorridorHi', { color: 'rgba(168, 85, 247, 0.34)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const nvMid = ensureLine('nqVtAvwap', { color: 'rgba(168, 85, 247, 0.72)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
+        const nvLo = ensureLine('nqVtCorridorLo', { color: 'rgba(168, 85, 247, 0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        nvHi.applyOptions({ visible: true }); nvMid.applyOptions({ visible: true }); nvLo.applyOptions({ visible: true });
+        const vt = nqSuite.vectorTrend.series;
+        nvMid.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackMid }))));
+        nvHi.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackTop }))));
+        nvLo.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackBottom }))));
+      } else {
+        setLineVisible('nqVtCorridorHi', false); setLineVisible('nqVtAvwap', false); setLineVisible('nqVtCorridorLo', false);
+      }
 
-    if (overlays.nqVectorTrend && mainSeries.nqVtAvwap && mainSeries.nqVtCorridorHi && mainSeries.nqVtCorridorLo) {
-      const vt = nqSuite.vectorTrend.series;
-      mainSeries.nqVtAvwap.setData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackMid })));
-      mainSeries.nqVtCorridorHi.setData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackTop })));
-      mainSeries.nqVtCorridorLo.setData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackBottom })));
-    }
+      if (showOv && overlays.nqStructureAtlas) {
+        const nsa = ensureLine('nqStAvwap', { color: 'rgba(56, 189, 248, 0.78)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        nsa.applyOptions({ visible: true });
+        nsa.setData(
+          sanitizeLineData(
+            nqSuite.structureAtlas.series.map((p) =>
+              p.avwap !== null && Number.isFinite(p.avwap)
+                ? { time: p.time as Time, value: p.avwap }
+                : { time: p.time as Time }
+            )
+          )
+        );
+      } else {
+        setLineVisible('nqStAvwap', false);
+      }
 
-    if (overlays.nqStructureAtlas && mainSeries.nqStAvwap) {
-      mainSeries.nqStAvwap.setData(
-        nqSuite.structureAtlas.series.map((p) =>
-          p.avwap !== null && Number.isFinite(p.avwap)
-            ? { time: p.time as Time, value: p.avwap }
-            : { time: p.time as Time }
-        )
-      );
-    }
-
-    if (
-      overlays.nqCompressionCorridor &&
-      mainSeries.nqCcDcHigh &&
-      mainSeries.nqCcDcLow &&
-      mainSeries.nqCcDcMid
-    ) {
-      const cc = nqSuite.compressionCorridor.series;
-      mainSeries.nqCcDcHigh.setData(cc.map((p) => ({ time: p.time as Time, value: p.donchianHigh })));
-      mainSeries.nqCcDcMid.setData(cc.map((p) => ({ time: p.time as Time, value: p.donchianMid })));
-      mainSeries.nqCcDcLow.setData(cc.map((p) => ({ time: p.time as Time, value: p.donchianLow })));
-    }
+      if (showOv && overlays.nqCompressionCorridor) {
+        const nch = ensureLine('nqCcDcHigh', { color: 'rgba(245, 158, 11, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        const ncm = ensureLine('nqCcDcMid', { color: 'rgba(148, 163, 184, 0.35)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+        const ncl = ensureLine('nqCcDcLow', { color: 'rgba(245, 158, 11, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+        nch.applyOptions({ visible: true }); ncm.applyOptions({ visible: true }); ncl.applyOptions({ visible: true });
+        const cc = nqSuite.compressionCorridor.series;
+        nch.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianHigh }))));
+        ncm.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianMid }))));
+        ncl.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianLow }))));
+      } else {
+        setLineVisible('nqCcDcHigh', false); setLineVisible('nqCcDcMid', false); setLineVisible('nqCcDcLow', false);
+      }
 
     // Replace dynamic price lines cleanly
     for (const pl of priceLinesRef.current) {
@@ -2061,7 +2947,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     const lastPrice = safeCandles[safeCandles.length - 1]?.close ?? 0;
 
-    if (overlays.volumeProfile && assessment) {
+    if (showOv && overlays.volumeProfile && assessment) {
       addPriceLine({
         price: assessment.keyMetrics.poc,
         color: 'rgba(245, 158, 11, 0.58)',
@@ -2088,7 +2974,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       });
     }
 
-    if (overlays.supportResistance && assessment) {
+    if (showOv && overlays.supportResistance && assessment) {
       [...assessment.keyMetrics.supports]
         .sort((a, b) => Math.abs(a - lastPrice) - Math.abs(b - lastPrice))
         .slice(0, 1)
@@ -2119,7 +3005,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         );
     }
 
-    if (overlays.tradePlan && assessment && assessment.tradePlan.direction !== 'BEKLE') {
+    if (showOv && overlays.tradePlan && assessment && assessment.tradePlan.direction !== 'BEKLE') {
       const tp = assessment.tradePlan;
       addPriceLine({
         price: tp.stopLoss,
@@ -2147,7 +3033,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       });
     }
 
-    if (overlays.obFvg && assessment?.smcZones?.length) {
+    if (showOv && overlays.obFvg && assessment?.smcZones?.length) {
       const nearestZones = [...assessment.smcZones]
         .map((z) => {
           const isBull = z.type === 'BULL_OB' || z.type === 'BULL_FVG';
@@ -2184,7 +3070,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       });
     }
 
-    if (overlays.nqStructureAtlas) {
+    if (showOv && overlays.nqStructureAtlas) {
       const atlas = nqSuite.structureAtlas;
       if (atlas.currentPoc !== null) {
         addPriceLine({
@@ -2238,222 +3124,421 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
     }
 
-    // Non-overlapping Smart Composite Signal Markers (Confluence + Ichimoku Kumo Erken + Composite NQ states)
-    const combinedMarkers: (SeriesMarker<Time> & { barIdx: number; priority: number })[] = [];
+    activeAlertsForSym.forEach((al) => {
+      addPriceLine({
+        price: al.targetPrice,
+        color:
+          al.condition === 'ABOVE'
+            ? 'rgba(16, 185, 129, 0.92)'
+            : 'rgba(244, 63, 94, 0.92)',
+        lineWidth: 1,
+        lineStyle: 2,
+        title: `🔔 ${al.condition === 'ABOVE' ? '≥' : '≤'}`,
+        axisLabelVisible: true,
+      });
+    });
 
-    if (overlays.markers && assessment) {
-      const sortedMarkers = [...assessment.markers].sort((a, b) => a.time - b.time);
-      for (const m of sortedMarkers) {
-        combinedMarkers.push({
-          barIdx: m.barIndex,
-          priority: m.isCandidate ? 70 : 100,
-          time: m.time as Time,
-          position: m.position,
-          color: m.isCandidate
-            ? 'rgba(148,163,184,0.6)'
-            : m.direction === 'AL'
-            ? m.confidence >= 78
-              ? '#10b981'
-              : '#22c55e'
-            : m.confidence >= 78
-            ? '#ef4444'
-            : '#f59e0b',
-          shape: m.direction === 'AL' ? 'arrowUp' : 'arrowDown',
-          text: m.isCandidate ? `${m.direction} %${m.confidence}` : m.label,
+    // Non-overlapping Error-Free Combined Signal Markers (AL, SAT, TEPE, DİP + NQ-Ichimoku-Fusion)
+    const combinedMarkers: (SeriesMarker<Time> & {
+      barIdx: number;
+      priority: number;
+      polarity: 'BULL' | 'BEAR' | 'NEUTRAL';
+    })[] = [];
+
+    if (!isCleanChart) {
+      if (overlays.markers && assessment) {
+        const sortedMarkers = [...assessment.markers].sort((a, b) => a.time - b.time);
+        for (const m of sortedMarkers) {
+          combinedMarkers.push({
+            barIdx: m.barIndex,
+            priority: m.isCandidate ? 74 : 100,
+            polarity: m.direction === 'AL' ? 'BULL' : 'BEAR',
+            time: m.time as Time,
+            position: m.position,
+            color: m.isCandidate
+              ? 'rgba(148,163,184,0.65)'
+              : m.direction === 'AL'
+              ? m.confidence >= 78
+                ? '#10b981'
+                : '#22c55e'
+              : m.confidence >= 78
+              ? '#ef4444'
+              : '#f59e0b',
+            shape: m.direction === 'AL' ? 'arrowUp' : 'arrowDown',
+            text: m.isCandidate ? `${m.direction} %${m.confidence}` : m.label,
+          });
+        }
+
+        // High-precision multi-indicator TEPE & DİP consensus filter (causal [0..i])
+        const compSeries = computedOverlays.compositeReversal.series;
+        const wtSeries = computedOverlays.wt;
+        const tdiSeries = assessment.tdiPro?.series ?? [];
+        const kfSeries = nqSuite.kernelFusion.series;
+        const revSeries = nqSuite.reversalMatrix.series;
+        const flowSeries = nqSuite.flowPulse.series;
+
+        for (let i = 20; i < safeCandles.length; i++) {
+          const c = safeCandles[i];
+          if (!c?.isClosed) continue;
+          const revPt = revSeries[i];
+          const compPt = compSeries[i];
+          const kfPt = kfSeries[i];
+          const flowPt = flowSeries[i];
+          const tdiPt = tdiSeries[i];
+          const wt1 = wtSeries.wt1[i] ?? 0;
+
+          const body = Math.abs(c.close - c.open);
+          const range = Math.max(c.high - c.low, c.close * 0.0008);
+          const lowerWick = Math.min(c.open, c.close) - c.low;
+          const upperWick = c.high - Math.max(c.open, c.close);
+
+          let localMin = c.low;
+          let localMax = c.high;
+          for (let j = Math.max(0, i - 12); j <= i; j++) {
+            if (safeCandles[j].low < localMin) localMin = safeCandles[j].low;
+            if (safeCandles[j].high > localMax) localMax = safeCandles[j].high;
+          }
+
+          // DİP Consensus
+          const rawDipTrigger =
+            revPt?.signal === 'GÜÇLÜ DİP' ||
+            compPt?.signal === 'DİP AL' ||
+            kfPt?.reentry === 'BULL';
+          if (rawDipTrigger) {
+            let dipConfirm = 0;
+            if (revPt?.signal === 'GÜÇLÜ DİP') dipConfirm += 1;
+            if (compPt && (compPt.composite <= -28 || compPt.signal === 'DİP AL')) dipConfirm += 1;
+            if (wt1 <= -38) dipConfirm += 1;
+            if (tdiPt && (tdiPt.signal === 'DİP' || tdiPt.rsi <= 36)) dipConfirm += 1;
+            if (
+              flowPt?.absorptionTag === 'BULL_ABSORB' ||
+              (typeof flowPt?.flowScore === 'number' && flowPt.flowScore >= 8)
+            ) {
+              dipConfirm += 1;
+            }
+            if (c.low <= localMin * 1.006 && (c.close >= c.open || lowerWick >= body * 0.85)) dipConfirm += 1;
+            const fallingKnife = c.close < c.open && body > range * 0.65 && lowerWick < body * 0.3;
+            if (dipConfirm >= 2 && !fallingKnife) {
+              combinedMarkers.push({
+                barIdx: i,
+                priority: dipConfirm >= 4 ? 87 : 83,
+                polarity: 'BULL',
+                time: c.time as Time,
+                position: 'belowBar',
+                color: '#10b981',
+                shape: 'circle',
+                text: dipConfirm >= 4 ? 'DİP ★' : 'DİP',
+              });
+            }
+          }
+
+          // TEPE Consensus
+          const rawTepeTrigger =
+            revPt?.signal === 'GÜÇLÜ TEPE' ||
+            compPt?.signal === 'TEPE SAT' ||
+            kfPt?.reentry === 'BEAR';
+          if (rawTepeTrigger) {
+            let tepeConfirm = 0;
+            if (revPt?.signal === 'GÜÇLÜ TEPE') tepeConfirm += 1;
+            if (compPt && (compPt.composite >= 28 || compPt.signal === 'TEPE SAT')) tepeConfirm += 1;
+            if (wt1 >= 38) tepeConfirm += 1;
+            if (tdiPt && (tdiPt.signal === 'TEPE' || tdiPt.rsi >= 64)) tepeConfirm += 1;
+            if (
+              flowPt?.absorptionTag === 'BEAR_ABSORB' ||
+              (typeof flowPt?.flowScore === 'number' && flowPt.flowScore <= -8)
+            ) {
+              tepeConfirm += 1;
+            }
+            if (c.high >= localMax * 0.994 && (c.close <= c.open || upperWick >= body * 0.85)) tepeConfirm += 1;
+            const verticalBreakout = c.close > c.open && body > range * 0.65 && upperWick < body * 0.3;
+            if (tepeConfirm >= 2 && !verticalBreakout) {
+              combinedMarkers.push({
+                barIdx: i,
+                priority: tepeConfirm >= 4 ? 87 : 83,
+                polarity: 'BEAR',
+                time: c.time as Time,
+                position: 'aboveBar',
+                color: '#f43f5e',
+                shape: 'circle',
+                text: tepeConfirm >= 4 ? 'TEPE ★' : 'TEPE',
+              });
+            }
+          }
+        }
+
+        nqSuite.compressionCorridor.series.forEach((pt, i) => {
+          if (!safeCandles[i]?.isClosed) return;
+          if (pt.state === 'FAILED_BREAKOUT_UP' || pt.state === 'FAILED_BREAKOUT_DOWN') {
+            const bullTrapRecover = pt.state === 'FAILED_BREAKOUT_DOWN';
+            combinedMarkers.push({
+              barIdx: i,
+              priority: 68,
+              polarity: bullTrapRecover ? 'BULL' : 'BEAR',
+              time: pt.time as Time,
+              position: bullTrapRecover ? 'belowBar' : 'aboveBar',
+              color: '#f59e0b',
+              shape: 'circle',
+              text: 'TUZAK',
+            });
+          }
         });
+
+        nqSuite.flowPulse.series.forEach((pt, i) => {
+          if (!safeCandles[i]?.isClosed) return;
+          if (pt.absorptionTag === 'BULL_ABSORB' || pt.absorptionTag === 'BEAR_ABSORB') {
+            const isBull = pt.absorptionTag === 'BULL_ABSORB';
+            combinedMarkers.push({
+              barIdx: i,
+              priority: 62,
+              polarity: isBull ? 'BULL' : 'BEAR',
+              time: pt.time as Time,
+              position: isBull ? 'belowBar' : 'aboveBar',
+              color: isBull ? '#38bdf8' : '#fb923c',
+              shape: isBull ? 'arrowUp' : 'arrowDown',
+              text: isBull ? 'AKILLI PARA+' : 'DAĞITIM',
+            });
+          }
+        });
+
+        const icSeries = nqSuite.impulseCompression.series;
+        for (let i = 1; i < icSeries.length; i++) {
+          if (!safeCandles[i]?.isClosed) continue;
+          if (icSeries[i - 1].phase === 'SIKIŞMA' && icSeries[i].phase === 'İMPULS GENİŞLEMESİ') {
+            const isUp = icSeries[i].impulse >= 0;
+            combinedMarkers.push({
+              barIdx: i,
+              priority: 60,
+              polarity: isUp ? 'BULL' : 'BEAR',
+              time: icSeries[i].time as Time,
+              position: isUp ? 'belowBar' : 'aboveBar',
+              color: isUp ? '#2dd4bf' : '#fb7185',
+              shape: isUp ? 'arrowUp' : 'arrowDown',
+              text: isUp ? 'BİRİKİM↑' : 'BİRİKİM↓',
+            });
+          }
+        }
       }
 
-      // Composite intelligent market-state labels without requiring cluttering line overlays
-      nqSuite.reversalMatrix.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed) return;
-        if (pt.signal === 'GÜÇLÜ DİP' || pt.signal === 'GÜÇLÜ TEPE') {
-          const isDip = pt.signal === 'GÜÇLÜ DİP';
+      if ((overlays.ichimoku || overlays.markers) && assessment?.ichimokuEarly?.turns) {
+        for (const turn of assessment.ichimokuEarly.turns) {
+          if (!safeCandles[turn.barIndex]?.isClosed) continue;
+          const isBuy = turn.direction === 'AL';
+          combinedMarkers.push({
+            barIdx: turn.barIndex,
+            priority: 81,
+            polarity: isBuy ? 'BULL' : 'BEAR',
+            time: turn.time as Time,
+            position: isBuy ? 'belowBar' : 'aboveBar',
+            color: isBuy ? '#22d3ee' : '#fb7185',
+            shape: isBuy ? 'arrowUp' : 'arrowDown',
+            text: isBuy ? 'KUMO ERKEN↑' : 'KUMO ERKEN↓',
+          });
+        }
+      }
+
+      if (overlays.utBot) {
+        const smartFilterUt = overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion;
+        for (let i = 1; i < safeCandles.length; i++) {
+          const sig = computedOverlays.ut.signal[i];
+          if (!safeCandles[i].isClosed || sig === 0) continue;
+          const isBuy = sig === 1;
+          if (smartFilterUt) {
+            const trendAligned =
+              computedOverlays.st.direction[i] === sig ||
+              (isBuy ? computedOverlays.ema21[i] >= computedOverlays.ema50[i] : computedOverlays.ema21[i] <= computedOverlays.ema50[i]);
+            const sqzVal = computedOverlays.sqz.momentum[i] ?? 0;
+            const rvolVal = computedOverlays.rvol[i] ?? 1;
+            const momAligned = (isBuy ? sqzVal >= 0 : sqzVal <= 0) || rvolVal >= 1.15;
+            if (!trendAligned || !momAligned) continue;
+          }
           combinedMarkers.push({
             barIdx: i,
-            priority: 76,
+            priority: smartFilterUt ? 64 : 58,
+            polarity: isBuy ? 'BULL' : 'BEAR',
+            time: safeCandles[i].time as Time,
+            position: isBuy ? 'belowBar' : 'aboveBar',
+            color: isBuy ? '#16a34a' : '#dc2626',
+            shape: isBuy ? 'arrowUp' : 'arrowDown',
+            text: isBuy ? 'UT AL' : 'UT SAT',
+          });
+        }
+      }
+
+      if (overlays.nqKernelFusion) {
+        nqSuite.kernelFusion.series.forEach((pt, i) => {
+          if (!safeCandles[i]?.isClosed || !pt.reentry) return;
+          const bull = pt.reentry === 'BULL';
+          combinedMarkers.push({
+            barIdx: i,
+            priority: 66,
+            polarity: bull ? 'BULL' : 'BEAR',
             time: pt.time as Time,
-            position: isDip ? 'belowBar' : 'aboveBar',
-            color: isDip ? '#10b981' : '#f43f5e',
+            position: bull ? 'belowBar' : 'aboveBar',
+            color: bull ? '#14b8a6' : '#f43f5e',
             shape: 'circle',
-            text: isDip ? 'DİP' : 'TEPE',
+            text: bull ? 'KF DİP' : 'KF TEPE',
           });
-        }
-      });
-
-      nqSuite.compressionCorridor.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed) return;
-        if (pt.state === 'FAILED_BREAKOUT_UP' || pt.state === 'FAILED_BREAKOUT_DOWN') {
-          const bullTrapRecover = pt.state === 'FAILED_BREAKOUT_DOWN';
-          combinedMarkers.push({
-            barIdx: i,
-            priority: 68,
-            time: pt.time as Time,
-            position: bullTrapRecover ? 'belowBar' : 'aboveBar',
-            color: '#f59e0b',
-            shape: 'circle',
-            text: 'TUZAK',
-          });
-        }
-      });
-
-      nqSuite.flowPulse.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed) return;
-        if (pt.absorptionTag === 'BULL_ABSORB' || pt.absorptionTag === 'BEAR_ABSORB') {
-          const isBull = pt.absorptionTag === 'BULL_ABSORB';
-          combinedMarkers.push({
-            barIdx: i,
-            priority: 62,
-            time: pt.time as Time,
-            position: isBull ? 'belowBar' : 'aboveBar',
-            color: isBull ? '#38bdf8' : '#fb923c',
-            shape: isBull ? 'arrowUp' : 'arrowDown',
-            text: isBull ? 'AKILLI PARA+' : 'DAĞITIM',
-          });
-        }
-      });
-
-      const icSeries = nqSuite.impulseCompression.series;
-      for (let i = 1; i < icSeries.length; i++) {
-        if (!safeCandles[i]?.isClosed) continue;
-        if (icSeries[i - 1].phase === 'SIKIŞMA' && icSeries[i].phase === 'İMPULS GENİŞLEMESİ') {
-          const isUp = icSeries[i].impulse >= 0;
-          combinedMarkers.push({
-            barIdx: i,
-            priority: 60,
-            time: icSeries[i].time as Time,
-            position: isUp ? 'belowBar' : 'aboveBar',
-            color: isUp ? '#2dd4bf' : '#fb7185',
-            shape: isUp ? 'arrowUp' : 'arrowDown',
-            text: isUp ? 'BİRİKİM↑' : 'BİRİKİM↓',
-          });
-        }
-      }
-    }
-
-    if ((overlays.ichimoku || overlays.markers) && assessment?.ichimokuEarly?.turns) {
-      for (const turn of assessment.ichimokuEarly.turns) {
-        if (!safeCandles[turn.barIndex]?.isClosed) continue;
-        const isBuy = turn.direction === 'AL';
-        combinedMarkers.push({
-          barIdx: turn.barIndex,
-          priority: 85,
-          time: turn.time as Time,
-          position: isBuy ? 'belowBar' : 'aboveBar',
-          color: isBuy ? '#22d3ee' : '#fb7185',
-          shape: isBuy ? 'arrowUp' : 'arrowDown',
-          text: isBuy ? 'KUMO ERKEN↑' : 'KUMO ERKEN↓',
         });
       }
-    }
 
-    if (overlays.utBot) {
-      for (let i = 1; i < safeCandles.length; i++) {
-        const sig = computedOverlays.ut.signal[i];
-        if (!safeCandles[i].isClosed || sig === 0) continue;
-        const isBuy = sig === 1;
-        combinedMarkers.push({
-          barIdx: i,
-          priority: 58,
-          time: safeCandles[i].time as Time,
-          position: isBuy ? 'belowBar' : 'aboveBar',
-          color: isBuy ? '#16a34a' : '#dc2626',
-          shape: isBuy ? 'arrowUp' : 'arrowDown',
-          text: isBuy ? 'UT AL' : 'UT SAT',
-        });
-      }
-    }
-
-    if (overlays.nqKernelFusion) {
-      nqSuite.kernelFusion.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed || !pt.reentry) return;
-        const bull = pt.reentry === 'BULL';
-        combinedMarkers.push({
-          barIdx: i,
-          priority: 56,
-          time: pt.time as Time,
-          position: bull ? 'belowBar' : 'aboveBar',
-          color: bull ? '#14b8a6' : '#f43f5e',
-          shape: 'circle',
-          text: bull ? 'KF DİP' : 'KF TEPE',
-        });
-      });
-    }
-
-    if (overlays.nqUtFusionX) {
-      nqSuite.utFusionX.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed || !pt.confirmedSignal) return;
-        const bull = pt.confirmedSignal === 'AL';
-        combinedMarkers.push({
-          barIdx: i,
-          priority: 57,
-          time: pt.time as Time,
-          position: bull ? 'belowBar' : 'aboveBar',
-          color: bull ? '#10b981' : '#f43f5e',
-          shape: bull ? 'arrowUp' : 'arrowDown',
-          text: bull ? 'UTX AL' : 'UTX SAT',
-        });
-      });
-    }
-
-    if (overlays.nqStructureAtlas) {
-      nqSuite.structureAtlas.events.slice(-18).forEach((ev) => {
-        if (!safeCandles[ev.barIndex]?.isClosed) return;
-        const bull = ev.type === 'SWEEP_LOW' || ev.type === 'BOS_UP' || ev.type === 'CHOCH_UP';
-        combinedMarkers.push({
-          barIdx: ev.barIndex,
-          priority: 55,
-          time: ev.time as Time,
-          position: bull ? 'belowBar' : 'aboveBar',
-          color: ev.type.startsWith('CHOCH') ? '#f59e0b' : bull ? '#10b981' : '#f43f5e',
-          shape: bull ? 'arrowUp' : 'arrowDown',
-          text: ev.label,
-        });
-      });
-    }
-
-    if (overlays.nqCompressionCorridor) {
-      nqSuite.compressionCorridor.series.forEach((pt, i) => {
-        if (!safeCandles[i]?.isClosed) return;
-        if (pt.state === 'BREAKOUT_UP' || pt.state === 'BREAKOUT_DOWN') {
-          const bull = pt.state === 'BREAKOUT_UP';
+      if (overlays.nqUtFusionX) {
+        nqSuite.utFusionX.series.forEach((pt, i) => {
+          if (!safeCandles[i]?.isClosed || !pt.confirmedSignal) return;
+          const bull = pt.confirmedSignal === 'AL';
           combinedMarkers.push({
             barIdx: i,
-            priority: 59,
+            priority: 75,
+            polarity: bull ? 'BULL' : 'BEAR',
             time: pt.time as Time,
             position: bull ? 'belowBar' : 'aboveBar',
             color: bull ? '#10b981' : '#f43f5e',
             shape: bull ? 'arrowUp' : 'arrowDown',
-            text: bull ? 'KIRILIM↑' : 'KIRILIM↓',
+            text: bull ? 'UTX AL' : 'UTX SAT',
           });
-        }
-      });
+        });
+      }
+
+      if (overlays.nqStructureAtlas) {
+        nqSuite.structureAtlas.events.slice(-18).forEach((ev) => {
+          if (!safeCandles[ev.barIndex]?.isClosed) return;
+          const bull = ev.type === 'SWEEP_LOW' || ev.type === 'BOS_UP' || ev.type === 'CHOCH_UP';
+          combinedMarkers.push({
+            barIdx: ev.barIndex,
+            priority: 55,
+            polarity: bull ? 'BULL' : 'BEAR',
+            time: ev.time as Time,
+            position: bull ? 'belowBar' : 'aboveBar',
+            color: ev.type.startsWith('CHOCH') ? '#f59e0b' : bull ? '#10b981' : '#f43f5e',
+            shape: bull ? 'arrowUp' : 'arrowDown',
+            text: ev.label,
+          });
+        });
+      }
+
+      if (overlays.nqCompressionCorridor) {
+        nqSuite.compressionCorridor.series.forEach((pt, i) => {
+          if (!safeCandles[i]?.isClosed) return;
+          if (pt.state === 'BREAKOUT_UP' || pt.state === 'BREAKOUT_DOWN') {
+            const bull = pt.state === 'BREAKOUT_UP';
+            combinedMarkers.push({
+              barIdx: i,
+              priority: 59,
+              polarity: bull ? 'BULL' : 'BEAR',
+              time: pt.time as Time,
+              position: bull ? 'belowBar' : 'aboveBar',
+              color: bull ? '#10b981' : '#f43f5e',
+              shape: bull ? 'arrowUp' : 'arrowDown',
+              text: bull ? 'KIRILIM↑' : 'KIRILIM↓',
+            });
+          }
+        });
+      }
+
+      if (overlays.utNadaraya && computedOverlays.utNadarayaCombo?.signals.length) {
+        computedOverlays.utNadarayaCombo.signals.forEach((sig) => {
+          if (!safeCandles[sig.barIndex]?.isClosed) return;
+          const isBandWarning = (sig.kind === 'NW_TOUCH_LOW' || sig.kind === 'NW_TOUCH_HIGH') && sig.label === 'NW';
+          const isConfirmedNw = (sig.kind === 'NW_TOUCH_LOW' || sig.kind === 'NW_TOUCH_HIGH') && sig.label !== 'NW';
+          const isCombo = sig.kind === 'COMBO_BUY' || sig.kind === 'COMBO_SELL';
+          const isBull = sig.direction === 'AL';
+          combinedMarkers.push({
+            barIdx: sig.barIndex,
+            priority: isCombo ? 99 : isConfirmedNw ? 90 : isBandWarning ? 78 : 94,
+            polarity: isBull ? 'BULL' : 'BEAR',
+            time: sig.time as Time,
+            position: isBull ? 'belowBar' : 'aboveBar',
+            color:
+              sig.kind === 'NW_TOUCH_LOW'
+                ? '#14b8a6'
+                : sig.kind === 'NW_TOUCH_HIGH'
+                ? '#f43f5e'
+                : sig.kind === 'COMBO_BUY'
+                ? '#059669'
+                : sig.kind === 'COMBO_SELL'
+                ? '#e11d48'
+                : isBull
+                ? '#10b981'
+                : '#f43f5e',
+            shape: isBull ? 'arrowUp' : 'arrowDown',
+            text: sig.label,
+          });
+        });
+      }
+
+      if (overlays.nqIchimokuFusion && nqSuite.ichimokuFusion?.signals.length) {
+        nqSuite.ichimokuFusion.signals.forEach((sig) => {
+          if (!safeCandles[sig.barIndex]?.isClosed) return;
+          const isEntry = sig.kind === 'ENTRY_LONG' || sig.kind === 'ENTRY_SHORT';
+          const isAbove = sig.kind === 'ENTRY_SHORT' || sig.kind === 'EXIT_LONG';
+          const isBullAction = sig.kind === 'ENTRY_LONG' || sig.kind === 'EXIT_SHORT';
+          combinedMarkers.push({
+            barIdx: sig.barIndex,
+            priority: isEntry ? 92 : 80,
+            polarity: isBullAction ? 'BULL' : 'BEAR',
+            time: sig.time as Time,
+            position: isAbove ? 'aboveBar' : 'belowBar',
+            color:
+              sig.kind === 'ENTRY_LONG'
+                ? '#10b981'
+                : sig.kind === 'ENTRY_SHORT'
+                ? '#f43f5e'
+                : '#38bdf8',
+            shape: isEntry ? (isBullAction ? 'arrowUp' : 'arrowDown') : 'circle',
+            text: sig.label,
+          });
+        });
+      }
     }
 
-    if (combinedMarkers.length > 0) {
-      // Priority-aware spatial spacing filter (>=5 bars same side, >=2 bars any side)
-      const byPriority = [...combinedMarkers].sort((a, b) =>
-        b.priority !== a.priority ? b.priority - a.priority : b.barIdx - a.barIdx
-      );
-      const accepted: (SeriesMarker<Time> & { barIdx: number })[] = [];
+    if (combinedMarkers.length > 0 && !isCleanChart) {
+      // Closed-bar + Priority-aware spatial filter (preserves NW channel alerts + crisp UT AL/SAT labels)
+      const maxMarkers = isProView ? 32 : overlays.utNadaraya ? 28 : 8;
+      const byPriority = [...combinedMarkers]
+        .filter((cand) => {
+          const bar = safeCandles[cand.barIdx];
+          return bar ? bar.isClosed !== false || cand.barIdx < safeCandles.length - 1 : true;
+        })
+        .sort((a, b) => (b.priority !== a.priority ? b.priority - a.priority : b.barIdx - a.barIdx));
+      const accepted: (SeriesMarker<Time> & {
+        barIdx: number;
+        polarity: 'BULL' | 'BEAR' | 'NEUTRAL';
+      })[] = [];
       for (const cand of byPriority) {
-        const conflicts = accepted.some(
-          (acc) =>
-            Math.abs(cand.barIdx - acc.barIdx) < 2 ||
-            (acc.position === cand.position && Math.abs(cand.barIdx - acc.barIdx) < 5)
-        );
+        if (accepted.length >= maxMarkers) break;
+        const isSmallBandAlert = cand.text === 'NW' || cand.text === '';
+        const conflicts = accepted.some((acc) => {
+          const accIsSmallBand = acc.text === 'NW' || acc.text === '';
+          const dist = Math.abs(cand.barIdx - acc.barIdx);
+          if (isSmallBandAlert && accIsSmallBand) {
+            return acc.position === cand.position && dist < 3;
+          }
+          if (isSmallBandAlert || accIsSmallBand) {
+            return acc.position === cand.position && dist === 0;
+          }
+          const minGap = overlays.utNadaraya ? 2 : 5;
+          const sameSideGap = overlays.utNadaraya ? 4 : 10;
+          const oppGap = overlays.utNadaraya ? 2 : 6;
+          return (
+            dist < minGap ||
+            (acc.position === cand.position && dist < sameSideGap) ||
+            (acc.polarity !== cand.polarity && dist < oppGap)
+          );
+        });
         if (!conflicts) {
           accepted.push(cand);
         }
       }
       accepted.sort((a, b) => Number(a.time) - Number(b.time));
       mainSeries.candle.setMarkers(
-        accepted.map(({ time, position, color, shape, text }) => ({
-          time,
-          position,
-          color,
-          shape,
-          text,
-        }))
+        sanitizeMarkers(
+          accepted.map(({ time, position, color, shape, text }) => ({
+            time,
+            position,
+            color,
+            shape,
+            text,
+          }))
+        )
       );
     } else {
       mainSeries.candle.setMarkers([]);
@@ -2466,21 +3551,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const sSeries = computedOverlays.stcSummary.series;
         if (sSeries.length > 0) {
           hist?.setData(
-            sSeries.map((p, i) => {
-              const prev = i > 0 ? sSeries[i - 1].slopeHist : p.slopeHist;
-              const color =
-                p.slopeHist >= 0
-                  ? p.slopeHist >= prev
-                    ? 'rgba(16,185,129,0.72)'
-                    : 'rgba(16,185,129,0.34)'
-                  : p.slopeHist <= prev
-                  ? 'rgba(244,63,94,0.72)'
-                  : 'rgba(244,63,94,0.34)';
-              return { time: p.time as Time, value: p.slopeHist, color };
-            })
+            sanitizeHistData(
+              sSeries.map((p, i) => {
+                const prev = i > 0 ? sSeries[i - 1].slopeHist : p.slopeHist;
+                const color =
+                  p.slopeHist >= 0
+                    ? p.slopeHist >= prev
+                      ? 'rgba(16,185,129,0.72)'
+                      : 'rgba(16,185,129,0.34)'
+                    : p.slopeHist <= prev
+                    ? 'rgba(244,63,94,0.72)'
+                    : 'rgba(244,63,94,0.34)';
+                return { time: p.time as Time, value: p.slopeHist, color };
+              })
+            )
           );
           (primary as ISeriesApi<'Line'>).setData(
-            sSeries.map((p) => ({ time: p.time as Time, value: p.stc }))
+            sanitizeLineData(sSeries.map((p) => ({ time: p.time as Time, value: p.stc })))
           );
           const sMarkers: SeriesMarker<Time>[] = sSeries
             .filter((p) => p.signal !== null)
@@ -2494,7 +3581,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 text: `${p.signal} %${p.strength}`,
               };
             });
-          primary.setMarkers(sMarkers);
+          primary.setMarkers(sanitizeMarkers(sMarkers));
         }
         return;
       }
@@ -2503,29 +3590,31 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const qSeries = computedOverlays.qqeMod.series;
         if (qSeries.length > 0) {
           hist?.setData(
-            qSeries.map((p, i) => {
-              const prev = i > 0 ? qSeries[i - 1].hist : p.hist;
-              const color =
-                p.zone === 'BULL_BREAKOUT'
-                  ? p.hist >= prev
-                    ? '#10b981'
-                    : 'rgba(16,185,129,0.52)'
-                  : p.zone === 'BEAR_BREAKOUT'
-                  ? p.hist <= prev
-                    ? '#f43f5e'
-                    : 'rgba(244,63,94,0.52)'
-                  : 'rgba(148,163,184,0.38)';
-              return { time: p.time as Time, value: p.hist, color };
-            })
+            sanitizeHistData(
+              qSeries.map((p, i) => {
+                const prev = i > 0 ? qSeries[i - 1].hist : p.hist;
+                const color =
+                  p.zone === 'BULL_BREAKOUT'
+                    ? p.hist >= prev
+                      ? '#10b981'
+                      : 'rgba(16,185,129,0.52)'
+                    : p.zone === 'BEAR_BREAKOUT'
+                    ? p.hist <= prev
+                      ? '#f43f5e'
+                      : 'rgba(244,63,94,0.52)'
+                    : 'rgba(148,163,184,0.38)';
+                return { time: p.time as Time, value: p.hist, color };
+              })
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            qSeries.map((p) => ({ time: p.time as Time, value: p.bbUpper }))
+            sanitizeLineData(qSeries.map((p) => ({ time: p.time as Time, value: p.bbUpper })))
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(
-            qSeries.map((p) => ({ time: p.time as Time, value: p.bbLower }))
+            sanitizeLineData(qSeries.map((p) => ({ time: p.time as Time, value: p.bbLower })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            qSeries.map((p) => ({ time: p.time as Time, value: p.qqeLine }))
+            sanitizeLineData(qSeries.map((p) => ({ time: p.time as Time, value: p.qqeLine })))
           );
           const qMarkers: SeriesMarker<Time>[] = qSeries
             .filter((p) => p.signal !== null)
@@ -2539,7 +3628,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 text: `${p.signal} %${p.strength}`,
               };
             });
-          primary.setMarkers(qMarkers);
+          primary.setMarkers(sanitizeMarkers(qMarkers));
         }
         return;
       }
@@ -2548,24 +3637,26 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const compSeries = computedOverlays.compositeReversal.series;
         if (compSeries.length > 0) {
           hist?.setData(
-            compSeries.map((p, i) => {
-              const prev = i > 0 ? compSeries[i - 1].momentumHist : p.momentumHist;
-              const color =
-                p.momentumHist >= 0
-                  ? p.momentumHist >= prev
-                    ? 'rgba(16,185,129,0.82)'
-                    : 'rgba(16,185,129,0.36)'
-                  : p.momentumHist <= prev
-                  ? 'rgba(244,63,94,0.82)'
-                  : 'rgba(244,63,94,0.36)';
-              return { time: p.time as Time, value: p.momentumHist, color };
-            })
+            sanitizeHistData(
+              compSeries.map((p, i) => {
+                const prev = i > 0 ? compSeries[i - 1].momentumHist : p.momentumHist;
+                const color =
+                  p.momentumHist >= 0
+                    ? p.momentumHist >= prev
+                      ? 'rgba(16,185,129,0.82)'
+                      : 'rgba(16,185,129,0.36)'
+                    : p.momentumHist <= prev
+                    ? 'rgba(244,63,94,0.82)'
+                    : 'rgba(244,63,94,0.36)';
+                return { time: p.time as Time, value: p.momentumHist, color };
+              })
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            compSeries.map((p) => ({ time: p.time as Time, value: p.signalLine }))
+            sanitizeLineData(compSeries.map((p) => ({ time: p.time as Time, value: p.signalLine })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            compSeries.map((p) => ({ time: p.time as Time, value: p.composite }))
+            sanitizeLineData(compSeries.map((p) => ({ time: p.time as Time, value: p.composite })))
           );
           const compMarkers: SeriesMarker<Time>[] = compSeries
             .filter((p) => p.signal !== null)
@@ -2579,7 +3670,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 text: `${p.signal} %${p.strength}`,
               };
             });
-          primary.setMarkers(compMarkers);
+          primary.setMarkers(sanitizeMarkers(compMarkers));
         }
         return;
       }
@@ -2592,43 +3683,46 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
         if (tdiSeries.length > 0) {
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.vbHigh) ? p.vbHigh : 65 }))
+            sanitizeLineData(tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.vbHigh) ? p.vbHigh : 65 })))
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(
-            tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.vbLow) ? p.vbLow : 35 }))
+            sanitizeLineData(tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.vbLow) ? p.vbLow : 35 })))
           );
           aux3?.setData(
-            tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.mbl) ? p.mbl : 50 }))
+            sanitizeLineData(tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.mbl) ? p.mbl : 50 })))
           );
           aux4?.setData(
-            tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.tsl) ? p.tsl : 50 }))
+            sanitizeLineData(tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.tsl) ? p.tsl : 50 })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.rsiPl) ? p.rsiPl : 50 }))
+            sanitizeLineData(tdiSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.rsiPl) ? p.rsiPl : 50 })))
           );
 
           const tdiMarkers: SeriesMarker<Time>[] = [];
           for (const p of tdiSeries) {
             if (p.divergence) {
               const bull = p.divergence === 'BULL' || p.divergence === 'H-BULL';
+              const pct = Math.max(66, Math.min(95, Math.round(74 + Math.abs(p.rsiPl - p.tsl) * 2.2)));
               tdiMarkers.push({
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: p.divergence === 'H-BULL' ? 'BULL' : p.divergence === 'H-BEAR' ? 'BEAR' : p.divergence,
+                text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
               });
             } else if (p.signal) {
+              const bull = p.signal === 'DİP';
+              const pct = Math.max(62, Math.min(92, Math.round(68 + Math.abs(p.rsiPl - 50) * 0.65)));
               tdiMarkers.push({
                 time: p.time as Time,
-                position: p.signal === 'DİP' ? 'belowBar' : 'aboveBar',
-                color: p.signal === 'DİP' ? '#0ea5e9' : '#f59e0b',
-                shape: 'circle',
-                text: p.signal,
+                position: bull ? 'belowBar' : 'aboveBar',
+                color: bull ? '#0ea5e9' : '#f59e0b',
+                shape: bull ? 'arrowUp' : 'arrowDown',
+                text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
               });
             }
           }
-          primary.setMarkers(tdiMarkers);
+          primary.setMarkers(sanitizeMarkers(tdiMarkers));
         }
         return;
       }
@@ -2637,20 +3731,22 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const sfSeries = computedOverlays.smartFlow.series;
         if (sfSeries.length > 0) {
           hist?.setData(
-            sfSeries.map((p) => ({
-              time: p.time as Time,
-              value: p.cvdPulse,
-              color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
-            }))
+            sanitizeHistData(
+              sfSeries.map((p) => ({
+                time: p.time as Time,
+                value: p.cvdPulse,
+                color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
+              }))
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            sfSeries.map((p) => ({ time: p.time as Time, value: p.cmfLine }))
+            sanitizeLineData(sfSeries.map((p) => ({ time: p.time as Time, value: p.cmfLine })))
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(
-            sfSeries.map((p) => ({ time: p.time as Time, value: p.mfiLine }))
+            sanitizeLineData(sfSeries.map((p) => ({ time: p.time as Time, value: p.mfiLine })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            sfSeries.map((p) => ({ time: p.time as Time, value: p.flowLine }))
+            sanitizeLineData(sfSeries.map((p) => ({ time: p.time as Time, value: p.flowLine })))
           );
           const sfMarkers: SeriesMarker<Time>[] = sfSeries
             .filter((p) => p.signal !== null)
@@ -2659,9 +3755,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'BİRİKİM' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'BİRİKİM' ? '#10b981' : '#f43f5e',
               shape: p.signal === 'BİRİKİM' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal} %${p.strength}`,
+              text: `${p.signal === 'BİRİKİM' ? 'BİRİKİM AL' : 'DAĞITIM SAT'} %${p.strength}`,
             }));
-          primary.setMarkers(sfMarkers);
+          primary.setMarkers(sanitizeMarkers(sfMarkers));
         }
         return;
       }
@@ -2670,36 +3766,40 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const qtSeries = computedOverlays.quantumTrend.series;
         if (qtSeries.length > 0) {
           (aux1 as ISeriesApi<'Histogram'>)?.setData(
-            qtSeries.map((p) => ({
-              time: p.time as Time,
-              value: p.sqzHist,
-              color: p.squeezeOn
-                ? 'rgba(245, 158, 11, 0.52)'
-                : p.sqzHist >= 0
-                ? 'rgba(16, 185, 129, 0.42)'
-                : 'rgba(244, 63, 94, 0.42)',
-            }))
+            sanitizeHistData(
+              qtSeries.map((p) => ({
+                time: p.time as Time,
+                value: p.sqzHist,
+                color: p.squeezeOn
+                  ? 'rgba(245, 158, 11, 0.52)'
+                  : p.sqzHist >= 0
+                  ? 'rgba(16, 185, 129, 0.42)'
+                  : 'rgba(244, 63, 94, 0.42)',
+              }))
+            )
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(
-            qtSeries.map((p) => ({ time: p.time as Time, value: p.wt2 }))
+            sanitizeLineData(qtSeries.map((p) => ({ time: p.time as Time, value: p.wt2 })))
           );
-          aux3?.setData(qtSeries.map((p) => ({ time: p.time as Time, value: p.fisherScaled })));
+          aux3?.setData(sanitizeLineData(qtSeries.map((p) => ({ time: p.time as Time, value: p.fisherScaled }))));
           (primary as ISeriesApi<'Line'>).setData(
-            qtSeries.map((p) => ({ time: p.time as Time, value: p.wt1 }))
+            sanitizeLineData(qtSeries.map((p) => ({ time: p.time as Time, value: p.wt1 })))
           );
           const qtMarkers: SeriesMarker<Time>[] = qtSeries
             .filter((p) => p.signal !== null)
             .map((p) => {
               const bull = p.signal === 'PATLAMA ↑' || p.signal === 'VİX DİP';
+              const pct = Math.max(66, Math.min(95, Math.round(68 + Math.abs(p.wt1 - p.wt2) * 0.9 + (p.vixSpike ? 8 : 0))));
+              const label = p.signal === 'PATLAMA ↑' ? 'PATLAMA AL' : p.signal === 'VİX DİP' ? 'DİP AL' : 'KIRILIM SAT';
               return {
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: p.signal === 'PATLAMA ↑' ? '#10b981' : p.signal === 'VİX DİP' ? '#38bdf8' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: p.signal!,
+                text: `${label} %${pct}`,
               };
             });
-          primary.setMarkers(qtMarkers);
+          primary.setMarkers(sanitizeMarkers(qtMarkers));
         }
         return;
       }
@@ -2707,10 +3807,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (panelType === 'MARKET_REGIME') {
         const mrSeries = computedOverlays.marketRegimeSub;
         if (mrSeries.length > 0) {
-          (aux1 as ISeriesApi<'Line'>)?.setData(mrSeries.map((p) => ({ time: p.time as Time, value: p.diPlus })));
-          (aux2 as ISeriesApi<'Line'>)?.setData(mrSeries.map((p) => ({ time: p.time as Time, value: p.diMinus })));
-          aux3?.setData(mrSeries.map((p) => ({ time: p.time as Time, value: p.chop })));
-          (primary as ISeriesApi<'Line'>).setData(mrSeries.map((p) => ({ time: p.time as Time, value: p.adx })));
+          (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(mrSeries.map((p) => ({ time: p.time as Time, value: p.diPlus }))));
+          (aux2 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(mrSeries.map((p) => ({ time: p.time as Time, value: p.diMinus }))));
+          aux3?.setData(sanitizeLineData(mrSeries.map((p) => ({ time: p.time as Time, value: p.chop }))));
+          (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(mrSeries.map((p) => ({ time: p.time as Time, value: p.adx }))));
+          const mrMarkers: SeriesMarker<Time>[] = (computedOverlays.classicCombo?.MARKET_REGIME.markers ?? []).map((m) => ({
+            time: m.time as Time,
+            position: m.position,
+            color: m.color,
+            shape: m.shape,
+            text: m.text,
+          }));
+          primary.setMarkers(sanitizeMarkers(mrMarkers));
         }
         return;
       }
@@ -2723,17 +3831,19 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
         if (epSeries.length > 0) {
           hist?.setData(
-            epSeries.map((p) => ({
-              time: p.time as Time,
-              value: Number.isFinite(p.leadImpulse) ? p.leadImpulse : 0,
-              color: p.leadImpulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
-            }))
+            sanitizeHistData(
+              epSeries.map((p) => ({
+                time: p.time as Time,
+                value: Number.isFinite(p.leadImpulse) ? p.leadImpulse : 0,
+                color: p.leadImpulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
+              }))
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            epSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.signalLine) ? p.signalLine : 0 }))
+            sanitizeLineData(epSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.signalLine) ? p.signalLine : 0 })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            epSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.composite) ? p.composite : 0 }))
+            sanitizeLineData(epSeries.map((p) => ({ time: p.time as Time, value: Number.isFinite(p.composite) ? p.composite : 0 })))
           );
           const epMarkers: SeriesMarker<Time>[] = epSeries
             .filter((p) => p.signal !== null)
@@ -2747,37 +3857,43 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 text: `${p.signal} %${p.strength}`,
               };
             });
-          primary.setMarkers(epMarkers);
+          primary.setMarkers(sanitizeMarkers(epMarkers));
         }
         return;
       }
 
       if (panelType === 'NEXUS_POWER') {
         (aux1 as ISeriesApi<'Histogram'>)?.setData(
-          safeCandles.map((c, i) => {
-            const avgVol = Math.max(computedOverlays.volSma20[i] || c.volume || 1, 1e-9);
-            const relDelta = (computedOverlays.cvdDelta[i] / avgVol) * 42;
-            const clamped = Number.isFinite(relDelta) ? Math.max(-48, Math.min(48, relDelta)) : 0;
-            return {
-              time: c.time as Time,
-              value: clamped,
-              color: clamped >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
-            };
-          })
+          sanitizeHistData(
+            safeCandles.map((c, i) => {
+              const avgVol = Math.max(computedOverlays.volSma20[i] || c.volume || 1, 1e-9);
+              const relDelta = (computedOverlays.cvdDelta[i] / avgVol) * 42;
+              const clamped = Number.isFinite(relDelta) ? Math.max(-48, Math.min(48, relDelta)) : 0;
+              return {
+                time: c.time as Time,
+                value: clamped,
+                color: clamped >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
+              };
+            })
+          )
         );
         (aux2 as ISeriesApi<'Line'>)?.setData(
-          safeCandles.map((c, i) => ({
-            time: c.time as Time,
-            value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 65 : 0,
-          }))
+          sanitizeLineData(
+            safeCandles.map((c, i) => ({
+              time: c.time as Time,
+              value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 65 : 0,
+            }))
+          )
         );
         const bubSeries = assessment?.bub3?.series;
         if (bubSeries && bubSeries.length > 0) {
           (primary as ISeriesApi<'Line'>).setData(
-            bubSeries.map((p) => ({
-              time: p.time as Time,
-              value: Number.isFinite(p.bub3) ? p.bub3 : 0,
-            }))
+            sanitizeLineData(
+              bubSeries.map((p) => ({
+                time: p.time as Time,
+                value: Number.isFinite(p.bub3) ? p.bub3 : 0,
+              }))
+            )
           );
           const bubMarkers: SeriesMarker<Time>[] = bubSeries
             .filter((p) => p.signal !== null)
@@ -2786,15 +3902,17 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'DİP' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'DİP' ? '#10b981' : '#ef4444',
               shape: p.signal === 'DİP' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal} ${p.strength}`,
+              text: `${p.signal === 'DİP' ? 'DİP AL' : 'TEPE SAT'} %${Math.max(55, Math.min(97, Math.round(p.strength)))}`,
             }));
-          primary.setMarkers(bubMarkers);
+          primary.setMarkers(sanitizeMarkers(bubMarkers));
         } else {
           (primary as ISeriesApi<'Line'>).setData(
-            safeCandles.map((c, i) => ({
-              time: c.time as Time,
-              value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 50 : 0,
-            }))
+            sanitizeLineData(
+              safeCandles.map((c, i) => ({
+                time: c.time as Time,
+                value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 50 : 0,
+              }))
+            )
           );
           primary.setMarkers([]);
         }
@@ -2805,23 +3923,29 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const bubSeries = assessment?.bub3?.series;
         if (bubSeries && bubSeries.length > 0) {
           (aux1 as ISeriesApi<'Histogram'>)?.setData(
-            bubSeries.map((p) => ({
-              time: p.time as Time,
-              value: Number.isFinite(p.macdHist) ? p.macdHist : 0,
-              color: p.macdHist >= 0 ? 'rgba(16,185,129,0.38)' : 'rgba(239,68,68,0.38)',
-            }))
+            sanitizeHistData(
+              bubSeries.map((p) => ({
+                time: p.time as Time,
+                value: Number.isFinite(p.macdHist) ? p.macdHist : 0,
+                color: p.macdHist >= 0 ? 'rgba(16,185,129,0.38)' : 'rgba(239,68,68,0.38)',
+              }))
+            )
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(
-            bubSeries.map((p) => ({
-              time: p.time as Time,
-              value: Number.isFinite(p.stochK) ? p.stochK : 50,
-            }))
+            sanitizeLineData(
+              bubSeries.map((p) => ({
+                time: p.time as Time,
+                value: Number.isFinite(p.stochK) ? p.stochK : 50,
+              }))
+            )
           );
           (primary as ISeriesApi<'Line'>).setData(
-            bubSeries.map((p) => ({
-              time: p.time as Time,
-              value: Number.isFinite(p.bub3) ? p.bub3 : 0,
-            }))
+            sanitizeLineData(
+              bubSeries.map((p) => ({
+                time: p.time as Time,
+                value: Number.isFinite(p.bub3) ? p.bub3 : 0,
+              }))
+            )
           );
           const bubMarkers: SeriesMarker<Time>[] = bubSeries
             .filter((p) => p.signal !== null)
@@ -2830,26 +3954,30 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'DİP' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'DİP' ? '#10b981' : '#ef4444',
               shape: p.signal === 'DİP' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal} ${p.strength}`,
+              text: `${p.signal === 'DİP' ? 'DİP AL' : 'TEPE SAT'} %${Math.max(55, Math.min(97, Math.round(p.strength)))}`,
             }));
-          primary.setMarkers(bubMarkers);
+          primary.setMarkers(sanitizeMarkers(bubMarkers));
         } else {
           (aux1 as ISeriesApi<'Histogram'>)?.setData(
-            safeCandles.map((c, i) => {
-              const v = Number.isFinite(computedOverlays.macd.hist[i]) ? computedOverlays.macd.hist[i] : 0;
-              return {
-                time: c.time as Time,
-                value: v,
-                color: v >= 0 ? 'rgba(16,185,129,0.38)' : 'rgba(239,68,68,0.38)',
-              };
-            })
+            sanitizeHistData(
+              safeCandles.map((c, i) => {
+                const v = Number.isFinite(computedOverlays.macd.hist[i]) ? computedOverlays.macd.hist[i] : 0;
+                return {
+                  time: c.time as Time,
+                  value: v,
+                  color: v >= 0 ? 'rgba(16,185,129,0.38)' : 'rgba(239,68,68,0.38)',
+                };
+              })
+            )
           );
           (aux2 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.stoch.k));
           (primary as ISeriesApi<'Line'>).setData(
-            safeCandles.map((c, i) => ({
-              time: c.time as Time,
-              value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 50 : 0,
-            }))
+            sanitizeLineData(
+              safeCandles.map((c, i) => ({
+                time: c.time as Time,
+                value: Number.isFinite(computedOverlays.invFisher[i]) ? computedOverlays.invFisher[i] * 50 : 0,
+              }))
+            )
           );
           primary.setMarkers([]);
         }
@@ -2857,94 +3985,156 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
 
       if (panelType === 'RSI') {
+        const rsiCombo = computedOverlays.classicCombo?.RSI;
+        if (rsiCombo?.rsiBbUpper) {
+          (aux2 as ISeriesApi<'Line'>)?.setData(toLineData(rsiCombo.rsiBbUpper));
+        }
+        if (rsiCombo?.rsiBbLower) {
+          aux3?.setData(toLineData(rsiCombo.rsiBbLower));
+        }
         (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.rsi));
         (aux1 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.rsiSignal));
+        primary.setMarkers(
+          sanitizeMarkers(
+            (rsiCombo?.markers ?? []).map((m) => ({
+              time: m.time as Time,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            }))
+          )
+        );
         return;
       }
 
       if (panelType === 'STOCHRSI') {
         (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.stoch.k));
         (aux1 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.stoch.d));
+        primary.setMarkers(
+          sanitizeMarkers(
+            (computedOverlays.classicCombo?.STOCHRSI.markers ?? []).map((m) => ({
+              time: m.time as Time,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            }))
+          )
+        );
         return;
       }
 
       if (panelType === 'MACD') {
         (aux1 as ISeriesApi<'Histogram'>)?.setData(
-          safeCandles.map((c, i) => {
-            const cur = Number.isFinite(computedOverlays.macd.hist[i]) ? computedOverlays.macd.hist[i] : 0;
-            const prev = i > 0 && Number.isFinite(computedOverlays.macd.hist[i - 1]) ? computedOverlays.macd.hist[i - 1] : 0;
-            const color =
-              cur >= 0
-                ? cur >= prev
-                  ? 'rgba(16,185,129,0.8)'
-                  : 'rgba(16,185,129,0.35)'
-                : cur <= prev
-                ? 'rgba(239,68,68,0.8)'
-                : 'rgba(239,68,68,0.35)';
-            return { time: c.time as Time, value: cur, color };
-          })
+          sanitizeHistData(
+            safeCandles.map((c, i) => {
+              const cur = Number.isFinite(computedOverlays.macd.hist[i]) ? computedOverlays.macd.hist[i] : 0;
+              const prev = i > 0 && Number.isFinite(computedOverlays.macd.hist[i - 1]) ? computedOverlays.macd.hist[i - 1] : 0;
+              const color =
+                cur >= 0
+                  ? cur >= prev
+                    ? 'rgba(16,185,129,0.8)'
+                    : 'rgba(16,185,129,0.35)'
+                  : cur <= prev
+                  ? 'rgba(239,68,68,0.8)'
+                  : 'rgba(239,68,68,0.35)';
+              return { time: c.time as Time, value: cur, color };
+            })
+          )
         );
         (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.macd.macd));
         (aux2 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.macd.signal));
+        primary.setMarkers(
+          sanitizeMarkers(
+            (computedOverlays.classicCombo?.MACD.markers ?? []).map((m) => ({
+              time: m.time as Time,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            }))
+          )
+        );
         return;
       }
 
       if (panelType === 'OBV_CVD') {
         (aux1 as ISeriesApi<'Histogram'>)?.setData(
-          safeCandles.map((c, i) => {
-            const val = Number.isFinite(computedOverlays.cvdDelta[i]) ? computedOverlays.cvdDelta[i] : 0;
-            return {
-              time: c.time as Time,
-              value: val,
-              color: val >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
-            };
-          })
+          sanitizeHistData(
+            safeCandles.map((c, i) => {
+              const val = Number.isFinite(computedOverlays.cvdDelta[i]) ? computedOverlays.cvdDelta[i] : 0;
+              return {
+                time: c.time as Time,
+                value: val,
+                color: val >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)',
+              };
+            })
+          )
         );
         (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.cvd));
         (aux2 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.cvdEma));
+        primary.setMarkers(
+          sanitizeMarkers(
+            (computedOverlays.classicCombo?.OBV_CVD.markers ?? []).map((m) => ({
+              time: m.time as Time,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            }))
+          )
+        );
         return;
       }
 
       if (panelType === 'WAVETREND') {
         (primary as ISeriesApi<'Line'>).setData(toLineData(computedOverlays.wt.wt1));
         (aux1 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.wt.wt2));
+        primary.setMarkers(
+          sanitizeMarkers(
+            (computedOverlays.classicCombo?.WAVETREND.markers ?? []).map((m) => ({
+              time: m.time as Time,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            }))
+          )
+        );
         return;
       }
 
       if (panelType === 'SQUEEZE') {
         const hist = primary as ISeriesApi<'Histogram'>;
         hist.setData(
-          safeCandles.map((c, i) => {
-            const cur = Number.isFinite(computedOverlays.sqz.momentum[i]) ? computedOverlays.sqz.momentum[i] : 0;
-            const prev =
-              i > 0 && Number.isFinite(computedOverlays.sqz.momentum[i - 1])
-                ? computedOverlays.sqz.momentum[i - 1]
-                : 0;
-            const color =
-              cur >= 0
-                ? cur >= prev
-                  ? '#10b981'
-                  : 'rgba(16,185,129,0.45)'
-                : cur <= prev
-                ? '#ef4444'
-                : 'rgba(239,68,68,0.45)';
-            return { time: c.time as Time, value: cur, color };
-          })
+          sanitizeHistData(
+            safeCandles.map((c, i) => {
+              const cur = Number.isFinite(computedOverlays.sqz.momentum[i]) ? computedOverlays.sqz.momentum[i] : 0;
+              const prev =
+                i > 0 && Number.isFinite(computedOverlays.sqz.momentum[i - 1])
+                  ? computedOverlays.sqz.momentum[i - 1]
+                  : 0;
+              const color =
+                cur >= 0
+                  ? cur >= prev
+                    ? '#10b981'
+                    : 'rgba(16,185,129,0.45)'
+                  : cur <= prev
+                  ? '#ef4444'
+                  : 'rgba(239,68,68,0.45)';
+              return { time: c.time as Time, value: cur, color };
+            })
+          )
         );
-        const sqzMarkers: SeriesMarker<Time>[] = [];
-        for (let i = 1; i < safeCandles.length; i++) {
-          if (computedOverlays.sqz.squeezeOn[i - 1] === 1 && computedOverlays.sqz.squeezeOn[i] === 0) {
-            const bull = computedOverlays.sqz.momentum[i] >= 0;
-            sqzMarkers.push({
-              time: safeCandles[i].time as Time,
-              position: bull ? 'belowBar' : 'aboveBar',
-              color: '#f59e0b',
-              shape: bull ? 'arrowUp' : 'arrowDown',
-              text: 'PATLAMA',
-            });
-          }
-        }
-        hist.setMarkers(sqzMarkers);
+        const comboSqzMarkers = (computedOverlays.classicCombo?.SQUEEZE.markers ?? []).map((m) => ({
+          time: m.time as Time,
+          position: m.position,
+          color: m.color,
+          shape: m.shape,
+          text: m.text,
+        }));
+        hist.setMarkers(sanitizeMarkers(comboSqzMarkers));
         return;
       }
 
@@ -2952,27 +4142,36 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const rm = computedOverlays.nqSuite.reversalMatrix.series;
         if (rm.length > 0) {
           hist?.setData(
-            rm.map((p) => ({
-              time: p.time as Time,
-              value: p.netBias,
-              color: p.netBias >= 0 ? 'rgba(16,185,129,0.52)' : 'rgba(244,63,94,0.52)',
-            }))
-          );
-          (aux1 as ISeriesApi<'Line'>)?.setData(rm.map((p) => ({ time: p.time as Time, value: p.topScore })));
-          (primary as ISeriesApi<'Line'>).setData(rm.map((p) => ({ time: p.time as Time, value: p.bottomScore })));
-          const rmMarkers: SeriesMarker<Time>[] = rm
-            .filter((p) => p.signal !== null)
-            .map((p) => {
-              const bull = p.signal === 'DİP ADAYI' || p.signal === 'GÜÇLÜ DİP';
-              return {
+            sanitizeHistData(
+              rm.map((p) => ({
                 time: p.time as Time,
-                position: bull ? 'belowBar' : 'aboveBar',
-                color: bull ? '#10b981' : '#f43f5e',
-                shape: bull ? 'arrowUp' : 'arrowDown',
-                text: p.signal!,
-              };
+                value: p.netBias,
+                color: p.netBias >= 0 ? 'rgba(16,185,129,0.52)' : 'rgba(244,63,94,0.52)',
+              }))
+            )
+          );
+          (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(rm.map((p) => ({ time: p.time as Time, value: p.topScore }))));
+          (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(rm.map((p) => ({ time: p.time as Time, value: p.bottomScore }))));
+          const rmMarkers: SeriesMarker<Time>[] = [];
+          let lastBullIdx = -99;
+          let lastBearIdx = -99;
+          rm.forEach((p, idx) => {
+            if (!p.signal) return;
+            const bull = p.signal === 'DİP ADAYI' || p.signal === 'GÜÇLÜ DİP';
+            if (bull && idx - lastBullIdx < 7) return;
+            if (!bull && idx - lastBearIdx < 7) return;
+            if (bull) lastBullIdx = idx;
+            else lastBearIdx = idx;
+            const pct = Math.max(58, Math.min(97, Math.round(bull ? p.bottomScore : p.topScore)));
+            rmMarkers.push({
+              time: p.time as Time,
+              position: bull ? 'belowBar' : 'aboveBar',
+              color: bull ? '#10b981' : '#f43f5e',
+              shape: bull ? 'arrowUp' : 'arrowDown',
+              text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
             });
-          primary.setMarkers(rmMarkers);
+          });
+          primary.setMarkers(sanitizeMarkers(rmMarkers));
         }
         return;
       }
@@ -2981,28 +4180,43 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const fp = computedOverlays.nqSuite.flowPulse.series;
         if (fp.length > 0) {
           hist?.setData(
-            fp.map((p) => ({
-              time: p.time as Time,
-              value: p.deltaBase,
-              color: p.deltaBase >= 0 ? 'rgba(16,185,129,0.48)' : 'rgba(244,63,94,0.48)',
-            }))
+            sanitizeHistData(
+              fp.map((p) => ({
+                time: p.time as Time,
+                value: p.deltaBase,
+                color: p.deltaBase >= 0 ? 'rgba(16,185,129,0.48)' : 'rgba(244,63,94,0.48)',
+              }))
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            fp.map((p) => ({ time: p.time as Time, value: p.imbalance * 100 }))
+            sanitizeLineData(fp.map((p) => ({ time: p.time as Time, value: p.imbalance * 100 })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            fp.map((p) => ({ time: p.time as Time, value: p.rollingCvd }))
+            sanitizeLineData(
+              fp.map((p) => ({
+                time: p.time as Time,
+                value: typeof p.flowScore === 'number' ? p.flowScore : p.imbalance * 100,
+              }))
+            )
           );
           const fpMarkers: SeriesMarker<Time>[] = fp
-            .filter((p) => p.absorptionTag !== null)
-            .map((p) => ({
-              time: p.time as Time,
-              position: p.absorptionTag === 'BULL_ABSORB' ? 'belowBar' : 'aboveBar',
-              color: p.absorptionTag === 'BULL_ABSORB' ? '#10b981' : '#f43f5e',
-              shape: 'circle',
-              text: p.absorptionTag === 'BULL_ABSORB' ? 'EMİLİM+' : 'EMİLİM-',
-            }));
-          primary.setMarkers(fpMarkers);
+            .filter((p) => p.flowSignal != null || p.absorptionTag !== null)
+            .map((p) => {
+              const sig =
+                p.flowSignal ??
+                (p.absorptionTag === 'BULL_ABSORB' ? 'DİP AL' : 'TEPE SAT');
+              const isBull = sig === 'DİP AL' || sig === 'AL';
+              const scoreAbs = Math.abs(typeof p.flowScore === 'number' ? p.flowScore : p.imbalance * 100);
+              const pct = Math.max(60, Math.min(96, Math.round(58 + scoreAbs * 0.42 + (p.rvol >= 1.3 ? 6 : 0))));
+              return {
+                time: p.time as Time,
+                position: isBull ? 'belowBar' : 'aboveBar',
+                color: sig === 'DİP AL' ? '#14b8a6' : sig === 'AL' ? '#10b981' : sig === 'TEPE SAT' ? '#fb923c' : '#f43f5e',
+                shape: isBull ? 'arrowUp' : 'arrowDown',
+                text: `${sig} %${pct}`,
+              };
+            });
+          primary.setMarkers(sanitizeMarkers(fpMarkers));
         }
         return;
       }
@@ -3011,47 +4225,65 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const mv = computedOverlays.nqSuite.momentumVector.series;
         if (mv.length > 0) {
           hist?.setData(
-            mv.map((p) => ({
-              time: p.time as Time,
-              value: p.velocity * 100,
-              color: p.velocity >= 0 ? 'rgba(16,185,129,0.52)' : 'rgba(244,63,94,0.52)',
-            }))
+            sanitizeHistData(
+              mv.map((p) => ({
+                time: p.time as Time,
+                value: p.velocity * 100,
+                color: p.velocity >= 0 ? 'rgba(16,185,129,0.52)' : 'rgba(244,63,94,0.52)',
+              }))
+            )
           );
-          (aux1 as ISeriesApi<'Line'>)?.setData(mv.map((p) => ({ time: p.time as Time, value: p.upperBand * 100 })));
-          (aux2 as ISeriesApi<'Line'>)?.setData(mv.map((p) => ({ time: p.time as Time, value: p.lowerBand * 100 })));
-          (primary as ISeriesApi<'Line'>).setData(mv.map((p) => ({ time: p.time as Time, value: p.m * 100 })));
+          (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(mv.map((p) => ({ time: p.time as Time, value: p.upperBand * 100 }))));
+          (aux2 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(mv.map((p) => ({ time: p.time as Time, value: p.lowerBand * 100 }))));
+          (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(mv.map((p) => ({ time: p.time as Time, value: p.m * 100 }))));
           const mvMarkers: SeriesMarker<Time>[] = mv
-            .filter((p) => p.signal !== null)
-            .map((p) => ({
-              time: p.time as Time,
-              position: p.signal === 'BULL_TURN' ? 'belowBar' : 'aboveBar',
-              color: p.signal === 'BULL_TURN' ? '#10b981' : '#f43f5e',
-              shape: p.signal === 'BULL_TURN' ? 'arrowUp' : 'arrowDown',
-              text: p.signal === 'BULL_TURN' ? 'DÖNÜŞ↑' : 'DÖNÜŞ↓',
-            }));
-          primary.setMarkers(mvMarkers);
+            .filter((p) => p.actionTag != null || p.signal !== null)
+            .map((p) => {
+              const tag = p.actionTag ?? (p.signal === 'BULL_TURN' ? 'DİP AL' : 'TEPE SAT');
+              const isBull = tag === 'DİP AL' || tag === 'AL';
+              const pct = Math.max(60, Math.min(96, Math.round(58 + Math.abs(p.m) * 42)));
+              return {
+                time: p.time as Time,
+                position: isBull ? 'belowBar' : 'aboveBar',
+                color: tag === 'DİP AL' ? '#14b8a6' : tag === 'AL' ? '#10b981' : tag === 'TEPE SAT' ? '#f59e0b' : '#f43f5e',
+                shape: isBull ? 'arrowUp' : 'arrowDown',
+                text: `${tag} %${pct}`,
+              };
+            });
+          primary.setMarkers(sanitizeMarkers(mvMarkers));
         }
         return;
       }
 
       if (panelType === 'NQ_DIVERGENCE_GRAPH') {
         const dg = computedOverlays.nqSuite.divergenceGraph.series;
+        const evs = computedOverlays.nqSuite.divergenceGraph.events;
         if (dg.length > 0) {
-          (aux1 as ISeriesApi<'Line'>)?.setData(dg.map((p) => ({ time: p.time as Time, value: p.cvdNorm * 100 })));
-          (primary as ISeriesApi<'Line'>).setData(dg.map((p) => ({ time: p.time as Time, value: p.m * 100 })));
+          (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(dg.map((p) => ({ time: p.time as Time, value: p.cvdNorm * 100 }))));
+          (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(dg.map((p) => ({ time: p.time as Time, value: p.m * 100 }))));
           const dgMarkers: SeriesMarker<Time>[] = dg
             .filter((p) => p.eventKind !== null)
             .map((p) => {
               const bull = p.eventKind!.includes('BULL');
+              const isHidden = p.eventKind!.startsWith('HID');
+              const matchedEv = evs.find((e) => e.confirmedTime === p.time && e.kind === p.eventKind);
+              const pct = Math.max(62, Math.min(96, Math.round(matchedEv?.strength ?? 76)));
+              const label = isHidden
+                ? bull
+                  ? 'GİZLİ AL'
+                  : 'GİZLİ SAT'
+                : bull
+                ? 'DİP AL'
+                : 'TEPE SAT';
               return {
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
-                color: p.eventKind!.startsWith('HID') ? '#f59e0b' : bull ? '#10b981' : '#f43f5e',
+                color: isHidden ? '#f59e0b' : bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${p.eventKind} (${p.lagBars ?? 0}b)`,
+                text: `${label} %${pct}`,
               };
             });
-          primary.setMarkers(dgMarkers);
+          primary.setMarkers(sanitizeMarkers(dgMarkers));
         }
         return;
       }
@@ -3060,26 +4292,61 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const pr = computedOverlays.nqSuite.pressureRadar.series;
         if (pr.length > 0) {
           hist?.setData(
-            pr.map((p) => ({
-              time: p.time as Time,
-              value: p.oiDeltaLog !== null ? p.oiDeltaLog * 1000 : 0,
-              color: (p.oiDeltaLog ?? 0) >= 0 ? 'rgba(16,185,129,0.5)' : 'rgba(244,63,94,0.5)',
-            }))
+            sanitizeHistData(
+              pr.map((p) => ({
+                time: p.time as Time,
+                value: p.oiDeltaLog !== null ? p.oiDeltaLog * 1000 : 0,
+                color: (p.oiDeltaLog ?? 0) >= 0 ? 'rgba(16,185,129,0.5)' : 'rgba(244,63,94,0.5)',
+              }))
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            pr.map((p) =>
-              p.premiumPct !== null && Number.isFinite(p.premiumPct)
-                ? { time: p.time as Time, value: p.premiumPct * 100 }
-                : { time: p.time as Time }
+            sanitizeLineData(
+              pr.map((p) =>
+                p.premiumPct !== null && Number.isFinite(p.premiumPct)
+                  ? { time: p.time as Time, value: p.premiumPct * 100 }
+                  : { time: p.time as Time }
+              )
             )
           );
           (primary as ISeriesApi<'Line'>).setData(
-            pr.map((p) =>
-              p.fundingBps !== null && Number.isFinite(p.fundingBps)
-                ? { time: p.time as Time, value: p.fundingBps }
-                : { time: p.time as Time }
+            sanitizeLineData(
+              pr.map((p) =>
+                p.fundingBps !== null && Number.isFinite(p.fundingBps)
+                  ? { time: p.time as Time, value: p.fundingBps }
+                  : { time: p.time as Time }
+              )
             )
           );
+          const prMarkers: SeriesMarker<Time>[] = [];
+          let lastPrIdx = -99;
+          pr.forEach((p, idx) => {
+            if (idx === 0 || idx - lastPrIdx < 8 || !safeCandles[idx]?.isClosed) return;
+            const cz = p.crowdingZ ?? 0;
+            const oiD = p.oiDeltaLog ?? 0;
+            if (cz <= -1.3 && oiD > 0) {
+              const pct = Math.max(60, Math.min(92, Math.round(64 + Math.abs(cz) * 10)));
+              prMarkers.push({
+                time: p.time as Time,
+                position: 'belowBar',
+                color: '#10b981',
+                shape: 'arrowUp',
+                text: `DİP AL %${pct}`,
+              });
+              lastPrIdx = idx;
+            } else if (cz >= 1.3 && oiD > 0) {
+              const pct = Math.max(60, Math.min(92, Math.round(64 + Math.abs(cz) * 10)));
+              prMarkers.push({
+                time: p.time as Time,
+                position: 'aboveBar',
+                color: '#f43f5e',
+                shape: 'arrowDown',
+                text: `TEPE SAT %${pct}`,
+              });
+              lastPrIdx = idx;
+            }
+          });
+          primary.setMarkers(sanitizeMarkers(prMarkers));
         }
         return;
       }
@@ -3088,23 +4355,41 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ic = computedOverlays.nqSuite.impulseCompression.series;
         if (ic.length > 0) {
           hist?.setData(
-            ic.map((p) => ({
-              time: p.time as Time,
-              value: p.impulse * 25,
-              color:
-                p.phase === 'SIKIŞMA'
-                  ? 'rgba(245,158,11,0.55)'
-                  : p.impulse >= 0
-                  ? 'rgba(16,185,129,0.55)'
-                  : 'rgba(244,63,94,0.55)',
-            }))
+            sanitizeHistData(
+              ic.map((p) => ({
+                time: p.time as Time,
+                value: p.impulse * 25,
+                color:
+                  p.phase === 'SIKIŞMA'
+                    ? 'rgba(245,158,11,0.55)'
+                    : p.impulse >= 0
+                    ? 'rgba(16,185,129,0.55)'
+                    : 'rgba(244,63,94,0.55)',
+              }))
+            )
           );
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            ic.map((p) => ({ time: p.time as Time, value: p.volAccel * 100 }))
+            sanitizeLineData(ic.map((p) => ({ time: p.time as Time, value: p.volAccel * 100 })))
           );
           (primary as ISeriesApi<'Line'>).setData(
-            ic.map((p) => ({ time: p.time as Time, value: p.composite * 100 }))
+            sanitizeLineData(ic.map((p) => ({ time: p.time as Time, value: p.composite * 100 })))
           );
+          const icMarkers: SeriesMarker<Time>[] = ic
+            .filter((p) => p.signal != null)
+            .map((p) => {
+              const sig = p.signal!;
+              const isBull = sig === 'PATLAMA AL' || sig === 'DİP AL';
+              const isSqueeze = sig === 'SIKIŞMA';
+              const pct = Math.max(58, Math.min(96, Math.round(56 + Math.abs(p.composite) * 38)));
+              return {
+                time: p.time as Time,
+                position: isSqueeze ? 'inBar' : isBull ? 'belowBar' : 'aboveBar',
+                color: isSqueeze ? '#f59e0b' : sig === 'DİP AL' ? '#14b8a6' : isBull ? '#10b981' : '#f43f5e',
+                shape: isSqueeze ? 'circle' : isBull ? 'arrowUp' : 'arrowDown',
+                text: `${sig} %${pct}`,
+              };
+            });
+          primary.setMarkers(sanitizeMarkers(icMarkers));
         }
         return;
       }
@@ -3113,40 +4398,75 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const pc = computedOverlays.nqSuite.probabilityCompass.series;
         if (pc.length > 0) {
           (aux1 as ISeriesApi<'Line'>)?.setData(
-            pc.map((p) =>
-              p.pTpFirst !== null && Number.isFinite(p.pTpFirst)
-                ? { time: p.time as Time, value: p.pTpFirst * 100 }
-                : { time: p.time as Time }
+            sanitizeLineData(
+              pc.map((p) =>
+                p.pTpFirst !== null && Number.isFinite(p.pTpFirst)
+                  ? { time: p.time as Time, value: p.pTpFirst * 100 }
+                  : { time: p.time as Time }
+              )
             )
           );
           (primary as ISeriesApi<'Line'>).setData(
-            pc.map((p) =>
-              p.pNetWin !== null && Number.isFinite(p.pNetWin)
-                ? { time: p.time as Time, value: p.pNetWin * 100 }
-                : { time: p.time as Time }
+            sanitizeLineData(
+              pc.map((p) =>
+                p.pNetWin !== null && Number.isFinite(p.pNetWin)
+                  ? { time: p.time as Time, value: p.pNetWin * 100 }
+                  : { time: p.time as Time }
+              )
             )
           );
+          const pcMarkers: SeriesMarker<Time>[] = [];
+          let lastIdx = -99;
+          pc.forEach((p, idx) => {
+            if (p.isInsufficientSample || p.pNetWin === null || idx - lastIdx < 10) return;
+            const mvPt = computedOverlays.nqSuite.momentumVector.series[idx];
+            const isLong = (mvPt?.m ?? 0) >= 0;
+            if (p.pNetWin >= 0.62) {
+              lastIdx = idx;
+              pcMarkers.push({
+                time: p.time as Time,
+                position: isLong ? 'belowBar' : 'aboveBar',
+                color: isLong ? '#10b981' : '#f43f5e',
+                shape: isLong ? 'arrowUp' : 'arrowDown',
+                text: `${isLong ? 'AL' : 'SAT'} %${Math.round(p.pNetWin * 100)}`,
+              });
+            }
+          });
+          primary.setMarkers(sanitizeMarkers(pcMarkers));
         }
         return;
       }
 
       (primary as ISeriesApi<'Histogram'>).setData(
-        safeCandles.map((c, i) => {
-          const isSpike = computedOverlays.rvol[i] >= 1.8;
-          return {
-            time: c.time as Time,
-            value: c.volume,
-            color: isSpike
-              ? c.close >= c.open
-                ? '#22c55e'
-                : '#f43f5e'
-              : c.close >= c.open
-              ? 'rgba(16,185,129,0.5)'
-              : 'rgba(239,68,68,0.5)',
-          };
-        })
+        sanitizeHistData(
+          safeCandles.map((c, i) => {
+            const isSpike = computedOverlays.rvol[i] >= 1.8;
+            return {
+              time: c.time as Time,
+              value: Number.isFinite(c.volume) ? c.volume : 0,
+              color: isSpike
+                ? c.close >= c.open
+                  ? '#22c55e'
+                  : '#f43f5e'
+                : c.close >= c.open
+                ? 'rgba(16,185,129,0.5)'
+                : 'rgba(239,68,68,0.5)',
+            };
+          })
+        )
       );
       (aux1 as ISeriesApi<'Line'>)?.setData(toLineData(computedOverlays.volSma20));
+      primary.setMarkers(
+        sanitizeMarkers(
+          (computedOverlays.classicCombo?.VOLUME.markers ?? []).map((m) => ({
+            time: m.time as Time,
+            position: m.position,
+            color: m.color,
+            shape: m.shape,
+            text: m.text,
+          }))
+        )
+      );
     };
 
     updateSubSeries(sub1Set);
@@ -3171,36 +4491,1077 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         sub2Chart?.timeScale().fitContent();
       }
     }
-  }, [symbol, timeframe, safeCandles, computedOverlays, overlays, assessment, subPanel1, subPanel2, theme]);
 
-  // Sync Native LightweightCharts Primitive (Zero-Drift AutoFib Retracement + Extension, Trendlines, S/R, Formations)
+    lastFullRenderRef.current = renderStructKey;
+    lastRenderedCandleTimeRef.current = lastC?.time ?? -Infinity;
+    lastRenderedFirstTimeRef.current = safeCandles[0]?.time ?? -Infinity;
+    } catch (err) {
+      lastFullRenderRef.current = '';
+      lastRenderedCandleTimeRef.current = -Infinity;
+      lastRenderedFirstTimeRef.current = -Infinity;
+      console.warn('[ChartWorkspace] chart sync recovery:', err);
+    }
+  }, [symbol, timeframe, safeCandles, computedOverlays, overlays, assessment, subPanel1, subPanel2, theme, priceAlerts, isCleanChart]);
+
+  // Sync Native LightweightCharts Primitive (Zero-Drift AutoFib, Thin Trendlines, S/R, Kumo Cloud, PatternOverlay)
   useEffect(() => {
-    geoPrimitiveRef.current?.setData({
-      geo: autoGeometry,
-      overlays,
-      candles: safeCandles,
-      isDark,
-      focusedEvidenceId,
-      selectedFormationId,
-    });
-  }, [autoGeometry, overlays, safeCandles, isDark, focusedEvidenceId, selectedFormationId]);
+    const ichimokuCloud =
+      !isCleanChart &&
+      (overlays.ichimoku || overlays.nqIchimokuFusion) &&
+      computedOverlays?.ichi &&
+      computedOverlays.ichi.spanA.length === closedGeoCandles.length
+        ? closedGeoCandles
+            .map((c, i) => ({
+              time: c.time,
+              spanA: computedOverlays.ichi.spanA[i],
+              spanB: computedOverlays.ichi.spanB[i],
+            }))
+            .filter((p) => Number.isFinite(p.spanA) && Number.isFinite(p.spanB))
+        : undefined;
+
+    try {
+      geoPrimitiveRef.current?.setData({
+        geo: isCleanChart ? null : autoGeometry,
+        overlays: isCleanChart
+          ? {
+              ...overlays,
+              supportResistance: false,
+              trendlines: false,
+              fibonacci: false,
+              patternOverlay: false,
+              ichimoku: false,
+              nqIchimokuFusion: false,
+              utNadaraya: false,
+              nqStructureAtlas: false,
+              nqCompressionCorridor: false,
+              obFvg: false,
+            }
+          : overlays,
+        candles: closedGeoCandles,
+        isDark,
+        focusedEvidenceId: isCleanChart ? null : focusedEvidenceId,
+        selectedFormationId: isCleanChart ? null : selectedFormationId,
+        ichimokuCloud,
+      });
+    } catch {
+      // Ignore if primitive chart was disposed
+    }
+  }, [autoGeometry, overlays, closedGeoCandles, isDark, focusedEvidenceId, selectedFormationId, computedOverlays?.ichi, isCleanChart]);
 
   const lastCandle = candles[candles.length - 1];
   const livePrice = ticker?.lastPrice || lastCandle?.close || 0;
   const pct24h = ticker?.priceChangePercent ?? null;
   const inWatchlist = watchlist.includes(symbol);
 
+  const symbolActiveAlerts = useMemo(
+    () => priceAlerts.filter((a) => a.symbol === symbol && a.active),
+    [priceAlerts, symbol]
+  );
+
+  const activeOverlayLabels = useMemo(() => {
+    const labels: string[] = [];
+    if (overlays.utBot) labels.push('UT Bot');
+    if (overlays.supertrend) labels.push('Supertrend');
+    if (overlays.supportResistance) labels.push('D/D');
+    if (overlays.trendlines) labels.push('Trend');
+    if (overlays.fibonacci) labels.push('AutoFib');
+    if (overlays.patternOverlay) {
+      const topFm = autoGeometry?.formations?.[0]?.name;
+      labels.push(topFm ? `Formasyon (${topFm})` : 'Formasyon');
+    }
+    if (overlays.utNadaraya) labels.push('UT + Nadaraya');
+    if (overlays.ichimoku) labels.push('Kumo');
+    if (overlays.nqIchimokuFusion) labels.push('Ichimoku-Fusion');
+    if (overlays.nqKernelFusion) labels.push('KernelFusion');
+    if (overlays.nqUtFusionX) labels.push('UT Fusion X');
+    if (overlays.nqVectorTrend) labels.push('VectorTrend');
+    if (overlays.nqStructureAtlas) labels.push('Structure Atlas');
+    if (overlays.nqCompressionCorridor) labels.push('Compression');
+    if (overlays.bollinger) labels.push('BB');
+    if (overlays.keltner) labels.push('Keltner');
+    if (overlays.hullSuite) labels.push('Hull');
+    if (overlays.sslHybrid) labels.push('SSL');
+    if (overlays.nwEnvelope) labels.push('NW Zarf');
+    if (overlays.avwap) labels.push('AVWAP');
+    if (overlays.vwap) labels.push('VWAP');
+    if (overlays.volumeProfile) labels.push('VP');
+    if (overlays.obFvg) labels.push('SMC');
+    if (overlays.markers) labels.push('Sinyaller');
+    return labels.slice(0, 7);
+  }, [overlays, autoGeometry?.formations]);
+
+  const describeSubPanel = (panel: SubPanelType | null): { label: string; summary: string } => {
+    if (!panel) return { label: '', summary: '' };
+    const optLabel = SUB_PANEL_OPTIONS.find((o) => o.key === panel)?.label ?? panel;
+    if (!computedOverlays) return { label: optLabel, summary: '' };
+
+    switch (panel) {
+      case 'STC':
+        return {
+          label: optLabel,
+          summary: `${computedOverlays.stcSummary.zone} · STC ${computedOverlays.stcSummary.currentStc}`,
+        };
+      case 'QQE_MOD':
+        return {
+          label: optLabel,
+          summary: `${computedOverlays.qqeMod.zone} · QQE ${computedOverlays.qqeMod.currentQqeLine}`,
+        };
+      case 'COMPOSITE_REVERSAL':
+        return {
+          label: optLabel,
+          summary: `${computedOverlays.compositeReversal.zone} · Bileşik ${computedOverlays.compositeReversal.currentComposite}`,
+        };
+      case 'TDI_PRO':
+        return {
+          label: optLabel,
+          summary: assessment?.tdiPro
+            ? `PL ${assessment.tdiPro.currentPl.toFixed(1)} · TSL ${assessment.tdiPro.currentTsl.toFixed(1)} · ${assessment.tdiPro.stateLabel}`
+            : '',
+        };
+      case 'EARLY_PULSE':
+        return {
+          label: optLabel,
+          summary: assessment?.earlyPulse
+            ? `${assessment.earlyPulse.phase} · Skor ${assessment.earlyPulse.currentValue}`
+            : '',
+        };
+      case 'SMART_FLOW':
+        return {
+          label: optLabel,
+          summary: `${computedOverlays.smartFlow.phase} · CMF ${computedOverlays.smartFlow.currentCmf}`,
+        };
+      case 'QUANTUM_TREND':
+        return {
+          label: optLabel,
+          summary: `WT1 ${computedOverlays.quantumTrend.currentWt1} · ${computedOverlays.quantumTrend.phase}`,
+        };
+      case 'MARKET_REGIME': {
+        const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        return {
+          label: optLabel,
+          summary: lastMr
+            ? `ADX ${lastMr.adx.toFixed(1)} · DI+ ${lastMr.diPlus.toFixed(1)} · CHOP ${lastMr.chop.toFixed(1)}`
+            : '',
+        };
+      }
+      case 'NQ_REVERSAL_MATRIX': {
+        const rm = computedOverlays.nqSuite.reversalMatrix;
+        const biasHint =
+          rm.currentBottomScore >= 65
+            ? 'DİP BÖLGESİ (AL FIRSATI)'
+            : rm.currentTopScore >= 65
+            ? 'TEPE BÖLGESİ (SAT RİSKİ)'
+            : 'NÖTR';
+        return {
+          label: optLabel,
+          summary: `${biasHint} · Dip ${rm.currentBottomScore} · Tepe ${rm.currentTopScore}`,
+        };
+      }
+      case 'NQ_FLOW_PULSE': {
+        const fp = computedOverlays.nqSuite.flowPulse;
+        const fs = fp.currentFlowScore ?? 0;
+        const flowHint =
+          fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 3
+            ? fp.lastFlowSignal.type
+            : fs >= 25
+            ? 'ALICI BASKIN (AL)'
+            : fs <= -25
+            ? 'SATICI BASKIN (SAT)'
+            : 'DENGELİ';
+        return {
+          label: optLabel,
+          summary: `${flowHint} · Akış ${fs >= 0 ? '+' : ''}${fs} · RVOL ${fp.currentRvol.toFixed(2)}×`,
+        };
+      }
+      case 'NQ_MOMENTUM_VECTOR': {
+        const mv = computedOverlays.nqSuite.momentumVector;
+        const mPct = mv.currentM * 100;
+        const mvHint =
+          mPct <= -45
+            ? 'DİP BÖLGESİ (AL HAZIRLIĞI)'
+            : mPct >= 45
+            ? 'TEPE BÖLGESİ (SAT RİSKİ)'
+            : mPct > 12
+            ? 'YUKARI MOMENTUM (AL)'
+            : mPct < -12
+            ? 'AŞAĞI MOMENTUM (SAT)'
+            : 'NÖTR';
+        return {
+          label: optLabel,
+          summary: `${mvHint} · Güç ${mPct >= 0 ? '+' : ''}${mPct.toFixed(0)}`,
+        };
+      }
+      case 'NQ_DIVERGENCE_GRAPH': {
+        const ev = computedOverlays.nqSuite.divergenceGraph.lastEvent;
+        return {
+          label: optLabel,
+          summary: ev
+            ? `${ev.kind.includes('BULL') ? 'DİP UYUMSUZLUĞU (AL)' : 'TEPE UYUMSUZLUĞU (SAT)'} · ${ev.lagBars}m`
+            : 'Uyumsuzluk Bekleniyor',
+        };
+      }
+      case 'NQ_PRESSURE_RADAR':
+        return {
+          label: optLabel,
+          summary: `${computedOverlays.nqSuite.pressureRadar.oiPriceRegime} · Tamlık %${computedOverlays.nqSuite.pressureRadar.completenessPct}`,
+        };
+      case 'NQ_IMPULSE_COMPRESSION': {
+        const ic = computedOverlays.nqSuite.impulseCompression;
+        const score = Math.round(ic.currentComposite * 100);
+        const icHint =
+          ic.currentPhase === 'SIKIŞMA'
+            ? 'SIKIŞMA (KIRILIM BEKLE)'
+            : score >= 65
+            ? 'TEPE İVMESİ (KÂR AL / DİKKAT)'
+            : score <= -65
+            ? 'DİP İVMESİ (DÖNÜŞ ARA)'
+            : score >= 25
+            ? 'YUKARI PATLAMA (AL)'
+            : score <= -25
+            ? 'AŞAĞI KIRILIM (SAT)'
+            : 'NÖTR';
+        return {
+          label: optLabel,
+          summary: `${icHint} · ${score >= 0 ? '+' : ''}${score}`,
+        };
+      }
+      case 'NQ_PROBABILITY_COMPASS':
+        return {
+          label: optLabel,
+          summary:
+            computedOverlays.nqSuite.probabilityCompass.isInsufficientSample ||
+            computedOverlays.nqSuite.probabilityCompass.currentPNetWin === null
+              ? computedOverlays.nqSuite.probabilityCompass.statusLabel
+              : `${(computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL' : 'SAT')} %${Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)} (N=${computedOverlays.nqSuite.probabilityCompass.similarSamples})`,
+        };
+      case 'NEXUS_POWER':
+      case 'BUB3':
+        return {
+          label: optLabel,
+          summary: assessment
+            ? `${assessment.bub3.stateLabel} ${assessment.bub3.currentValue}`
+            : '',
+        };
+      case 'RSI':
+      case 'STOCHRSI':
+      case 'MACD':
+      case 'OBV_CVD':
+      case 'WAVETREND':
+      case 'SQUEEZE':
+      case 'VOLUME': {
+        const res = computedOverlays.classicCombo?.[panel];
+        if (res) {
+          return {
+            label: optLabel,
+            summary: `${res.latestAction} %${res.latestStrengthPct} · ${res.latestDetail}`,
+          };
+        }
+        return { label: optLabel, summary: '' };
+      }
+      default:
+        return { label: optLabel, summary: '' };
+    }
+  };
+
+  const sub1Verdict = resolveSubPanelLiveVerdict(
+    subPanel1,
+    computedOverlays?.classicCombo ?? null,
+    computedOverlays,
+    assessment
+  );
+  const sub2Verdict = resolveSubPanelLiveVerdict(
+    subPanel2,
+    computedOverlays?.classicCombo ?? null,
+    computedOverlays,
+    assessment
+  );
+
+  const renderMiniVerdictBadge = (v: SubPanelLiveVerdict | null) => {
+    if (!v) return null;
+    const toneCls =
+      v.tone === 'BULL'
+        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+        : v.tone === 'BEAR'
+        ? 'border-rose-500/40 bg-rose-500/12 text-rose-600 dark:text-rose-400'
+        : v.tone === 'WARN'
+        ? 'border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400'
+        : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300';
+    return (
+      <span
+        className={`inline-flex items-center gap-1 font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded border tabular-nums shrink-0 ${toneCls}`}
+        title={v.detail}
+      >
+        <span>{v.verdict}</span>
+        <span className="opacity-90">%{v.strengthPct}</span>
+      </span>
+    );
+  };
+
+  const enrichWithVerdict = (meta: { label: string; summary: string }, v: SubPanelLiveVerdict | null) => {
+    if (!v || meta.summary.includes(`%${v.strengthPct}`) || meta.summary.startsWith(v.verdict)) return meta;
+    return {
+      label: meta.label,
+      summary: meta.summary ? `${v.verdict} %${v.strengthPct} · ${meta.summary}` : `${v.verdict} %${v.strengthPct}`,
+    };
+  };
+
+  const sub1CaptureMeta = enrichWithVerdict(describeSubPanel(subPanel1), sub1Verdict);
+  const sub2CaptureMeta = enrichWithVerdict(describeSubPanel(subPanel2), sub2Verdict);
+
+  const openPriceContextMenuAt = (clientX: number, clientY: number) => {
+    const host = mainContainerRef.current;
+    const wrapper = mainChartWrapperRef.current;
+    const series = candleSeriesRef.current;
+    if (!host || !wrapper || !series) return;
+    const hostRect = host.getBoundingClientRect();
+    const wrapperRect = wrapper.getBoundingClientRect();
+    const localY = clientY - hostRect.top;
+    if (localY < 0 || localY > hostRect.height) return;
+    const rawPrice = series.coordinateToPrice(localY);
+    if (rawPrice === null || !Number.isFinite(rawPrice) || rawPrice <= 0) return;
+
+    const menuWidth = 264;
+    const menuHeight = 250;
+    const x = Math.max(8, Math.min(wrapperRect.width - menuWidth - 8, clientX - wrapperRect.left));
+    const y = Math.max(8, Math.min(wrapperRect.height - menuHeight - 8, clientY - wrapperRect.top));
+
+    setCopiedPriceFlag(false);
+    setPriceContextMenu({
+      x,
+      y,
+      price: rawPrice,
+      draftPrice: formatEditablePrice(rawPrice),
+    });
+  };
+
+  const handleChartContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    openPriceContextMenuAt(e.clientX, e.clientY);
+  };
+
+  const cancelLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    touchOriginRef.current = null;
+  };
+
+  const handleChartTouchStartCapture = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      cancelLongPressTimer();
+      return;
+    }
+    const touch = e.touches[0];
+    const hostRect = mainContainerRef.current?.getBoundingClientRect();
+    if (hostRect && touch.clientX >= hostRect.right - 72) return;
+    touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = setTimeout(() => {
+      openPriceContextMenuAt(touch.clientX, touch.clientY);
+      longPressTimerRef.current = null;
+    }, 450);
+  };
+
+  const handleChartTouchMoveCapture = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchOriginRef.current || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    if (
+      Math.abs(touch.clientX - touchOriginRef.current.x) > 8 ||
+      Math.abs(touch.clientY - touchOriginRef.current.y) > 8
+    ) {
+      cancelLongPressTimer();
+    }
+  };
+
+  const submitContextPriceAlert = (condition: 'ABOVE' | 'BELOW') => {
+    if (!priceContextMenu) return;
+    const parsed = Number(priceContextMenu.draftPrice.replace(',', '.'));
+    const targetPrice = Number.isFinite(parsed) && parsed > 0 ? parsed : priceContextMenu.price;
+    onAddPriceAlert?.({
+      id: `${symbol}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      symbol,
+      targetPrice,
+      condition,
+      createdAt: Date.now(),
+      active: true,
+    });
+    setPriceContextMenu(null);
+  };
+
+  useEffect(() => {
+    if (botOpen && botScrollRef.current) {
+      botScrollRef.current.scrollTop = botScrollRef.current.scrollHeight;
+    }
+  }, [botMessages, botOpen, botLoading]);
+
+  const sendBotMessage = async (rawPrompt: string) => {
+    const text = rawPrompt.trim();
+    if (!text || botLoading) return;
+    const userMsg: AiBotChatMessage = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      text,
+      timestamp: Date.now(),
+    };
+    const nextHistory = [...botMessages, userMsg];
+    setBotMessages(nextHistory);
+    setBotInput('');
+    setBotError(null);
+    setBotLoading(true);
+    if (!botOpen) setBotOpen(true);
+
+    try {
+      const subConfluence = computedOverlays?.subPanelConfluence ?? assessment?.subPanelConfluence ?? null;
+      const evidenceSummary = autoGeometry?.evidence
+        ? autoGeometry.evidence
+            .filter((e) => e.featured || e.status !== 'NÖTR')
+            .slice(0, 8)
+            .map((e) => `${e.label}:${e.status}`)
+            .join(', ')
+        : '';
+
+      const nq = computedOverlays?.nqSuite;
+      const icf = nq?.ichimokuFusion;
+      const lastClosedIdx = Math.max(0, safeCandles.length - (safeCandles[safeCandles.length - 1]?.isClosed === false ? 2 : 1));
+      const intel = macro?.intelligence;
+      const tdi = assessment?.tdiPro;
+      const stc = computedOverlays?.stcSummary;
+      const qqe = computedOverlays?.qqeMod;
+      const comp = computedOverlays?.compositeReversal;
+      const sf = computedOverlays?.smartFlow;
+      const qt = computedOverlays?.quantumTrend;
+      const activeOverlaysList = OVERLAY_OPTIONS.filter((o) => overlays[o.key]).map((o) => o.label);
+
+      const res = await fetch('/api/gemini/bot-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: nextHistory.slice(-10).map((m) => ({ role: m.role, text: m.text })),
+          context: {
+            symbol,
+            timeframe,
+            price: livePrice,
+            change24h: pct24h,
+            finalClass: assessment?.finalClass ?? 'NÖTR',
+            confidence: assessment?.confidence ?? 50,
+            regime: assessment?.regime ?? 'RANGE',
+            htfAlignmentLabel: assessment?.htfAlignmentLabel ?? 'Bilinmiyor',
+            tradePlan: assessment?.tradePlan ?? null,
+            activeOverlays: activeOverlaysList,
+            macro: {
+              marketTone: intel?.marketTone ?? assessment?.macroImpact?.marketTone ?? 'NÖTR',
+              macroScore: intel?.macroScore ?? assessment?.macroImpact?.macroScore ?? null,
+              regimeTitle: intel?.regimeTitle ?? assessment?.macroImpact?.regimeTitle ?? '—',
+              multiplier: assessment?.macroImpact?.multiplier ?? 1,
+              status: assessment?.macroImpact?.status ?? 'NÖTR',
+              btcDominance: macro?.btcDominance ?? null,
+              usdtDominance: macro?.usdtDominance ?? null,
+              ethBtcRatio: macro?.ethBtcRatio ?? null,
+              altcoinSeasonIndex: macro?.altcoinSeasonIndex ?? null,
+              fearGreedValue: macro?.fearGreedValue ?? null,
+              fearGreedLabel: macro?.fearGreedLabel ?? null,
+              fearGreed7dTrend: macro?.fearGreed7dTrend ?? null,
+              liquidityPulse: intel?.liquidityPulse?.label ?? null,
+              liquidityScore: intel?.liquidityPulse?.score ?? null,
+              rotationPhase: intel?.rotationPhase?.label ?? null,
+              altcoinExposure: intel?.rotationPhase?.altcoinExposure ?? null,
+              actionBias: intel?.rotationPhase?.actionBias ?? null,
+              horizonDaily: intel?.horizonDiagnosis?.daily
+                ? `${intel.horizonDiagnosis.daily.bias} (${intel.horizonDiagnosis.daily.score}/100)`
+                : null,
+              horizonWeekly: intel?.horizonDiagnosis?.weekly
+                ? `${intel.horizonDiagnosis.weekly.bias} (${intel.horizonDiagnosis.weekly.score}/100)`
+                : null,
+              horizonMonthly: intel?.horizonDiagnosis?.monthly
+                ? `${intel.horizonDiagnosis.monthly.bias} (${intel.horizonDiagnosis.monthly.score}/100)`
+                : null,
+              horizonAlignment: intel?.horizonDiagnosis?.alignmentTitle ?? null,
+              usdtCorr: intel?.correlations?.btcVsUsdtD ?? null,
+              dxyCorr: intel?.correlations?.btcVsDxy ?? null,
+              leadLagNote: intel?.correlations?.leadLagNote ?? null,
+              assets: intel?.assets ?? null,
+            },
+            layerG:
+              assessment?.layerG ??
+              (onChain
+                ? {
+                    status:
+                      onChain.mvrvZScore != null
+                        ? onChain.mvrvZScore <= 1.0
+                          ? 'BİRİKİM'
+                          : onChain.mvrvZScore >= 3.2
+                          ? 'DAĞITIM'
+                          : 'NÖTR'
+                        : 'NÖTR',
+                    multiplier: 1,
+                    detail: `MVRV ${onChain.mvrvZScore ?? '—'} · SOPR ${onChain.sopr ?? '—'}`,
+                  }
+                : {}),
+            derivatives: derivatives ?? {},
+            subPanelConfluence: subConfluence,
+            structureForecast: autoGeometry?.structureForecast ?? assessment?.structureForecast ?? null,
+            formations: (autoGeometry?.formations ?? assessment?.formations ?? []).slice(0, 5),
+            srLevels: {
+              poc: nq?.structureAtlas.currentPoc ?? assessment?.keyMetrics?.poc ?? null,
+              vah: nq?.structureAtlas.currentVah ?? assessment?.keyMetrics?.vah ?? null,
+              val: nq?.structureAtlas.currentVal ?? assessment?.keyMetrics?.val ?? null,
+              supports: assessment?.keyMetrics?.supports?.slice(0, 2).map((p) => `$${formatPrice(p)}`).join(', ') || '—',
+              resistances: assessment?.keyMetrics?.resistances?.slice(0, 2).map((p) => `$${formatPrice(p)}`).join(', ') || '—',
+            },
+            indicators: {
+              rsi: assessment?.keyMetrics?.rsi?.toFixed(1) ?? '—',
+              adx: assessment?.keyMetrics?.adx?.toFixed(1) ?? '—',
+              choppiness: assessment?.keyMetrics?.choppiness?.toFixed(1) ?? '—',
+              rvol: assessment?.keyMetrics?.rvol?.toFixed(2) ?? '—',
+              supertrend: computedOverlays
+                ? computedOverlays.st.direction[lastClosedIdx] === 1
+                  ? 'AL'
+                  : 'SAT'
+                : '—',
+              utBot: computedOverlays
+                ? computedOverlays.ut.direction[lastClosedIdx] === 1
+                  ? 'AL'
+                  : 'SAT'
+                : '—',
+              hull: computedOverlays
+                ? computedOverlays.hull.trend[lastClosedIdx] === 1
+                  ? 'AL'
+                  : 'SAT'
+                : '—',
+              ema21: computedOverlays ? formatPrice(computedOverlays.ema21[lastClosedIdx]) : '—',
+              ema50: computedOverlays ? formatPrice(computedOverlays.ema50[lastClosedIdx]) : '—',
+              ema200: computedOverlays ? formatPrice(computedOverlays.ema200[lastClosedIdx]) : '—',
+              kumoPos: icf?.cloudPos ?? '—',
+              ttmColor: icf?.ttmColor ?? '—',
+              ttmVal: icf?.momentumLabel ?? '—',
+              squeezeOn: icf ? icf.series[lastClosedIdx]?.squeezeOn : false,
+              ichimokuPoz: icf?.positionState ?? 'FLAT',
+              ichimokuLatest: icf?.latestSignal
+                ? `${icf.latestSignal.label} ($${formatPrice(icf.latestSignal.price)})`
+                : 'Yok',
+            },
+            indicatorCharts: {
+              composite: comp?.currentComposite?.toFixed(1) ?? '—',
+              compositeSignal: comp?.currentSignalLine?.toFixed(1) ?? '—',
+              compositeLast: comp?.lastSignal ? `${comp.lastSignal.type} (${comp.lastSignal.barsAgo}m önce)` : '—',
+              tdiRsi: tdi?.series?.[lastClosedIdx]?.rsi?.toFixed(1) ?? tdi?.currentPl?.toFixed(1) ?? '—',
+              tdiMbl: tdi?.currentMbl?.toFixed(1) ?? '—',
+              tdiLast: tdi?.lastSignal ? `${tdi.lastSignal.type} (${tdi.lastSignal.barsAgo}m)` : '—',
+              tdiDiv: tdi?.recentDivergence ? `${tdi.recentDivergence.type} (${tdi.recentDivergence.barsAgo}m)` : 'Yok',
+              qqeZone: qqe?.zone ?? '—',
+              qqeHist: qqe?.currentHist?.toFixed(2) ?? '—',
+              stc: stc?.currentStc?.toFixed(1) ?? '—',
+              stcZone: stc?.zone ?? '—',
+              stcLast: stc?.lastSignal ? `${stc.lastSignal.type} (${stc.lastSignal.barsAgo}m)` : '—',
+              cmf: sf?.currentCmf?.toFixed(3) ?? '—',
+              flowImbalance: nq?.flowPulse ? `${(nq.flowPulse.currentImbalance * 100).toFixed(0)}%` : '—',
+              flowAbsorption: nq?.flowPulse?.lastAbsorption
+                ? `${nq.flowPulse.lastAbsorption.type}`
+                : 'Yok',
+              quantumTrend: qt
+                ? `${qt.phase} (WT1 ${qt.currentWt1.toFixed(1)}${qt.squeezeActive ? ' · SIKIŞMA' : ''})`
+                : '—',
+              reversalMatrixLast: nq?.reversalMatrix?.lastCandidate
+                ? `${nq.reversalMatrix.lastCandidate.type} (Skor ${nq.reversalMatrix.lastCandidate.score.toFixed(0)})`
+                : 'Yok',
+            },
+            evidenceSummary,
+            commanderV3: assessment?.commanderV3 ?? null,
+            chartReadout: assessment?.chartReadout ?? null,
+          },
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.ok || !json?.reply) {
+        throw new Error(json?.error || 'AI Quant Bot yanıt üretemedi.');
+      }
+      setBotMessages((prev) => [
+        ...prev,
+        {
+          id: `m_${Date.now()}`,
+          role: 'model',
+          text: String(json.reply),
+          timestamp: Date.now(),
+          model: typeof json.model === 'string' ? json.model : undefined,
+        },
+      ]);
+    } catch (err) {
+      setBotError(err instanceof Error ? err.message : 'Bağlantı hatası oluştu.');
+    } finally {
+      setBotLoading(false);
+    }
+  };
+
+  const renderKatmanlarPanel = (isFullscreen: boolean) => {
+    const isSideDock = viewport.width >= 768 || isLandscapeMobile;
+    const icf = computedOverlays?.nqSuite?.ichimokuFusion;
+    const subCon = computedOverlays?.subPanelConfluence ?? assessment?.subPanelConfluence;
+    const activePresetLabel =
+      OVERLAY_PRESETS.find((preset) =>
+        (Object.keys(overlays) as (keyof OverlayConfig)[]).every((k) =>
+          preset.keys.includes(k) ? overlays[k] : !overlays[k]
+        )
+      )?.label ?? null;
+
+    const groups: { id: 'COMBO' | 'STRUCTURE' | 'TREND'; title: string; shortLabel: string; accent: string }[] = [
+      { id: 'COMBO', title: 'Kombinasyon & Sinyal Motorları', shortLabel: 'Sinyal', accent: 'text-emerald-500' },
+      { id: 'STRUCTURE', title: 'Yapı, Likidite & Formasyon', shortLabel: 'Yapı', accent: 'text-sky-500' },
+      { id: 'TREND', title: 'Trend & Bant İndikatörleri', shortLabel: 'Trend', accent: 'text-amber-500' },
+    ];
+
+    const visibleGroups =
+      layerGroupFilter === 'ALL' ? groups : groups.filter((g) => g.id === layerGroupFilter);
+
+    const innerBody = (
+      <>
+        {/* Live Signal & Combination Summary */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#090e1a] px-3 py-2 text-[11px] font-mono tabular-nums flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600 dark:text-slate-300">
+            <span className="font-bold">
+              {assessment?.simpleVerdict?.action === 'AL' ? (
+                <span className="text-emerald-500">AL %{assessment.confidence}</span>
+              ) : assessment?.simpleVerdict?.action === 'SAT' ? (
+                <span className="text-rose-500">SAT %{assessment.confidence}</span>
+              ) : (
+                <span className="text-amber-500">BEKLE (%{assessment?.confidence ?? 50})</span>
+              )}
+            </span>
+            {icf && (
+              <>
+                <span className="text-slate-400">·</span>
+                <span className={icf.ttmColor === 'LIME' || icf.ttmColor === 'GREEN' ? 'text-emerald-500' : 'text-rose-500'}>
+                  {icf.cloudPos}/{icf.ttmColor}
+                </span>
+              </>
+            )}
+            {subCon && (
+              <>
+                <span className="text-slate-400">·</span>
+                <span className="text-sky-500">
+                  Alt {subCon.alignedCount}/{subCon.totalCount}
+                </span>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={toggleCleanChart}
+            className={`px-2 py-1 rounded-md text-[10px] font-bold cursor-pointer transition-colors ${
+              isCleanChart
+                ? 'bg-sky-600 text-white'
+                : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-sky-500'
+            }`}
+          >
+            {isCleanChart ? 'Katmanları Geri Aç' : 'Sadece Fiyat (0)'}
+          </button>
+        </div>
+
+        {/* Timeframe Quick Selector */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
+            Zaman Dilimi
+          </div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                onClick={() => onSelectTimeframe(tf)}
+                className={`min-h-[36px] sm:min-h-[30px] rounded-lg text-xs sm:text-[10.5px] font-mono font-semibold cursor-pointer transition-colors ${
+                  timeframe === tf
+                    ? 'bg-sky-600 text-white'
+                    : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b101b] text-slate-600 dark:text-slate-300 hover:border-sky-500'
+                }`}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Quick Scenario Presets */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
+            Hazır Görünümler (Temiz · Ajan · Scalp · Swing · Pro)
+          </div>
+          <div className="grid grid-cols-5 gap-1">
+            {OVERLAY_PRESETS.map((preset) => {
+              const isActive =
+                preset.label === 'Temiz'
+                  ? isCleanChart && subPanelsHiddenByClean
+                  : !subPanelsHiddenByClean && activePresetLabel === preset.label;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => applyPreset(preset)}
+                  className={`min-h-[36px] sm:min-h-[30px] px-1.5 rounded-lg border text-[11px] sm:text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
+                    isActive
+                      ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b101b] text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Layer Search Input (§11.4) */}
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={layerSearchQuery}
+            onChange={(e) => setLayerSearchQuery(e.target.value)}
+            placeholder="Katman veya indikatör ara..."
+            className="w-full min-h-[36px] pl-8 pr-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b101b] text-xs focus:outline-none focus:border-sky-500"
+          />
+        </div>
+
+        {/* Category Filter Tabs */}
+        <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80">
+          {(
+            [
+              { id: 'ALL', label: 'Tümü' },
+              { id: 'TOP', label: `${timeframe} ★` },
+              { id: 'COMBO', label: 'Sinyal' },
+              { id: 'STRUCTURE', label: 'Yapı' },
+              { id: 'TREND', label: 'Trend' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setLayerGroupFilter(tab.id)}
+              className={`min-h-[34px] sm:min-h-[28px] rounded-lg text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                layerGroupFilter === tab.id
+                  ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Grouped Layer Switch Controls (Sorted Live by Active Timeframe Accuracy %) */}
+        <div className="space-y-3">
+          {layerGroupFilter === 'TOP' ? (
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-teal-500">
+                {timeframe} Zaman Diliminde En Doğru Katmanlar
+              </div>
+              <div className="space-y-1.5">
+                {sortedOverlayOptions
+                  .filter((opt) => {
+                    const q = layerSearchQuery.trim().toLowerCase();
+                    return !q || opt.label.toLowerCase().includes(q) || opt.desc.toLowerCase().includes(q);
+                  })
+                  .map(({ key: k, label, desc, accuracyPct, rank }) => {
+                    const enabled = overlays[k];
+                    const accTone =
+                      accuracyPct >= 75
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                        : accuracyPct >= 62
+                        ? 'border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400';
+                    return (
+                      <div
+                        key={k}
+                        className={`rounded-xl border px-3 py-2.5 sm:px-2.5 sm:py-2 transition-colors ${
+                          enabled
+                            ? 'border-sky-500/45 bg-sky-500/8 dark:bg-sky-500/12'
+                            : 'border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() => onUpdateOverlays({ ...overlays, [k]: !overlays[k] })}
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer min-h-[36px]"
+                        >
+                          <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs sm:text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                              <span className="font-mono text-[10px] text-slate-400">#{rank}</span>
+                              <span>{label}</span>
+                              <span className={`px-1.5 py-0.2 rounded border font-mono text-[9.5px] font-bold tabular-nums ${accTone}`}>
+                                %{accuracyPct}
+                              </span>
+                            </div>
+                            <p className="text-[10.5px] sm:text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                              {desc}
+                            </p>
+                          </div>
+                          <span
+                            aria-hidden="true"
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                              enabled ? 'bg-sky-600' : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                                enabled ? 'translate-x-4.5' : 'translate-x-1'
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          ) : (
+            visibleGroups.map((grp) => {
+              const q = layerSearchQuery.trim().toLowerCase();
+              const groupOpts = sortedOverlayOptions.filter(
+                (opt) =>
+                  opt.group === grp.id &&
+                  (!q || opt.label.toLowerCase().includes(q) || opt.desc.toLowerCase().includes(q))
+              );
+              if (groupOpts.length === 0) return null;
+              return (
+              <div key={grp.id} className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className={`text-[10px] font-mono font-bold uppercase tracking-wider ${grp.accent}`}>
+                    {grp.title}
+                  </span>
+                  <span className="text-[9.5px] font-mono text-slate-400">{timeframe} doğruluk sıralı</span>
+                </div>
+                <div className="space-y-1.5">
+                  {groupOpts.map(({ key: k, label, desc, accuracyPct, rank }) => {
+                    const enabled = overlays[k];
+                    const accTone =
+                      accuracyPct >= 75
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                        : accuracyPct >= 62
+                        ? 'border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400';
+                    return (
+                      <div
+                        key={k}
+                        className={`rounded-xl border px-3 py-2.5 sm:px-2.5 sm:py-2 transition-colors ${
+                          enabled
+                            ? 'border-sky-500/45 bg-sky-500/8 dark:bg-sky-500/12'
+                            : 'border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() => onUpdateOverlays({ ...overlays, [k]: !overlays[k] })}
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer min-h-[36px]"
+                        >
+                          <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs sm:text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                              <span>{label}</span>
+                              <span className={`px-1.5 py-0.2 rounded border font-mono text-[9.5px] font-bold tabular-nums ${accTone}`}>
+                                %{accuracyPct}
+                              </span>
+                              {rank <= 3 && (
+                                <span className="px-1 py-0.2 rounded bg-teal-500/15 text-teal-600 dark:text-teal-400 font-mono text-[9px] font-bold">
+                                  {timeframe} #{rank}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10.5px] sm:text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                              {desc}
+                            </p>
+                          </div>
+                          <span
+                            aria-hidden="true"
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                              enabled ? 'bg-sky-600' : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                                enabled ? 'translate-x-4.5' : 'translate-x-1'
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      {k === 'markers' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAlgoInfoOpen(true);
+                          }}
+                          className="mt-1.5 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-400 font-mono text-[10px] font-bold hover:bg-sky-500/25 cursor-pointer"
+                          title="Sinyal İşaretleri algoritmasını incele"
+                        >
+                          <Info className="w-3 h-3" />
+                          <span>Algoritma Detayı</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            );
+          })
+          )}
+        </div>
+      </>
+    );
+
+    if (!isSideDock) {
+      return (
+        <div
+          className="fixed inset-0 z-[95] flex flex-col justify-end bg-black/55 backdrop-blur-xs"
+          onClick={() => setOverlayMenuOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Grafik Katmanları"
+        >
+          <div
+            ref={katmanlarPanelRef}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[84dvh] flex flex-col rounded-t-2xl border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0e1525] shadow-2xl pb-safe"
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-600 mx-auto mt-2.5 mb-1 shrink-0" />
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Layers className="w-4 h-4 text-sky-500 shrink-0" />
+                <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                  Grafik Katmanları
+                </span>
+                <span className="font-mono text-[11px] font-semibold text-sky-600 dark:text-sky-400 tabular-nums shrink-0">
+                  {isCleanChart ? 'Temiz (0)' : `${activeLayerCount} aktif`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOverlayMenuOpen(false)}
+                aria-label="Katmanları kapat"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 space-y-3">
+              {innerBody}
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] shrink-0">
+              <button
+                type="button"
+                onClick={() => setOverlayMenuOpen(false)}
+                className="w-full min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold tracking-wide cursor-pointer transition-colors"
+              >
+                Grafiğe Uygula ({activeLayerCount} katman)
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <aside
+        ref={katmanlarPanelRef}
+        aria-label="Grafik Katmanları Paneli"
+        className={`w-80 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-[#0e1525] overflow-y-auto overscroll-contain p-3 space-y-3 ${
+          isFullscreen ? 'max-h-[calc(100dvh-96px)]' : 'max-h-[480px]'
+        }`}
+      >
+        {/* Sticky Header */}
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <Layers className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+              Grafik Katmanları
+            </span>
+            <span className="font-mono text-[10px] font-semibold text-sky-600 dark:text-sky-400 tabular-nums shrink-0">
+              {isCleanChart ? 'Temiz (0)' : `${activeLayerCount} aktif`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOverlayMenuOpen(false)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 cursor-pointer shrink-0"
+          >
+            <span>Tamam</span>
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+
+        {innerBody}
+      </aside>
+    );
+  };
+
   return (
     <section
       ref={workspaceRef}
       className={
-        isFullscreenLayout
-          ? 'fixed inset-0 z-50 bg-slate-50 dark:bg-[#090d16] overflow-y-auto overscroll-contain px-2 sm:px-3 py-1.5 sm:py-2 space-y-2 pt-safe pb-safe px-safe'
-          : 'space-y-2.5'
+        captureMode
+          ? 'fixed inset-0 z-[100] w-full max-w-[100vw] overflow-x-hidden overflow-y-auto overscroll-contain scroll-y-smooth bg-slate-50 dark:bg-[#090d16] px-2 sm:px-4 py-1.5 sm:py-2 space-y-1.5 pt-safe pb-safe px-safe'
+          : isFullscreenLayout
+          ? 'fixed inset-0 z-[70] w-full max-w-[100vw] overflow-x-hidden overflow-y-auto overscroll-contain scroll-y-smooth bg-slate-50 dark:bg-[#090d16] px-2 sm:px-3 py-1.5 sm:py-2 space-y-2 pt-safe pb-safe px-safe'
+          : 'w-full max-w-full min-w-0 space-y-2.5 main-scroll-area'
       }
     >
-      {/* Top Bar: Fullscreen Compact Strip OR Standard Mobile-First Header */}
-      {isFullscreenLayout ? (
+      {/* Top Bar: Clean Capture Presentation Header OR Fullscreen Compact Strip OR Standard Header */}
+      {captureMode ? (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b] px-3 py-1.5">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0 font-mono">
+            <div className="flex items-center gap-1.5">
+              <CoinLogo symbol={symbol} size={18} />
+              <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                {symbol}
+              </span>
+              <span className="text-slate-400">·</span>
+              <span className="text-xs font-bold text-sky-600 dark:text-sky-400">{timeframe}</span>
+            </div>
+            <span className="text-xs sm:text-sm font-bold tabular-nums text-slate-800 dark:text-slate-100">
+              ${formatPrice(livePrice)}
+            </span>
+            {pct24h !== null && (
+              <span
+                className={`text-[11px] font-bold tabular-nums ${
+                  pct24h >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                }`}
+              >
+                {formatPct(pct24h)}
+              </span>
+            )}
+            {captureOptions.showGuideHeader && assessment && assessment.simpleVerdict.action !== 'BEKLE' && (
+              <>
+                <span className="text-slate-400 hidden sm:inline">·</span>
+                <span
+                  className={`text-[11px] font-extrabold ${
+                    assessment.simpleVerdict.action === 'AL' ? 'text-emerald-500' : 'text-rose-500'
+                  }`}
+                >
+                  {assessment.simpleVerdict.badgeText} (Güven %{assessment.confidence})
+                </span>
+              </>
+            )}
+            {captureOptions.showGuideHeader && activeOverlayLabels.length > 0 && (
+              <span className="hidden md:inline font-sans text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                · {activeOverlayLabels.join(' · ')}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setCaptureMode(false)}
+            aria-label="Paylaşım görünümünden çık"
+            title="Çık (ESC)"
+            className="w-6 h-6 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : isFullscreenLayout ? (
         <div className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0f1626]/95 backdrop-blur-md px-2.5 py-1.5 shadow-sm">
           {/* Left: Coin + Live Price + Search Toggle */}
           <div className="flex items-center gap-2 min-w-0">
@@ -3265,14 +5626,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               </span>
             </div>
 
-            {assessment && (
+            {assessment && assessment.simpleVerdict.action !== 'BEKLE' && (
               <span
                 className={`hidden sm:inline-flex font-mono font-extrabold text-[11px] px-2 py-0.5 rounded ${
                   assessment.simpleVerdict.action === 'AL'
                     ? 'bg-emerald-500 text-white'
-                    : assessment.simpleVerdict.action === 'SAT'
-                    ? 'bg-rose-500 text-white'
-                    : 'bg-slate-600 text-white'
+                    : 'bg-rose-500 text-white'
                 }`}
               >
                 {assessment.simpleVerdict.badgeText}
@@ -3298,8 +5657,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             ))}
           </div>
 
-          {/* Right: Layers, Split, Add Subpanel, Exit Fullscreen */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Right: Layers, Split, Save/Share, Exit Fullscreen */}
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             {viewport.height <= 560 && (
               <button
                 type="button"
@@ -3316,81 +5675,54 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               </button>
             )}
 
+            <button
+              type="button"
+              onClick={triggerCleanChart}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                isCleanChart && subPanelsHiddenByClean
+                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-rose-500'
+              }`}
+              title="Tüm çizim, işaret ve alt panelleri temizle (yalnız mum + hacim)"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>TEMİZLE</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleUndoCleanChart}
+              disabled={!hasUndoSnapshot && !isCleanChart}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500 disabled:opacity-40 cursor-pointer"
+              title="Önceki görünümü geri al"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Geri Al</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShareModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[11px] font-semibold hover:bg-sky-500/20 cursor-pointer"
+              title="Grafik ve indikatörleri temiz paylaşım görseli olarak kaydet"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Kaydet</span>
+            </button>
+
             <div ref={fsOverlayBoxRef} className="relative">
               <button
                 type="button"
                 onClick={() => setOverlayMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                  overlayMenuOpen
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
               >
                 <Layers className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Katman</span>
+                <span>Katmanlar</span>
               </button>
-              {overlayMenuOpen && (
-                <div className="fixed sm:absolute right-2 sm:right-0 top-12 sm:top-9 z-50 w-64 max-w-[calc(100vw-1rem)] max-h-[65dvh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1626] p-2 shadow-2xl space-y-1.5">
-                  <div className="flex items-center justify-between px-2 pb-1 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500">
-                    <span>Grafik Katmanları</span>
-                    <button type="button" onClick={() => setOverlayMenuOpen(false)} className="p-0.5 text-slate-400">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-1 px-1 pb-1 border-b border-slate-200 dark:border-slate-800">
-                    {OVERLAY_PRESETS.map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => {
-                          const next = { ...overlays };
-                          (Object.keys(next) as (keyof OverlayConfig)[]).forEach((ok) => {
-                            next[ok] = preset.keys.includes(ok);
-                          });
-                          onUpdateOverlays(next);
-                        }}
-                        className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 cursor-pointer"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="px-2 pt-0.5 text-[10px] font-mono font-bold uppercase tracking-wider text-sky-500">
-                    NEXUS 4.0 Katmanları
-                  </div>
-                  {OVERLAY_OPTIONS.map(({ key: k, label, group }, idx) => (
-                    <React.Fragment key={k}>
-                      {group === 'LEGACY' && idx > 0 && OVERLAY_OPTIONS[idx - 1].group === 'NQ' && (
-                        <div className="px-2 pt-1.5 border-t border-slate-200 dark:border-slate-800 text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
-                          Klasik Katmanlar
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-xs">
-                        <label className="flex items-center justify-between flex-1 cursor-pointer">
-                          <span className="truncate pr-1">{label}</span>
-                          <input
-                            type="checkbox"
-                            checked={overlays[k]}
-                            onChange={() => onUpdateOverlays({ ...overlays, [k]: !overlays[k] })}
-                            className="accent-sky-500 shrink-0"
-                          />
-                        </label>
-                        {k === 'markers' && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setAlgoInfoOpen(true);
-                              setOverlayMenuOpen(false);
-                            }}
-                            className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 font-mono text-[10px] font-bold hover:bg-sky-500/25 cursor-pointer shrink-0"
-                            title="Sinyal İşaretleri algoritmasını incele"
-                          >
-                            <Info className="w-3 h-3" />
-                            <span>Algoritma</span>
-                          </button>
-                        )}
-                      </div>
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
             </div>
 
             <button
@@ -3449,219 +5781,145 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Balanced Search + Katmanlar (Left/Right) + Timeframes (Even 7-col on mobile, inline on sm+) */}
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2">
-            <div className="flex items-center gap-1.5 w-full sm:w-auto">
-              {/* Coin Search */}
-              <div ref={searchBoxRef} className="relative flex-1 min-w-0 sm:w-52 sm:flex-none">
-                <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] px-2.5 h-8 sm:h-9">
-                  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <input
-                    type="text"
-                    value={searchText}
-                    onFocus={() => setSearchOpen(true)}
-                    onChange={(e) => {
-                      setSearchText(e.target.value);
-                      setSearchOpen(true);
-                    }}
-                    placeholder="Coin ara (ör. BTC)..."
-                    className="w-full bg-transparent text-xs font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
-                  />
-                  {searchText && (
+          {/* Row 2: Balanced Coin Search & Active Timeframe/Layer Status (Zamanlar & Katmanlar pinned directly on Chart Toolbar) */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div ref={searchBoxRef} className="relative flex-1 min-w-0 sm:max-w-xs">
+              <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] px-2.5 h-8">
+                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={searchText}
+                  onFocus={() => setSearchOpen(true)}
+                  onChange={(e) => {
+                    setSearchText(e.target.value);
+                    setSearchOpen(true);
+                  }}
+                  placeholder="Coin ara (ör. BTC)..."
+                  className="w-full bg-transparent text-xs font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                />
+                {searchText && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchText('')}
+                    className="text-slate-400 hover:text-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {searchOpen && (
+                <div className="absolute left-0 right-0 top-9 z-50 max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1626] shadow-xl">
+                  {filteredSymbols.map((sym) => (
                     <button
+                      key={sym}
                       type="button"
-                      onClick={() => setSearchText('')}
-                      className="text-slate-400 hover:text-slate-200"
+                      onClick={() => {
+                        onSelectSymbol(sym);
+                        setSearchText('');
+                        setSearchOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <span className="flex items-center gap-2">
+                        <CoinLogo symbol={sym} size={18} />
+                        <span className="font-mono">{sym}</span>
+                      </span>
+                      {sym === symbol && <span className="text-[10px] text-sky-500 font-semibold">Seçili</span>}
                     </button>
-                  )}
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setSearchOpen(false)}
+                    className="w-full border-t border-slate-200 dark:border-slate-800 py-2 text-[11px] text-slate-400 hover:text-slate-200"
+                  >
+                    Kapat
+                  </button>
                 </div>
-                {searchOpen && (
-                  <div className="absolute left-0 right-0 top-9 sm:top-10 z-50 max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1626] shadow-xl">
-                    {filteredSymbols.map((sym) => (
-                      <button
-                        key={sym}
-                        type="button"
-                        onClick={() => {
-                          onSelectSymbol(sym);
-                          setSearchText('');
-                          setSearchOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <span className="flex items-center gap-2">
-                          <CoinLogo symbol={sym} size={18} />
-                          <span className="font-mono">{sym}</span>
-                        </span>
-                        {sym === symbol && <span className="text-[10px] text-sky-500 font-semibold">Seçili</span>}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => setSearchOpen(false)}
-                      className="w-full border-t border-slate-200 dark:border-slate-800 py-2 text-[11px] text-slate-400 hover:text-slate-200"
-                    >
-                      Kapat
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div ref={overlayBoxRef} className="relative shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOverlayMenuOpen((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-2.5 h-8 sm:h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>Katmanlar</span>
-                </button>
-                {overlayMenuOpen && (
-                  <div className="absolute right-0 top-10 z-50 w-64 max-w-[calc(100vw-2rem)] max-h-[65dvh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1626] p-2.5 shadow-xl space-y-1.5">
-                    <div className="flex items-center justify-between px-2 pb-1 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500">
-                      <span>Grafik Katmanları</span>
-                      <button type="button" onClick={() => setOverlayMenuOpen(false)} className="p-0.5 text-slate-400">
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1 px-1 pb-1 border-b border-slate-200 dark:border-slate-800">
-                      {OVERLAY_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => {
-                            const next = { ...overlays };
-                            (Object.keys(next) as (keyof OverlayConfig)[]).forEach((ok) => {
-                              next[ok] = preset.keys.includes(ok);
-                            });
-                            onUpdateOverlays(next);
-                          }}
-                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 cursor-pointer"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="px-2 pt-0.5 text-[10px] font-mono font-bold uppercase tracking-wider text-sky-500">
-                      NEXUS 4.0 Katmanları
-                    </div>
-                    {OVERLAY_OPTIONS.map(({ key: k, label, group }, idx) => (
-                      <React.Fragment key={k}>
-                        {group === 'LEGACY' && idx > 0 && OVERLAY_OPTIONS[idx - 1].group === 'NQ' && (
-                          <div className="px-2 pt-1.5 border-t border-slate-200 dark:border-slate-800 text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
-                            Klasik Katmanlar
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-xs">
-                          <label className="flex items-center justify-between flex-1 cursor-pointer">
-                            <span className="truncate pr-1">{label}</span>
-                            <input
-                              type="checkbox"
-                              checked={overlays[k]}
-                              onChange={() => onUpdateOverlays({ ...overlays, [k]: !overlays[k] })}
-                              className="accent-sky-500 shrink-0"
-                            />
-                          </label>
-                          {k === 'markers' && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setAlgoInfoOpen(true);
-                                setOverlayMenuOpen(false);
-                              }}
-                              className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 font-mono text-[10px] font-bold hover:bg-sky-500/25 cursor-pointer shrink-0"
-                              title="Sinyal İşaretleri algoritmasını incele"
-                            >
-                              <Info className="w-3 h-3" />
-                              <span>Algoritma</span>
-                            </button>
-                          )}
-                        </div>
-                      </React.Fragment>
-                    ))}
-                  </div>
-                )}
-              </div>
+              )}
             </div>
 
-            {/* Timeframe Selector: even 4x2 grid on mobile, inline flex on sm+ */}
-            <div className="grid grid-cols-4 sm:flex sm:items-center gap-1 w-full sm:w-auto">
-              {TIMEFRAMES.map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => onSelectTimeframe(tf)}
-                  className={`py-1.5 sm:px-2.5 rounded-md text-center text-[11px] sm:text-xs font-mono font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                    timeframe === tf
-                      ? 'bg-sky-600 text-white'
-                      : 'bg-slate-100/70 dark:bg-slate-800/60 sm:bg-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {tf}
-                </button>
-              ))}
+            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <span>{timeframe} · {autoGeometry?.lookbackBars ?? Math.min(240, safeCandles.length)} bar</span>
+              {assessment?.commanderV3 && (
+                <span className="hidden sm:inline font-semibold text-sky-600 dark:text-sky-400">
+                  {assessment.commanderV3.statusLabel}
+                </span>
+              )}
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Instant Az ve Öz Decision Strip (single balanced non-wrapping row) */}
-      {assessment && !isFullscreenLayout && (
-        <div
-          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
-            assessment.simpleVerdict.action === 'AL'
-              ? 'border-emerald-500/35 bg-emerald-500/8'
-              : assessment.simpleVerdict.action === 'SAT'
-              ? 'border-rose-500/35 bg-rose-500/8'
-              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626]'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`font-mono font-extrabold text-[11px] px-2 py-0.5 rounded shrink-0 ${
-                assessment.simpleVerdict.action === 'AL'
-                  ? 'bg-emerald-500 text-white'
-                  : assessment.simpleVerdict.action === 'SAT'
-                  ? 'bg-rose-500 text-white'
-                  : 'bg-slate-600 text-white'
-              }`}
-            >
-              {assessment.simpleVerdict.badgeText}
-            </span>
-            <span className="font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-              {assessment.simpleVerdict.pillars.trend}
-            </span>
-          </div>
-          <span className="font-mono text-[11px] font-bold text-slate-700 dark:text-slate-200 shrink-0">
-            {assessment.simpleVerdict.confidenceLabel}
-          </span>
         </div>
       )}
 
       {/* 15-System Evidence Strip ("Teyit eden ve çelişen kanıtlar") */}
-      {autoGeometry && !isFullscreenLayout && (
+      {autoGeometry && !isFullscreenLayout && !captureMode && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] px-2.5 sm:px-3 py-2 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
               <Compass className="w-3.5 h-3.5 text-amber-500 shrink-0" />
               <span>Teyit eden ve çelişen kanıtlar</span>
               <span className="text-slate-400 font-normal">·</span>
               <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
-                15 sistem tarandı
+                {autoGeometry.evidence.length} sistem tarandı
               </span>
+              {assessment && assessment.simpleVerdict.action !== 'BEKLE' && (
+                <span
+                  className={`font-mono font-extrabold text-[10.5px] px-1.5 py-0.5 rounded shrink-0 ${
+                    assessment.simpleVerdict.action === 'AL'
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                      : 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
+                  }`}
+                >
+                  {assessment.simpleVerdict.badgeText}
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-2 font-mono text-[10.5px]">
-              <span className="text-emerald-500 font-bold">{autoGeometry.confirmCount} teyit</span>
-              <span className="text-slate-400">·</span>
-              <span className="text-amber-500 font-bold">{autoGeometry.conflictCount} çelişki</span>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] tabular-nums">
+              {assessment && (
+                <>
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    {assessment.simpleVerdict.action === 'BEKLE' ? 'Yön Güveni' : 'Sinyal Güveni'} %{assessment.confidence}
+                  </span>
+                  <span className="text-slate-400">·</span>
+                </>
+              )}
+              {(assessment?.macroImpact || macro?.intelligence) && (
+                <>
+                  <span
+                    className={`font-semibold ${
+                      (assessment?.macroImpact?.macroScore ?? macro?.intelligence?.macroScore ?? 50) >= 56
+                        ? 'text-emerald-500'
+                        : (assessment?.macroImpact?.macroScore ?? macro?.intelligence?.macroScore ?? 50) <= 44
+                        ? 'text-rose-500'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    Makro: {assessment?.macroImpact?.marketTone ?? macro?.intelligence?.marketTone ?? 'NÖTR'}
+                  </span>
+                  <span className="text-slate-400">·</span>
+                </>
+              )}
+              {(() => {
+                const isBearBias =
+                  assessment?.simpleVerdict.action === 'SAT' ||
+                  (assessment?.simpleVerdict.action === 'BEKLE' && (assessment?.unifiedScore ?? 50) < 50);
+                return (
+                  <>
+                    <span className={`font-bold ${isBearBias ? 'text-rose-500' : 'text-emerald-500'}`}>
+                      {autoGeometry.confirmCount} teyit
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className={`font-bold ${isBearBias ? 'text-emerald-500' : 'text-rose-500'}`}>
+                      {autoGeometry.conflictCount} çelişki
+                    </span>
+                  </>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => setShowAllEvidence((v) => !v)}
                 className="ml-1 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-600 dark:text-slate-300 hover:border-sky-500 cursor-pointer"
               >
-                {showAllEvidence ? 'Özet (6)' : 'Tümü (15)'}
+                {showAllEvidence ? 'Özet (6)' : `Tümü (${autoGeometry.evidence.length})`}
               </button>
             </div>
           </div>
@@ -3672,12 +5930,40 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               : autoGeometry.evidence.filter((e) => e.featured)
             ).map((item: SystemEvidenceItem) => {
               const isSelected = focusedEvidenceId === item.id;
-              const toneClass =
-                item.status === 'TEYİT'
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              const biasDir =
+                assessment?.simpleVerdict.action === 'SAT' ||
+                (assessment?.simpleVerdict.action === 'BEKLE' && (assessment?.unifiedScore ?? 50) < 50)
+                  ? 'SHORT'
+                  : 'LONG';
+              const itemDir =
+                item.direction ??
+                (item.status === 'TEYİT'
+                  ? biasDir
                   : item.status === 'ÇELİŞKİ'
-                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  ? biasDir === 'LONG'
+                    ? 'SHORT'
+                    : 'LONG'
+                  : 'NÖTR');
+              const toneClass =
+                itemDir === 'LONG'
+                  ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : itemDir === 'SHORT'
+                  ? 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                   : 'border-slate-300 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300';
+              const iconTone =
+                itemDir === 'LONG'
+                  ? 'text-emerald-500'
+                  : itemDir === 'SHORT'
+                  ? 'text-rose-500'
+                  : 'text-slate-400';
+              const selectedRing =
+                isSelected
+                  ? itemDir === 'LONG'
+                    ? 'ring-1 ring-emerald-500 bg-emerald-500/20'
+                    : itemDir === 'SHORT'
+                    ? 'ring-1 ring-rose-500 bg-rose-500/20'
+                    : 'ring-1 ring-sky-500'
+                  : '';
               return (
                 <button
                   key={item.id}
@@ -3689,14 +5975,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                     }
                   }}
                   title={item.detail}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${toneClass} ${
-                    isSelected ? 'ring-1 ring-sky-500' : ''
-                  }`}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${toneClass} ${selectedRing}`}
                 >
                   {item.status === 'TEYİT' ? (
-                    <Check className="w-3 h-3 shrink-0 text-emerald-500" />
+                    <Check className={`w-3 h-3 shrink-0 ${iconTone}`} />
                   ) : item.status === 'ÇELİŞKİ' ? (
-                    <AlertTriangle className="w-3 h-3 shrink-0 text-amber-500" />
+                    <AlertTriangle className={`w-3 h-3 shrink-0 ${iconTone}`} />
                   ) : (
                     <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
                   )}
@@ -3708,14 +5992,27 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
           {(() => {
             const activeItem = autoGeometry.evidence.find((e) => e.id === focusedEvidenceId);
+            const activeDir = activeItem?.direction ?? 'NÖTR';
             const summaryLine = activeItem
-              ? `${activeItem.label} (${activeItem.status}): ${activeItem.detail}`
+              ? `${activeItem.label} (${activeDir} · ${activeItem.status}): ${activeItem.detail}`
               : `${autoGeometry.geometryPatternLabel}${
                   autoGeometry.fib ? ` · ${autoGeometry.fib.summaryText}` : ''
                 }`;
             return (
               <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                <span className="truncate">{summaryLine}</span>
+                <span
+                  className={`truncate ${
+                    activeItem
+                      ? activeDir === 'LONG'
+                        ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                        : activeDir === 'SHORT'
+                        ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                        : ''
+                      : ''
+                  }`}
+                >
+                  {summaryLine}
+                </span>
                 {activeItem && (
                   <button
                     type="button"
@@ -3734,6 +6031,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       {/* Collapsible Structure Break Directional Prediction + Multi-Candle Formation Encyclopedia */}
       {autoGeometry &&
         !isFullscreenLayout &&
+        !captureMode &&
         (autoGeometry.structureForecast || (autoGeometry.formations && autoGeometry.formations.length > 0)) && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-start">
             {autoGeometry.structureForecast && (
@@ -3818,158 +6116,134 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               </div>
             )}
 
-            {autoGeometry.formations && autoGeometry.formations.length > 0 && (() => {
-              const formations = autoGeometry.formations.slice(0, 5);
-              const safeIdx = Math.min(selectedFormationIdx, formations.length - 1);
-              const activeFm = formations[safeIdx];
-              const dirTone =
-                activeFm.predictedDirection === 'YUKARI'
-                  ? 'text-emerald-500'
-                  : activeFm.predictedDirection === 'AŞAĞI'
-                  ? 'text-rose-500'
-                  : 'text-amber-500';
-              return (
-                <div
-                  className={`${
-                    autoGeometry.structureForecast ? 'lg:col-span-7' : 'lg:col-span-12'
-                  } rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] overflow-hidden`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setFormationsExpanded((v) => !v)}
-                    aria-expanded={formationsExpanded}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300 shrink-0">
-                        Formasyonlar ({formations.length})
-                      </span>
-                      <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate">
-                        {activeFm.name}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className={`font-mono text-[11px] font-extrabold tabular-nums ${dirTone}`}>
-                        {activeFm.predictedDirection} · %{activeFm.confidence}
-                      </span>
-                      {formationsExpanded ? (
-                        <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                      )}
-                    </div>
-                  </button>
-
-                  {formationsExpanded && (
-                    <div className="px-3 pb-3 pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2">
-                      <div className="flex flex-wrap items-center gap-1">
-                        {formations.map((fm, idx) => (
-                          <button
-                            key={fm.id}
-                            type="button"
-                            onClick={() => setSelectedFormationIdx(idx)}
-                            className={`px-2 py-0.5 rounded border text-[10.5px] font-mono font-semibold whitespace-nowrap cursor-pointer transition-colors ${
-                              idx === safeIdx
-                                ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
-                                : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-slate-400'
-                            }`}
-                          >
-                            {fm.name}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-bold text-slate-900 dark:text-white truncate">{activeFm.name}</span>
-                          <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
-                            {activeFm.category} · {activeFm.stage}
-                          </span>
-                        </div>
-                        <span className={`font-mono text-[11px] font-extrabold tabular-nums ${dirTone}`}>
-                          {activeFm.predictedDirection} · %{activeFm.confidence}
-                        </span>
-                      </div>
-
-                      <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-snug">
-                        {activeFm.commentary}
-                      </p>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-800/80 text-[10.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                          {activeFm.triggerPrice !== null && (
-                            <span>
-                              Tetik: <strong className="text-sky-500">${formatPrice(activeFm.triggerPrice)}</strong>
-                            </span>
-                          )}
-                          {activeFm.targetPrice !== null && (
-                            <span>
-                              Hedef: <strong className={dirTone}>${formatPrice(activeFm.targetPrice)}</strong>
-                            </span>
-                          )}
-                          {activeFm.invalidationPrice !== null && (
-                            <span>
-                              İptal:{' '}
-                              <strong className="text-amber-500">${formatPrice(activeFm.invalidationPrice)}</strong>
-                            </span>
-                          )}
-                        </div>
-                        {activeFm.visualShape && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFocusedEvidenceId('pattern');
-                              if (!overlays.patternOverlay) {
-                                onUpdateOverlays({ ...overlays, patternOverlay: true });
-                              }
-                            }}
-                            className="text-sky-500 hover:underline font-semibold cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            {!overlays.patternOverlay ? 'PatternOverlay Aç & Göster' : 'Grafikte Vurgula'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+            {(inspectedFormation || (autoGeometry.formations && autoGeometry.formations.length > 0)) && (
+              <div className={autoGeometry.structureForecast ? 'lg:col-span-7' : 'lg:col-span-12'}>
+                <PatternOverlay
+                  candles={safeCandles}
+                  timeframe={timeframe}
+                  formations={autoGeometry.formations}
+                  selectedFormationIdx={selectedFormationIdx}
+                  onSelectFormationIdx={(idx) => setSelectedFormationIdx(idx)}
+                  inspectedFormation={inspectedFormation}
+                  onInspectFormation={(fm) => setInspectedFormation(fm)}
+                  overlayEnabled={overlays.patternOverlay}
+                  onToggleOverlay={() =>
+                    onUpdateOverlays({ ...overlays, patternOverlay: !overlays.patternOverlay })
+                  }
+                  onFocusOnChart={() => {
+                    setFocusedEvidenceId('pattern');
+                    if (!overlays.patternOverlay) {
+                      onUpdateOverlays({ ...overlays, patternOverlay: true });
+                    }
+                  }}
+                  expanded={formationsExpanded}
+                  onToggleExpanded={() => setFormationsExpanded((v) => !v)}
+                />
+              </div>
+            )}
           </div>
         )}
 
-      {/* Main Chart Container (edge-to-edge full-width on mobile) */}
+      {/* Main Chart Container (edge-to-edge on mobile without horizontal overflow; sticky toolbar wraps cleanly within 100vw) */}
       <div
         className={`${
-          isFullscreenLayout
+          captureMode || isFullscreenLayout
             ? 'rounded-lg border border-slate-200 dark:border-slate-800'
-            : '-mx-2.5 sm:mx-0 rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800'
-        } bg-white dark:bg-[#0b101b] overflow-hidden`}
+            : 'mx-0 rounded-xl border border-slate-200 dark:border-slate-800'
+        } w-full max-w-full min-w-0 bg-white dark:bg-[#0b101b] overflow-visible`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-slate-200 dark:border-slate-800/80 text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400">
-          <div className="flex items-center gap-2 min-w-0 truncate">
-            <span className="font-semibold text-slate-700 dark:text-slate-200">Kanıt</span>
-            <span className="truncate">
-              {symbol} · {timeframe} · {autoGeometry?.lookbackBars ?? Math.min(180, safeCandles.length)} bar
+        {!captureMode && (
+        <div className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#0b101b]/95 backdrop-blur-sm text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400 rounded-t-xl">
+          <div className="flex items-center gap-1.5 min-w-0 max-w-full">
+            <span className="font-semibold text-slate-700 dark:text-slate-200 shrink-0">Kanıt</span>
+            <span className="hidden lg:inline truncate text-slate-400">
+              {symbol} · {autoGeometry?.lookbackBars ?? Math.min(240, safeCandles.length)} bar
             </span>
+            {!isFullscreenLayout && (
+              <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">
+                {TIMEFRAMES.map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => onSelectTimeframe(tf)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      timeframe === tf
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 min-w-0 w-full sm:w-auto">
+            {!isFullscreenLayout && (
+              <div ref={overlayBoxRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setOverlayMenuOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10.5px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    overlayMenuOpen
+                      ? 'border-sky-500 bg-sky-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1626] text-slate-700 dark:text-slate-200 hover:border-sky-500'
+                  }`}
+                  title="Grafik Katmanlarını Aç/Kapat"
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>Katmanlar ({activeLayerCount})</span>
+                </button>
+              </div>
+            )}
             <button
               type="button"
-              onClick={toggleCleanChart}
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap cursor-pointer ${
-                isCleanChart
+              onClick={triggerCleanChart}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap cursor-pointer ${
+                isCleanChart && subPanelsHiddenByClean
                   ? 'border-sky-500/50 bg-sky-500/15 text-sky-600 dark:text-sky-400'
-                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-rose-500 hover:text-rose-500'
               }`}
-              title={
-                isCleanChart
-                  ? 'Gizlenen katman ve çizimleri geri yükle'
-                  : 'Tüm indikatör ve çizimleri kapatıp temiz mum grafiği göster'
-              }
+              title="Tüm indikatör, işaret ve alt panelleri temizleyip yalnızca mum + hacim göster"
             >
               <Eraser className="w-2.5 h-2.5" />
-              <span>{isCleanChart ? 'Temiz ✓' : 'Temizle'}</span>
+              <span>{isCleanChart && subPanelsHiddenByClean ? 'Temiz ✓' : 'TEMİZLE'}</span>
             </button>
+            <button
+              type="button"
+              onClick={handleUndoCleanChart}
+              disabled={!hasUndoSnapshot && !isCleanChart && !subPanelsHiddenByClean}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-bold whitespace-nowrap text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 disabled:opacity-40 cursor-pointer"
+              title="Önceki katman ve alt panel görünümünü geri al"
+            >
+              <RotateCcw className="w-2.5 h-2.5" />
+              <span>Geri Al</span>
+            </button>
+            <div className="hidden md:inline-flex items-center gap-0.5 border-l border-slate-200 dark:border-slate-800 pl-1.5">
+              {OVERLAY_PRESETS.map((preset) => {
+                const isAct =
+                  preset.label === 'Temiz'
+                    ? isCleanChart && subPanelsHiddenByClean
+                    : !subPanelsHiddenByClean &&
+                      (Object.keys(overlays) as (keyof OverlayConfig)[]).every((k) =>
+                        preset.keys.includes(k) ? overlays[k] : !overlays[k]
+                      );
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => applyPreset(preset)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold cursor-pointer ${
+                      isAct
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
             <button
               type="button"
               onClick={() => onUpdateOverlays({ ...overlays, fibonacci: !overlays.fibonacci })}
@@ -4019,42 +6293,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             >
               Formasyon
             </button>
-            {computedOverlays && (overlays.supertrend || overlays.utBot) && (
-              <span className="hidden sm:flex items-center gap-2 ml-1">
-                {overlays.supertrend && (
-                  <span
-                    className={
-                      (assessment?.supertrendSignal?.direction ??
-                        (computedOverlays.st.direction[computedOverlays.st.direction.length - 1] === 1
-                          ? 'AL'
-                          : 'SAT')) === 'AL'
-                        ? 'text-emerald-500 font-semibold'
-                        : 'text-rose-500 font-semibold'
-                    }
-                  >
-                    ST:{' '}
-                    {assessment?.supertrendSignal?.text ||
-                      (computedOverlays.st.direction[computedOverlays.st.direction.length - 1] === 1 ? 'AL' : 'SAT')}
-                  </span>
-                )}
-                {overlays.utBot && (
-                  <span
-                    className={
-                      (assessment?.utBotSignal?.direction ??
-                        (computedOverlays.ut.direction[computedOverlays.ut.direction.length - 1] === 1
-                          ? 'AL'
-                          : 'SAT')) === 'AL'
-                        ? 'text-emerald-500 font-semibold'
-                        : 'text-rose-500 font-semibold'
-                    }
-                  >
-                    UT:{' '}
-                    {assessment?.utBotSignal?.text ||
-                      (computedOverlays.ut.direction[computedOverlays.ut.direction.length - 1] === 1 ? 'AL' : 'SAT')}
-                  </span>
-                )}
+            <button
+              type="button"
+              onClick={() => onUpdateOverlays({ ...overlays, utNadaraya: !overlays.utNadaraya })}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap cursor-pointer ${
+                overlays.utNadaraya
+                  ? 'border-teal-500/45 bg-teal-500/15 text-teal-600 dark:text-teal-400'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500'
+              }`}
+              title="LuxAlgo Nadaraya-Watson Kanalı + UT Bot Alerts Birleşimi ve Çoklu İndikatör Teyidi"
+            >
+              <span>UT + Nadaraya</span>
+              <span className="font-mono text-[9px] opacity-85">
+                %{tfRankings.overlayMap.utNadaraya?.accuracyPct ?? 88}
               </span>
-            )}
+            </button>
             {loadingHistory && <span className="text-sky-500">Geçmiş...</span>}
             <button
               type="button"
@@ -4065,12 +6318,59 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               <Cpu className="w-3 h-3" />
               <span className="hidden sm:inline">Algoritma</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setBotOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                botOpen
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-emerald-500 hover:text-emerald-500'
+              }`}
+              title="Canlı grafik, formasyon ve makro verilerle NEXUS AI Quant Botu ile sohbet et"
+            >
+              <Bot className="w-3 h-3" />
+              <span>AI Bot</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShareModalOpen(true)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-sky-500/45 bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[10px] font-bold whitespace-nowrap hover:bg-sky-500/20 cursor-pointer transition-colors"
+              title="Fiyat grafiği, formasyon ve seçili indikatörleri temiz tam ekran görünüm / PNG olarak kaydet ve paylaş"
+            >
+              <Camera className="w-3 h-3" />
+              <span>Kaydet</span>
+            </button>
           </div>
         </div>
-        <div className="relative w-full">
+        )}
+        <div
+          className={`flex ${
+            viewport.width >= 768 || isLandscapeMobile ? 'flex-row items-stretch' : 'flex-col'
+          } min-w-0 w-full overflow-hidden rounded-b-xl`}
+        >
+        <div className="flex-1 min-w-0 flex flex-col">
+        <div
+          ref={mainChartWrapperRef}
+          onContextMenu={handleChartContextMenu}
+          onTouchStartCapture={handleChartTouchStartCapture}
+          onTouchMoveCapture={handleChartTouchMoveCapture}
+          onTouchEndCapture={cancelLongPressTimer}
+          onTouchCancelCapture={cancelLongPressTimer}
+          className="relative w-full overflow-hidden rounded-b-none sm:rounded-b-xl"
+        >
           <div ref={mainContainerRef} className="w-full" />
           {/* Right Price-Axis Interactive Zoom Hint & One-Tap Oto Reset */}
+          {!captureMode && (
           <div className="pointer-events-none absolute top-2 right-[70px] z-20 flex items-center gap-1.5">
+            {symbolActiveAlerts.length > 0 && (
+              <span
+                className="pointer-events-auto inline-flex items-center gap-1 px-2 h-7 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-300 font-mono text-[10px] font-bold shadow-sm"
+                title={`${symbol} için ${symbolActiveAlerts.length} aktif fiyat alarmı`}
+              >
+                <Bell className="w-3 h-3" />
+                <span>{symbolActiveAlerts.length}</span>
+              </span>
+            )}
             {isYZoomed && (
               <button
                 type="button"
@@ -4094,12 +6394,224 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               {isFullscreenLayout ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
           </div>
+          )}
+          {!captureMode && (
           <div
-            className="pointer-events-none absolute bottom-1.5 right-1 z-20 px-1 rounded bg-slate-900/45 dark:bg-slate-950/60 text-[9px] font-mono text-white/85 select-none"
-            title="Sağ fiyat eksenini yukarı/aşağı sürükleyerek mumları büyütüp küçültün"
+            className="pointer-events-none hidden sm:block absolute bottom-7 right-[72px] z-20 px-1 rounded bg-slate-900/45 dark:bg-slate-950/60 text-[9px] font-mono text-white/85 select-none"
+            title="Sağ fiyat eksenini yukarı/aşağı sürükleyerek mumları büyütüp küçültün · Sağ tıkla alarm kur"
           >
             ↕ Ölçek
           </div>
+          )}
+
+          {/* Direct In-Chart PatternOverlay Click Explanation Card (works in normal & fullscreen) */}
+          {!captureMode && !isCleanChart && overlays.patternOverlay && inspectedFormation && (
+            <div
+              role="dialog"
+              aria-label="Formasyon Açıklaması"
+              className="absolute bottom-7 left-2.5 z-30 w-[calc(100%-92px)] max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-[#0f1626]/95 backdrop-blur-md shadow-xl p-2.5 space-y-1.5 text-xs"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Shapes className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                    <span className="font-bold text-slate-900 dark:text-white truncate">
+                      {inspectedFormation.name}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                    <span
+                      className={`font-bold ${
+                        inspectedFormation.predictedDirection === 'YUKARI'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : inspectedFormation.predictedDirection === 'AŞAĞI'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {inspectedFormation.predictedDirection}
+                    </span>
+                    {' · '}Güven %{inspectedFormation.confidence}
+                    {' · '}
+                    {Math.max(1, inspectedFormation.endIdx - inspectedFormation.startIdx + 1)} mum
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectedFormation(null)}
+                  aria-label="Formasyon açıklamasını kapat"
+                  className="p-1 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11.5px] text-slate-700 dark:text-slate-300 leading-snug">
+                {inspectedFormation.commentary}
+              </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-1 border-t border-slate-200/80 dark:border-slate-800 font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                {inspectedFormation.triggerPrice !== null && (
+                  <span>
+                    Tetik: <strong className="text-sky-500">${formatPrice(inspectedFormation.triggerPrice)}</strong>
+                  </span>
+                )}
+                {inspectedFormation.targetPrice !== null && (
+                  <span>
+                    Hedef:{' '}
+                    <strong
+                      className={
+                        inspectedFormation.predictedDirection === 'AŞAĞI' ? 'text-rose-500' : 'text-emerald-500'
+                      }
+                    >
+                      ${formatPrice(inspectedFormation.targetPrice)}
+                    </strong>
+                  </span>
+                )}
+                {inspectedFormation.invalidationPrice !== null && (
+                  <span>
+                    İptal:{' '}
+                    <strong className="text-amber-500">${formatPrice(inspectedFormation.invalidationPrice)}</strong>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Right-Click / Long-Press Price-Level Context Menu */}
+          {priceContextMenu && (() => {
+            const parsedDraft = Number(priceContextMenu.draftPrice.replace(',', '.'));
+            const activePrice =
+              Number.isFinite(parsedDraft) && parsedDraft > 0 ? parsedDraft : priceContextMenu.price;
+            const diffPct =
+              livePrice > 0 ? ((activePrice - livePrice) / livePrice) * 100 : 0;
+
+            return (
+              <div
+                ref={priceMenuRef}
+                role="menu"
+                aria-label="Fiyat seviyesi alarm menüsü"
+                style={{ left: `${priceContextMenu.x}px`, top: `${priceContextMenu.y}px` }}
+                className="absolute z-40 w-[264px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-[#0f1626]/95 backdrop-blur-md shadow-2xl p-2.5 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Bell className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                      {symbol} Fiyat Alarmı
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPriceContextMenu(null)}
+                    aria-label="Menüyü kapat"
+                    className="w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10.5px] text-slate-500">
+                    <span>Hedef Seviye</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        diffPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                      }`}
+                    >
+                      {diffPct >= 0 ? '+' : ''}
+                      {diffPct.toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={priceContextMenu.draftPrice}
+                      onChange={(e) =>
+                        setPriceContextMenu((prev) =>
+                          prev ? { ...prev, draftPrice: e.target.value } : prev
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0b101b] px-2.5 py-1.5 font-mono text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(priceContextMenu.draftPrice).catch(() => {});
+                        setCopiedPriceFlag(true);
+                      }}
+                      title="Fiyatı kopyala"
+                      className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 cursor-pointer shrink-0"
+                    >
+                      {copiedPriceFlag ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => submitContextPriceAlert('ABOVE')}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px] cursor-pointer transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <span>Üstüne Çıkınca Alarm (≥)</span>
+                    </span>
+                    <span className="font-mono text-[10.5px]">${formatPrice(activePrice)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => submitContextPriceAlert('BELOW')}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-semibold text-[11px] cursor-pointer transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <ArrowDownRight className="w-3.5 h-3.5" />
+                      <span>Altına İnince Alarm (≤)</span>
+                    </span>
+                    <span className="font-mono text-[10.5px]">${formatPrice(activePrice)}</span>
+                  </button>
+                </div>
+
+                {symbolActiveAlerts.length > 0 && (
+                  <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                      Aktif Alarmlar ({symbolActiveAlerts.length})
+                    </div>
+                    <div className="max-h-24 overflow-y-auto space-y-1">
+                      {symbolActiveAlerts.map((al) => (
+                        <div
+                          key={al.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b101b] px-2 py-1 text-[10.5px] font-mono"
+                        >
+                          <span
+                            className={
+                              al.condition === 'ABOVE'
+                                ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                : 'text-rose-600 dark:text-rose-400 font-bold'
+                            }
+                          >
+                            {al.condition === 'ABOVE' ? '≥' : '≤'} ${formatPrice(al.targetPrice)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onRemovePriceAlert?.(al.id)}
+                            aria-label="Alarmı sil"
+                            className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Inspected Marker Popover Bar */}
@@ -4145,31 +6657,228 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             </div>
           </div>
         )}
+
+        {overlays.utNadaraya && computedOverlays?.utNadarayaCombo && (() => {
+          const combo = computedOverlays.utNadarayaCombo;
+          const latestSig = combo.latestSignal;
+          const alignedList = latestSig?.alignedIndicators ?? combo.alignedIndicators ?? [];
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0d1424] px-3 py-1.5 text-[11px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span className="font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap">
+                  UT + Nadaraya ({timeframe} %{tfRankings.overlayMap.utNadaraya?.accuracyPct ?? 88})
+                </span>
+                <span className="text-slate-400">·</span>
+                <span
+                  className={`font-semibold whitespace-nowrap ${
+                    combo.currentDirection === 'AL'
+                      ? 'text-emerald-500'
+                      : combo.currentDirection === 'SAT'
+                      ? 'text-rose-500'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {combo.currentDirection} %{combo.strength}
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap">{combo.currentZone}</span>
+                {alignedList.length > 0 && (
+                  <>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-[10px] text-sky-600 dark:text-sky-400 truncate max-w-[46vw] sm:max-w-none">
+                      {alignedList.slice(0, 4).join(' + ')}
+                    </span>
+                  </>
+                )}
+              </div>
+              {latestSig && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isBull = latestSig.direction === 'AL';
+                    setInspectedMarker({
+                      barIndex: latestSig.barIndex,
+                      time: latestSig.time,
+                      direction: latestSig.direction,
+                      confidence: latestSig.confidence,
+                      score: isBull ? latestSig.confidence : -latestSig.confidence,
+                      isEarly:
+                        latestSig.kind === 'NW_TOUCH_LOW' ||
+                        latestSig.kind === 'NW_TOUCH_HIGH' ||
+                        latestSig.kind === 'DIP_BUY' ||
+                        latestSig.kind === 'TOP_SELL',
+                      isCandidate: false,
+                      isCounterTrend: false,
+                      label: `${latestSig.label} %${latestSig.confidence}`,
+                      position: isBull ? 'belowBar' : 'aboveBar',
+                      reasons: [latestSig.reason],
+                      plan: {
+                        direction: isBull ? 'LONG' : 'SHORT',
+                        entry: latestSig.price,
+                        retestZoneLow: latestSig.price * 0.998,
+                        retestZoneHigh: latestSig.price * 1.002,
+                        stopLoss: latestSig.stopLoss,
+                        tp1: latestSig.tp1,
+                        tp2: latestSig.tp2,
+                        tp3: latestSig.tp2,
+                        riskReward: latestSig.riskReward,
+                        estimatedDuration: timeframe,
+                        invalidation: latestSig.reason,
+                        positionSizeUsdt: 0,
+                        positionQty: 0,
+                        riskAmountUsdt: 0,
+                      },
+                    });
+                  }}
+                  className="text-[10.5px] font-semibold text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Son: {latestSig.label} · ${formatPrice(latestSig.price)} (İncele)
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
+        {overlays.nqIchimokuFusion && computedOverlays?.nqSuite.ichimokuFusion && (() => {
+          const icf = computedOverlays.nqSuite.ichimokuFusion;
+          const latestSig = icf.latestSignal;
+          const ttmIsGreen = icf.ttmColor === 'LIME' || icf.ttmColor === 'GREEN';
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0d1424] px-3 py-1.5 text-[11px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="font-bold text-cyan-600 dark:text-cyan-400 whitespace-nowrap">
+                  NQ-Ichimoku-Fusion
+                </span>
+                <span className="text-slate-400">·</span>
+                <span
+                  className={`font-semibold whitespace-nowrap ${
+                    icf.positionState === 'LONG'
+                      ? 'text-emerald-500'
+                      : icf.positionState === 'SHORT'
+                      ? 'text-rose-500'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Poz: {icf.positionState}
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap">{icf.cloudPos}</span>
+                <span className="text-slate-400">·</span>
+                <span className={ttmIsGreen ? 'text-emerald-500 font-semibold' : 'text-rose-500 font-semibold'}>
+                  {icf.momentumLabel}
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className={icf.macroAligned ? 'text-sky-500' : 'text-amber-500'}>
+                  {icf.macroAligned ? 'Makro Uyumlu' : 'Makro Ters Rüzgar'}
+                </span>
+              </div>
+              {latestSig && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isBull = latestSig.kind === 'ENTRY_LONG' || latestSig.kind === 'EXIT_SHORT';
+                    const isExit = latestSig.kind === 'EXIT_LONG' || latestSig.kind === 'EXIT_SHORT';
+                    setInspectedMarker({
+                      barIndex: latestSig.barIndex,
+                      time: latestSig.time,
+                      direction: isBull ? 'AL' : 'SAT',
+                      confidence: latestSig.confidence,
+                      score: isBull ? latestSig.confidence : -latestSig.confidence,
+                      isEarly: false,
+                      isCandidate: false,
+                      isCounterTrend: false,
+                      label: latestSig.label,
+                      position: isBull ? 'belowBar' : 'aboveBar',
+                      reasons: [latestSig.reason],
+                      plan: {
+                        direction: isExit ? 'BEKLE' : isBull ? 'LONG' : 'SHORT',
+                        entry: latestSig.price,
+                        retestZoneLow: latestSig.price * 0.998,
+                        retestZoneHigh: latestSig.price * 1.002,
+                        stopLoss: latestSig.stopLoss,
+                        tp1: latestSig.tp1,
+                        tp2: latestSig.tp2,
+                        tp3: latestSig.tp2,
+                        riskReward: latestSig.riskReward,
+                        estimatedDuration: timeframe,
+                        invalidation: latestSig.reason,
+                        positionSizeUsdt: 0,
+                        positionQty: 0,
+                        riskAmountUsdt: 0,
+                      },
+                    });
+                  }}
+                  className="text-[10.5px] font-semibold text-sky-500 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Son: {latestSig.label} · ${formatPrice(latestSig.price)} (İncele)
+                </button>
+              )}
+            </div>
+          );
+        })()}
+        </div>
+        {overlayMenuOpen && !captureMode && renderKatmanlarPanel(isFullscreenLayout)}
+        </div>
       </div>
 
-      {/* Synchronized Sub-Panel 1 (Directly underneath Main Chart, edge-to-edge on mobile) */}
+      {/* Synchronized Sub-Panel 1 (Hidden when TEMİZLE active to leave pure candlestick + volume) */}
       <div
-        className={`${
-          isFullscreenLayout
+        className={`${subPanelsHiddenByClean || (captureMode && !captureOptions.showSub1) ? 'hidden ' : ''}${
+          captureMode || isFullscreenLayout
             ? 'rounded-lg border border-slate-200 dark:border-slate-800'
-            : '-mx-2.5 sm:mx-0 rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800'
-        } bg-white dark:bg-[#0b101b] overflow-hidden`}
+            : 'mx-0 rounded-xl border border-slate-200 dark:border-slate-800'
+        } w-full max-w-full min-w-0 bg-white dark:bg-[#0b101b] overflow-hidden`}
       >
-        <div ref={barGuideBoxRef} className="px-2.5 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-800/80 text-[11px] space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <select
-              value={subPanel1}
-              onChange={(e) => onChangeSubPanel1(e.target.value as SubPanelType)}
-              className="bg-transparent font-mono font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer min-w-0 truncate"
-            >
-              {SUB_PANEL_OPTIONS.map((opt) => (
-                <option key={opt.key} value={opt.key} className="bg-white dark:bg-[#0f1626]">
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+        {captureMode ? (
+          <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-slate-200 dark:border-slate-800/80 text-[10.5px] font-mono">
+            <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+              {sub1CaptureMeta.label}
+            </span>
+            {sub1CaptureMeta.summary && (
+              <span className="font-semibold text-sky-600 dark:text-sky-400 truncate">
+                {sub1CaptureMeta.summary}
+              </span>
+            )}
+          </div>
+        ) : (
+        <div className="px-2.5 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-800/80 text-[11px] space-y-1">
+          <div className="flex items-center justify-between gap-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <select
+                value={subPanel1}
+                onChange={(e) => onChangeSubPanel1(e.target.value as SubPanelType)}
+                className="bg-transparent font-mono font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer min-w-0 flex-1 max-w-[46vw] sm:max-w-none truncate"
+              >
+                {sortedSubPanelOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key} className="bg-white dark:bg-[#0f1626]">
+                    %{opt.accuracyPct} · {opt.label}{opt.rank <= 3 ? ' ★' : ''}
+                  </option>
+                ))}
+              </select>
+              {renderMiniVerdictBadge(sub1Verdict)}
+            </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              {computedOverlays?.subPanelConfluence && (
+                <span
+                  className={`hidden md:inline-flex items-center gap-1 font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border tabular-nums ${
+                    computedOverlays.subPanelConfluence.direction === 'AL'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : computedOverlays.subPanelConfluence.direction === 'SAT'
+                      ? 'border-rose-500/35 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300'
+                  }`}
+                  title={computedOverlays.subPanelConfluence.summary}
+                >
+                  <span>{computedOverlays.subPanelConfluence.consensus}</span>
+                  <span>
+                    · {computedOverlays.subPanelConfluence.alignedCount}/{computedOverlays.subPanelConfluence.totalCount}
+                  </span>
+                  {!computedOverlays.subPanelConfluence.macroAligned && (
+                    <span className="text-amber-500">· Makro Karşı</span>
+                  )}
+                </span>
+              )}
               {subPanel1 === 'TDI_PRO' && assessment?.tdiPro && (
                 <span className="hidden sm:inline font-mono text-slate-500 dark:text-slate-400">
                   {assessment.tdiPro.recentDivergence ? (
@@ -4203,52 +6912,46 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   )}
                 </span>
               )}
-              <button
-                type="button"
-                onClick={() => setBarGuideOpen((v) => !v)}
-                className={`inline-flex items-center gap-1 text-[10.5px] font-medium whitespace-nowrap cursor-pointer ${
-                  barGuideOpen ? 'text-sky-500 font-semibold' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
-                }`}
-                title="Yeşil ve kırmızı çubukların ne anlama geldiğini gör"
-              >
-                <Info className="w-3 h-3" /> Çubuk Rehberi
-              </button>
-              {!subPanel2 && (
+              {!subPanel2 && isProView && (
                 <button
                   type="button"
                   onClick={() => onChangeSubPanel2('QQE_MOD')}
                   className="inline-flex items-center gap-1 text-sky-500 hover:text-sky-400 font-semibold whitespace-nowrap cursor-pointer"
                 >
-                  <Plus className="w-3 h-3" /> Panel Ekle
+                  <Plus className="w-3 h-3" /> Panel Ekle (Pro)
                 </button>
               )}
             </div>
           </div>
 
-          {barGuideOpen && (
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] px-2.5 py-2 text-[10.5px] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-              <div className="flex items-start gap-1.5">
-                <span className="w-2.5 h-3.5 rounded-xs bg-emerald-500 shrink-0 mt-0.5" />
-                <span><strong className="text-emerald-500">Parlak Yeşil:</strong> Yükseliş ivmesi hızlanıyor (Alıcılar kontrolü alıyor → Yukarı yön).</span>
-              </div>
-              <div className="flex items-start gap-1.5">
-                <span className="w-2.5 h-3.5 rounded-xs bg-emerald-500/40 shrink-0 mt-0.5" />
-                <span><strong className="text-emerald-400">Soluk Yeşil:</strong> Yükseliş yavaşlıyor (Kâr realizasyonu / Tepe uyarısı).</span>
-              </div>
-              <div className="flex items-start gap-1.5">
-                <span className="w-2.5 h-3.5 rounded-xs bg-rose-500 shrink-0 mt-0.5" />
-                <span><strong className="text-rose-500">Parlak Kırmızı:</strong> Düşüş baskısı güçleniyor (Satıcılar hızlanıyor → Aşağı yön).</span>
-              </div>
-              <div className="flex items-start gap-1.5">
-                <span className="w-2.5 h-3.5 rounded-xs bg-rose-500/40 shrink-0 mt-0.5" />
-                <span><strong className="text-rose-400">Soluk Kırmızı:</strong> Düşüş ivmesi kesiliyor (Satıcı yorulması / Dip dönüş hazırlığı).</span>
-              </div>
-              <div className="flex items-start gap-1.5">
-                <span className="w-2.5 h-3.5 rounded-xs bg-slate-400/60 shrink-0 mt-0.5" />
-                <span><strong className="text-slate-500 dark:text-slate-300">Gri / Sarı (QQE/Squeeze):</strong> Yatay sıkışma (Net kırılım yönü bekleniyor).</span>
-              </div>
-            </div>
-          )}
+          {/* Timeframe-ranked top 4 panel quick selector with live accuracy % */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            <span className="text-[9.5px] font-mono font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap shrink-0">
+              {timeframe} En İyi:
+            </span>
+            {sortedSubPanelOptions.slice(0, 4).map((opt) => {
+              const shortName = opt.label.split('·')[0].split('(')[0].trim();
+              const isAct = subPanel1 === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => onChangeSubPanel1(opt.key)}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[9.5px] font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
+                    isAct
+                      ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                      : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-[#0b101b] text-slate-600 dark:text-slate-300 hover:border-sky-500/50'
+                  }`}
+                  title={`${opt.label} · ${timeframe} doğruluk oranı: %${opt.accuracyPct}`}
+                >
+                  <span>{shortName}</span>
+                  <span className={opt.accuracyPct >= 75 ? 'text-emerald-500 font-bold' : 'text-sky-500 font-bold'}>
+                    %{opt.accuracyPct}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5 font-mono text-[10.5px]">
             {subPanel1 === 'STC' && computedOverlays && (
@@ -4482,67 +7185,100 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 </>
               );
             })()}
-            {subPanel1 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">Dip {computedOverlays.nqSuite.reversalMatrix.currentBottomScore}</span>
-                  {' · '}
-                  <span className="text-rose-500">Tepe {computedOverlays.nqSuite.reversalMatrix.currentTopScore}</span>
-                  {' · '}
-                  <span className="text-amber-500">Ham Skor (Kalibresiz)</span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.nqSuite.reversalMatrix.lastCandidate
-                    ? `Aday: ${computedOverlays.nqSuite.reversalMatrix.lastCandidate.type} (${computedOverlays.nqSuite.reversalMatrix.lastCandidate.score})`
-                    : 'CT Eşik ≥ 82 + CHoCH'}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'NQ_FLOW_PULSE' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className={computedOverlays.nqSuite.flowPulse.currentImbalance >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                    Dengesizlik {(computedOverlays.nqSuite.flowPulse.currentImbalance * 100).toFixed(0)}%
+            {subPanel1 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
+              const rm = computedOverlays.nqSuite.reversalMatrix;
+              const verdict =
+                rm.currentBottomScore >= 65
+                  ? { text: 'DİP BÖLGESİ → AL FIRSATI', cls: 'text-emerald-500' }
+                  : rm.currentTopScore >= 65
+                  ? { text: 'TEPE BÖLGESİ → SAT RİSKİ', cls: 'text-rose-500' }
+                  : { text: 'NÖTR (BEKLE)', cls: 'text-slate-500 dark:text-slate-400' };
+              return (
+                <>
+                  <span className="font-bold text-slate-600 dark:text-slate-300">
+                    <span className={verdict.cls}>{verdict.text}</span>
+                    {' · '}
+                    <span className="text-emerald-500">Dip {rm.currentBottomScore}</span>
+                    {' · '}
+                    <span className="text-rose-500">Tepe {rm.currentTopScore}</span>
                   </span>
-                  {' · '}
-                  <span className="text-sky-500">RVOL {computedOverlays.nqSuite.flowPulse.currentRvol.toFixed(2)}×</span>
-                  {computedOverlays.nqSuite.flowPulse.liveL2Imbalance !== null && (
-                    <>
-                      {' · '}
-                      <span className="text-amber-500">
-                        L2 {(computedOverlays.nqSuite.flowPulse.liveL2Imbalance * 100).toFixed(0)}%
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.nqSuite.flowPulse.hasRealTakerFlow ? 'Gerçek Taker Akışı' : 'Yaklaşık Akış'}
-                  {computedOverlays.nqSuite.flowPulse.lastAbsorption
-                    ? ` · ${computedOverlays.nqSuite.flowPulse.lastAbsorption.type}`
-                    : ''}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className={computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                    m {(computedOverlays.nqSuite.momentumVector.currentM * 100).toFixed(1)}
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {rm.lastCandidate
+                      ? `Son: ${rm.lastCandidate.type} (${rm.lastCandidate.score})`
+                      : 'Eşik ≥ 65'}
                   </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    Hız {(computedOverlays.nqSuite.momentumVector.currentVelocity * 100).toFixed(1)}
+                </>
+              );
+            })()}
+            {subPanel1 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
+              const fp = computedOverlays.nqSuite.flowPulse;
+              const fs = fp.currentFlowScore ?? 0;
+              const verdict =
+                fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 3
+                  ? {
+                      text: `${fp.lastFlowSignal.type} SİNYALİ`,
+                      cls: fp.lastFlowSignal.type.includes('AL') ? 'text-emerald-500' : 'text-rose-500',
+                    }
+                  : fs >= 25
+                  ? { text: 'ALICI BASKIN (AL EĞİLİMİ)', cls: 'text-emerald-500' }
+                  : fs <= -25
+                  ? { text: 'SATICI BASKIN (SAT EĞİLİMİ)', cls: 'text-rose-500' }
+                  : { text: 'DENGELİ AKIŞ', cls: 'text-slate-500 dark:text-slate-400' };
+              return (
+                <>
+                  <span className="font-bold text-slate-600 dark:text-slate-300">
+                    <span className={verdict.cls}>{verdict.text}</span>
+                    {' · '}
+                    <span className={fs >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
+                      Akış {fs >= 0 ? '+' : ''}{fs}
+                    </span>
+                    {' · '}
+                    <span className="text-sky-500">RVOL {fp.currentRvol.toFixed(2)}×</span>
                   </span>
-                  {' · '}
-                  <span className="text-amber-500">
-                    İvme {(computedOverlays.nqSuite.momentumVector.currentAccel * 100).toFixed(1)}
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {fp.lastFlowSignal
+                      ? `Son: ${fp.lastFlowSignal.type} (${fp.lastFlowSignal.barsAgo}m)`
+                      : fp.hasRealTakerFlow
+                      ? 'Gerçek Taker Akışı'
+                      : 'Yaklaşık Akış'}
                   </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.nqSuite.momentumVector.validFeatureCount}/5 aktif aile · Medyan füzyon
-                </span>
-              </>
-            )}
+                </>
+              );
+            })()}
+            {subPanel1 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
+              const mv = computedOverlays.nqSuite.momentumVector;
+              const mPct = mv.currentM * 100;
+              const verdict =
+                mPct <= -45
+                  ? { text: 'DİP BÖLGESİ (AL ARA)', cls: 'text-emerald-500' }
+                  : mPct >= 45
+                  ? { text: 'TEPE BÖLGESİ (SAT RİSKİ)', cls: 'text-rose-500' }
+                  : mPct >= 15
+                  ? { text: 'YUKARI MOMENTUM (AL)', cls: 'text-emerald-500' }
+                  : mPct <= -15
+                  ? { text: 'AŞAĞI MOMENTUM (SAT)', cls: 'text-rose-500' }
+                  : { text: 'NÖTR BÖLGE', cls: 'text-slate-500 dark:text-slate-400' };
+              return (
+                <>
+                  <span className="font-bold text-slate-600 dark:text-slate-300">
+                    <span className={verdict.cls}>{verdict.text}</span>
+                    {' · '}
+                    <span className={mPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
+                      Güç {mPct >= 0 ? '+' : ''}{mPct.toFixed(0)}
+                    </span>
+                    {' · '}
+                    <span className="text-sky-500">
+                      Hız {(mv.currentVelocity * 100).toFixed(0)}
+                    </span>
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {mv.lastAction
+                      ? `Son: ${mv.lastAction.type} (${mv.lastAction.barsAgo}m)`
+                      : `${mv.validFeatureCount}/5 aile · ±50 Dip/Tepe`}
+                  </span>
+                </>
+              );
+            })()}
             {subPanel1 === 'NQ_DIVERGENCE_GRAPH' && computedOverlays && (
               <>
                 <span className="font-bold text-slate-600 dark:text-slate-300">
@@ -4554,11 +7290,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                           : 'text-rose-500'
                       }
                     >
-                      Son: {computedOverlays.nqSuite.divergenceGraph.lastEvent.kind} (
-                      {computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m teyit gecikmesi)
+                      {computedOverlays.nqSuite.divergenceGraph.lastEvent.kind.includes('BULL')
+                        ? 'DİP UYUMSUZLUĞU → AL'
+                        : 'TEPE UYUMSUZLUĞU → SAT'}{' '}
+                      ({computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m)
                     </span>
                   ) : (
-                    <span className="text-slate-400">Onaylı pivot uyumsuzluğu bekleniyor</span>
+                    <span className="text-slate-400">Onaylı dip/tepe uyumsuzluğu bekleniyor</span>
                   )}
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
@@ -4589,26 +7327,40 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 </span>
               </>
             )}
-            {subPanel1 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-amber-500">{computedOverlays.nqSuite.impulseCompression.currentPhase}</span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    Bileşik {(computedOverlays.nqSuite.impulseCompression.currentComposite * 100).toFixed(0)}
+            {subPanel1 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
+              const ic = computedOverlays.nqSuite.impulseCompression;
+              const score = Math.round(ic.currentComposite * 100);
+              const verdict =
+                ic.currentPhase === 'SIKIŞMA'
+                  ? { text: 'SIKIŞMA (KIRILIM BEKLE)', cls: 'text-amber-500' }
+                  : score >= 65
+                  ? { text: 'TEPE İVMESİ (KÂR AL / DİKKAT)', cls: 'text-rose-500' }
+                  : score <= -65
+                  ? { text: 'DİP İVMESİ (DÖNÜŞ ARA)', cls: 'text-emerald-500' }
+                  : score >= 25
+                  ? { text: 'YUKARI PATLAMA (AL)', cls: 'text-emerald-500' }
+                  : score <= -25
+                  ? { text: 'AŞAĞI KIRILIM (SAT)', cls: 'text-rose-500' }
+                  : { text: 'NÖTR (BEKLE)', cls: 'text-slate-500 dark:text-slate-400' };
+              return (
+                <>
+                  <span className="font-bold text-slate-600 dark:text-slate-300">
+                    <span className={verdict.cls}>{verdict.text}</span>
+                    {' · '}
+                    <span className="text-sky-500">
+                      Skor {score >= 0 ? '+' : ''}{score}
+                    </span>
                   </span>
-                  {' · '}
-                  <span className="text-emerald-500">
-                    Volİvme {(computedOverlays.nqSuite.impulseCompression.currentVolAccel * 100).toFixed(1)}
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {ic.lastSignal
+                      ? `Son: ${ic.lastSignal.type} (${ic.lastSignal.barsAgo}m)`
+                      : computedOverlays.nqSuite.compressionCorridor.isSqueeze
+                      ? `Sıkışma (${computedOverlays.nqSuite.compressionCorridor.squeezeBars}m)`
+                      : '±35 Kırılım · ±65 Dip/Tepe'}
                   </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.nqSuite.compressionCorridor.isSqueeze
-                    ? `Sıkışma (${computedOverlays.nqSuite.compressionCorridor.squeezeBars} mum)`
-                    : computedOverlays.nqSuite.compressionCorridor.currentState}
-                </span>
-              </>
-            )}
+                </>
+              );
+            })()}
             {subPanel1 === 'NQ_PROBABILITY_COMPASS' && computedOverlays && (
               <>
                 <span className="font-bold text-slate-600 dark:text-slate-300">
@@ -4619,49 +7371,103 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                     </span>
                   ) : (
                     <>
-                      <span className="text-emerald-500">
-                        p̂ %{Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)}
+                      <span
+                        className={
+                          computedOverlays.nqSuite.momentumVector.currentM >= 0
+                            ? 'text-emerald-500'
+                            : 'text-rose-500'
+                        }
+                      >
+                        {computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL OLASILIĞI' : 'SAT OLASILIĞI'} %
+                        {Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)}
                       </span>
                       {' · '}
                       <span className="text-sky-500">
-                        N={computedOverlays.nqSuite.probabilityCompass.similarSamples} (Neff=
-                        {computedOverlays.nqSuite.probabilityCompass.effectiveSamples})
+                        N={computedOverlays.nqSuite.probabilityCompass.similarSamples}
                       </span>
                     </>
                   )}
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
-                  Ampirik kNN ({computedOverlays.nqSuite.probabilityCompass.regime}) · Olgunlaşmış j ≤ t-H
+                  Benzer Geçmiş ({computedOverlays.nqSuite.probabilityCompass.regime}) · ≥%60 Güçlü
                 </span>
               </>
             )}
+            {(subPanel1 === 'RSI' ||
+              subPanel1 === 'STOCHRSI' ||
+              subPanel1 === 'MACD' ||
+              subPanel1 === 'OBV_CVD' ||
+              subPanel1 === 'WAVETREND' ||
+              subPanel1 === 'SQUEEZE' ||
+              subPanel1 === 'VOLUME') &&
+              computedOverlays?.classicCombo && (() => {
+                const combo = computedOverlays.classicCombo[subPanel1];
+                const toneCls =
+                  combo.latestTone === 'BULL'
+                    ? 'text-emerald-500'
+                    : combo.latestTone === 'BEAR'
+                    ? 'text-rose-500'
+                    : combo.latestTone === 'WARN'
+                    ? 'text-amber-500'
+                    : 'text-slate-500 dark:text-slate-400';
+                return (
+                  <>
+                    <span className="font-bold text-slate-600 dark:text-slate-300">
+                      <span className={toneCls}>
+                        {combo.latestAction} %{combo.latestStrengthPct}
+                      </span>
+                      {' · '}
+                      <span className="text-sky-500">{combo.latestDetail}</span>
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {combo.markers.length > 0 && combo.barsAgo !== null
+                        ? `Son: ${combo.markers[combo.markers.length - 1].text} (${combo.barsAgo}m)`
+                        : 'Çoklu Kombinasyon Aktif'}
+                    </span>
+                  </>
+                );
+              })()}
           </div>
         </div>
+        )}
         <div ref={sub1ContainerRef} className="w-full" />
       </div>
 
-      {/* Optional Stacked Sub-Panel 2 */}
+      {/* Optional Stacked Sub-Panel 2 (Pro View Only / Hidden on TEMİZLE) */}
       {subPanel2 && (
         <div
-          className={`${
-            isFullscreenLayout
+          className={`${subPanelsHiddenByClean || (captureMode && !captureOptions.showSub2) ? 'hidden ' : ''}${
+            captureMode || isFullscreenLayout
               ? 'rounded-lg border border-slate-200 dark:border-slate-800'
-              : '-mx-2.5 sm:mx-0 rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800'
-          } bg-white dark:bg-[#0b101b] overflow-hidden`}
+              : 'mx-0 rounded-xl border border-slate-200 dark:border-slate-800'
+          } w-full max-w-full min-w-0 bg-white dark:bg-[#0b101b] overflow-hidden`}
         >
+          {captureMode ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-slate-200 dark:border-slate-800/80 text-[10.5px] font-mono">
+              <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                {sub2CaptureMeta.label}
+              </span>
+              {sub2CaptureMeta.summary && (
+                <span className="font-semibold text-sky-600 dark:text-sky-400 truncate">
+                  {sub2CaptureMeta.summary}
+                </span>
+              )}
+            </div>
+          ) : (
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-800/80 text-[11px]">
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
               <select
                 value={subPanel2}
                 onChange={(e) => onChangeSubPanel2(e.target.value as SubPanelType)}
-                className="bg-transparent font-mono font-semibold text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer max-w-[230px] sm:max-w-none truncate"
+                className="bg-transparent font-mono font-semibold text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer max-w-[46vw] sm:max-w-none truncate"
               >
-                {SUB_PANEL_OPTIONS.map((opt) => (
+                {sortedSubPanelOptions.map((opt) => (
                   <option key={opt.key} value={opt.key} className="bg-white dark:bg-[#0f1626]">
-                    {opt.label}
+                    %{opt.accuracyPct} · {opt.label}{opt.rank <= 3 ? ' ★' : ''}
                   </option>
                 ))}
               </select>
+              {renderMiniVerdictBadge(sub2Verdict)}
               {subPanel2 === 'TDI_PRO' && assessment?.tdiPro && (
                 <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
                   <span className="text-emerald-500">PL {assessment.tdiPro.currentPl.toFixed(1)}</span>
@@ -4782,36 +7588,50 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   </span>
                 );
               })()}
-              {subPanel2 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">Dip {computedOverlays.nqSuite.reversalMatrix.currentBottomScore}</span>
-                  {' · '}
-                  <span className="text-rose-500">Tepe {computedOverlays.nqSuite.reversalMatrix.currentTopScore}</span>
-                  {' · '}
-                  <span className="text-amber-500">Ham Skor</span>
-                </span>
-              )}
-              {subPanel2 === 'NQ_FLOW_PULSE' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className={computedOverlays.nqSuite.flowPulse.currentImbalance >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                    {(computedOverlays.nqSuite.flowPulse.currentImbalance * 100).toFixed(0)}%
+              {subPanel2 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
+                const rm = computedOverlays.nqSuite.reversalMatrix;
+                const hint = rm.currentBottomScore >= 65 ? 'DİP AL' : rm.currentTopScore >= 65 ? 'TEPE SAT' : 'NÖTR';
+                return (
+                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                    <span className={hint === 'DİP AL' ? 'text-emerald-500' : hint === 'TEPE SAT' ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    {' · '}
+                    <span className="text-emerald-500">Dip {rm.currentBottomScore}</span>
+                    {' · '}
+                    <span className="text-rose-500">Tepe {rm.currentTopScore}</span>
                   </span>
-                  {' · '}
-                  <span className="text-sky-500">RVOL {computedOverlays.nqSuite.flowPulse.currentRvol.toFixed(2)}×</span>
-                </span>
-              )}
-              {subPanel2 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-sky-500">m {(computedOverlays.nqSuite.momentumVector.currentM * 100).toFixed(1)}</span>
-                  {' · '}
-                  <span className="text-amber-500">{computedOverlays.nqSuite.momentumVector.validFeatureCount}/5</span>
-                </span>
-              )}
+                );
+              })()}
+              {subPanel2 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
+                const fp = computedOverlays.nqSuite.flowPulse;
+                const fs = fp.currentFlowScore ?? 0;
+                const hint = fs >= 25 ? 'ALICI BASKIN (AL)' : fs <= -25 ? 'SATICI BASKIN (SAT)' : 'DENGELİ';
+                return (
+                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                    <span className={fs >= 25 ? 'text-emerald-500' : fs <= -25 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    {' · '}
+                    <span className={fs >= 0 ? 'text-emerald-500' : 'text-rose-500'}>Akış {fs >= 0 ? '+' : ''}{fs}</span>
+                    {' · '}
+                    <span className="text-sky-500">RVOL {fp.currentRvol.toFixed(2)}×</span>
+                  </span>
+                );
+              })()}
+              {subPanel2 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
+                const mv = computedOverlays.nqSuite.momentumVector;
+                const mPct = mv.currentM * 100;
+                const hint = mPct <= -45 ? 'DİP AL' : mPct >= 45 ? 'TEPE SAT' : mPct >= 15 ? 'AL' : mPct <= -15 ? 'SAT' : 'NÖTR';
+                return (
+                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                    <span className={mPct >= 15 ? 'text-emerald-500' : mPct <= -15 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    {' · '}
+                    <span className="text-sky-500">Güç {mPct >= 0 ? '+' : ''}{mPct.toFixed(0)}</span>
+                  </span>
+                );
+              })()}
               {subPanel2 === 'NQ_DIVERGENCE_GRAPH' && computedOverlays && (
                 <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
                   {computedOverlays.nqSuite.divergenceGraph.lastEvent
-                    ? `${computedOverlays.nqSuite.divergenceGraph.lastEvent.kind} (${computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m)`
-                    : 'Uyumsuzluk Yok'}
+                    ? `${computedOverlays.nqSuite.divergenceGraph.lastEvent.kind.includes('BULL') ? 'DİP AL' : 'TEPE SAT'} (${computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m)`
+                    : 'Uyumsuzluk Bekleniyor'}
                 </span>
               )}
               {subPanel2 === 'NQ_PRESSURE_RADAR' && computedOverlays && (
@@ -4821,26 +7641,55 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   <span className="text-slate-400">%{computedOverlays.nqSuite.pressureRadar.completenessPct}</span>
                 </span>
               )}
-              {subPanel2 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-amber-500">{computedOverlays.nqSuite.impulseCompression.currentPhase}</span>
-                  {' · '}
-                  <span className="text-sky-500">{(computedOverlays.nqSuite.impulseCompression.currentComposite * 100).toFixed(0)}</span>
-                </span>
-              )}
+              {subPanel2 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
+                const ic = computedOverlays.nqSuite.impulseCompression;
+                const score = Math.round(ic.currentComposite * 100);
+                const hint = ic.currentPhase === 'SIKIŞMA' ? 'SIKIŞMA' : score >= 65 ? 'TEPE (DİKKAT)' : score <= -65 ? 'DİP (ARA)' : score >= 25 ? 'PATLAMA AL' : score <= -25 ? 'KIRILIM SAT' : 'NÖTR';
+                return (
+                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                    <span className={score >= 25 ? 'text-emerald-500' : score <= -25 ? 'text-rose-500' : 'text-amber-500'}>{hint}</span>
+                    {' · '}
+                    <span className="text-sky-500">{score >= 0 ? '+' : ''}{score}</span>
+                  </span>
+                );
+              })()}
               {subPanel2 === 'NQ_PROBABILITY_COMPASS' && computedOverlays && (
                 <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
                   {computedOverlays.nqSuite.probabilityCompass.isInsufficientSample ||
                   computedOverlays.nqSuite.probabilityCompass.currentPNetWin === null ? (
                     <span className="text-amber-500">YETERSİZ ÖRNEKLEM</span>
                   ) : (
-                    <span className="text-emerald-500">
-                      p̂ %{Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)} (N=
+                    <span className={computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
+                      {computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL' : 'SAT'} %
+                      {Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)} (N=
                       {computedOverlays.nqSuite.probabilityCompass.similarSamples})
                     </span>
                   )}
                 </span>
               )}
+              {(subPanel2 === 'RSI' ||
+                subPanel2 === 'STOCHRSI' ||
+                subPanel2 === 'MACD' ||
+                subPanel2 === 'OBV_CVD' ||
+                subPanel2 === 'WAVETREND' ||
+                subPanel2 === 'SQUEEZE' ||
+                subPanel2 === 'VOLUME') &&
+                computedOverlays?.classicCombo && (() => {
+                  const combo = computedOverlays.classicCombo[subPanel2];
+                  return (
+                    <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
+                      <span className="text-sky-500">{combo.latestDetail}</span>
+                      {combo.markers.length > 0 && combo.barsAgo !== null && (
+                        <>
+                          {' · '}
+                          <span className="text-slate-400">
+                            Son: {combo.markers[combo.markers.length - 1].text} ({combo.barsAgo}m)
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  );
+                })()}
             </div>
             <div className="flex items-center gap-3">
               {subPanel2 === 'EARLY_PULSE' && assessment?.earlyPulse && (
@@ -4892,7 +7741,151 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               </button>
             </div>
           </div>
+          )}
           <div ref={sub2ContainerRef} className="w-full" />
+        </div>
+      )}
+
+      {/* Collapsible Integrated NEXUS AI Quant Bot Panel */}
+      {botOpen && !captureMode && (
+        <div
+          className={`${
+            isFullscreenLayout
+              ? 'rounded-lg border border-slate-200 dark:border-slate-800'
+              : 'mx-0 rounded-xl border border-slate-200 dark:border-slate-800'
+          } w-full max-w-full min-w-0 bg-white dark:bg-[#0b101b] overflow-hidden`}
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bot className="w-4 h-4 text-emerald-500 shrink-0" />
+              <span className="font-mono text-xs font-bold text-slate-900 dark:text-white truncate">
+                NEXUS AI Quant Bot · {symbol} ({timeframe})
+              </span>
+              {assessment && (
+                <span className="hidden sm:inline font-mono text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  Güven %{assessment.confidence} · ${formatPrice(livePrice)}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {botMessages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBotMessages([]);
+                    setBotError(null);
+                  }}
+                  className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500 cursor-pointer"
+                  title="Sohbeti temizle"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBotOpen(false)}
+                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                title="AI Bot panelini kapat"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-3 space-y-2.5">
+            {/* 4 Quick Prompts */}
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'Makro + Tüm İndikatörler Özeti',
+                'Giriş & TP1/TP2/TP3 Planı',
+                'Alt Grafik & Tepe/Dip Okuması',
+                '100+ Mum Formasyon & Likidite',
+              ].map((presetPrompt) => (
+                <button
+                  key={presetPrompt}
+                  type="button"
+                  disabled={botLoading}
+                  onClick={() => void sendBotMessage(presetPrompt)}
+                  className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1626] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-emerald-500 hover:text-emerald-600 dark:hover:text-emerald-400 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  {presetPrompt}
+                </button>
+              ))}
+            </div>
+
+            {/* Conversation History */}
+            <div
+              ref={botScrollRef}
+              className="max-h-64 overflow-y-auto space-y-2 rounded-lg border border-slate-200/80 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#090d16] p-2.5 text-xs"
+            >
+              {botMessages.length === 0 && !botLoading ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Canlı grafik, {autoGeometry?.formations?.length ?? 0} formasyon, alt panel bağlamı ve makro verilerle
+                  senkronize AI Quant Bot hazır. Yukarıdaki kısa sorulardan birini seçin veya sorunuzu yazın.
+                </p>
+              ) : (
+                botMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`rounded-lg px-2.5 py-2 leading-relaxed whitespace-pre-wrap ${
+                      msg.role === 'user'
+                        ? 'ml-6 bg-sky-600/12 border border-sky-500/25 text-slate-900 dark:text-slate-100'
+                        : 'mr-4 bg-white dark:bg-[#0f1626] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-0.5 text-[10px] font-mono text-slate-400">
+                      <span className="font-bold">
+                        {msg.role === 'user' ? 'Siz' : 'NEXUS AI Bot'}
+                      </span>
+                      <span className="tabular-nums">
+                        {new Date(msg.timestamp).toLocaleTimeString('tr-TR', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <div>{msg.text}</div>
+                  </div>
+                ))
+              )}
+              {botLoading && (
+                <div className="rounded-lg px-2.5 py-2 mr-4 bg-white dark:bg-[#0f1626] border border-slate-200 dark:border-slate-800 text-[11px] font-mono text-emerald-500">
+                  Canlı veriler ve formasyonlar analiz ediliyor...
+                </div>
+              )}
+              {botError && (
+                <div className="rounded-lg px-2.5 py-1.5 border border-rose-500/35 bg-rose-500/10 text-[11px] text-rose-600 dark:text-rose-400">
+                  {botError}
+                </div>
+              )}
+            </div>
+
+            {/* Input Form */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendBotMessage(botInput);
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={botInput}
+                onChange={(e) => setBotInput(e.target.value)}
+                disabled={botLoading}
+                placeholder={`${symbol} (${timeframe}) için AI Bot'a soru sorun...`}
+                className="flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] px-2.5 h-8 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="submit"
+                disabled={botLoading || !botInput.trim()}
+                className="inline-flex items-center gap-1 px-3 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Sor</span>
+              </button>
+            </form>
+          </div>
         </div>
       )}
 
@@ -5052,6 +8045,31 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      <ChartShareModal
+        open={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        onEnterCaptureMode={(opts) => {
+          setCaptureOptions(opts);
+          setCaptureMode(true);
+        }}
+        symbol={symbol}
+        timeframe={timeframe}
+        livePrice={livePrice}
+        pct24h={pct24h}
+        theme={theme}
+        assessment={assessment}
+        activeOverlayLabels={activeOverlayLabels}
+        subPanel1Label={sub1CaptureMeta.label}
+        subPanel1Summary={sub1CaptureMeta.summary}
+        subPanel2Label={subPanel2 ? sub2CaptureMeta.label : null}
+        subPanel2Summary={subPanel2 ? sub2CaptureMeta.summary : null}
+        captureCanvases={() => ({
+          main: mainChartRef.current?.takeScreenshot() ?? null,
+          sub1: sub1ChartRef.current?.takeScreenshot() ?? null,
+          sub2: sub2ChartRef.current?.takeScreenshot() ?? null,
+        })}
+      />
     </section>
   );
 };

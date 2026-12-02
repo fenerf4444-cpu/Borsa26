@@ -98,7 +98,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             aria-label="Ana sekmeler"
             className={`${
               mobileBottomNav ? 'hidden md:flex' : 'flex'
-            } flex-1 min-w-0 items-center gap-0.5 sm:gap-1 overflow-x-auto no-scrollbar scroll-px-2 pr-2`}
+            } flex-1 min-w-0 items-center gap-0.5 sm:gap-1 overflow-x-auto no-scrollbar scroll-x-smooth scroll-px-2 pr-2`}
           >
             {TABS.map((t) => {
               const Icon = t.icon;

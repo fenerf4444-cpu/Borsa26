@@ -256,31 +256,58 @@ export class SignalManager {
     const activeLockKey = `${rawAssessment.symbol}_${rawAssessment.timeframe}`;
     let finalClass = rawAssessment.finalClass;
     let action: 'AL' | 'SAT' | 'BEKLE' = rawAssessment.simpleVerdict.action;
-    const confidence = rawAssessment.confidence;
+    let confidence = rawAssessment.confidence;
     const unifiedScore = rawAssessment.unifiedScore;
     let tradePlan = rawAssessment.tradePlan;
     let reasons = rawAssessment.reasons;
 
-    // 2-bar anti-flip hysteresis against the previously locked closed bar
+    // 3-bar anti-flip hysteresis against the previously locked closed bar
     if (
       previousLock &&
       previousLock.configHash === configHash &&
       lockedBarTime > previousLock.lockedBarTime &&
-      previousLock.action !== 'BEKLE' &&
-      action !== 'BEKLE' &&
-      action !== previousLock.action
+      previousLock.action !== 'BEKLE'
     ) {
       const barsElapsed = Math.max(
         1,
         Math.round((lockedBarTime - previousLock.lockedBarTime) / tfToSeconds(rawAssessment.timeframe))
       );
-      const flipThreshold = Math.min(94, confidenceThreshold + 8);
-      if (barsElapsed <= 2 && confidence < flipThreshold) {
-        action = 'BEKLE';
-        finalClass = 'NÖTR';
-        tradePlan = { ...rawAssessment.tradePlan, direction: 'BEKLE' };
+      const hasHardVeto =
+        rawAssessment.regime === 'CHOP' ||
+        rawAssessment.gates.some((g) => g.veto) ||
+        rawAssessment.commanderV3?.invariantPassed === false;
+      const stopBreached =
+        previousLock.stopLoss > 0 &&
+        ((previousLock.action === 'AL' && rawAssessment.price <= previousLock.stopLoss) ||
+          (previousLock.action === 'SAT' && rawAssessment.price >= previousLock.stopLoss));
+
+      // 1) Prevent premature AL <-> SAT reversal within 3 closed bars unless confidence clears high bar
+      if (action !== 'BEKLE' && action !== previousLock.action) {
+        const flipThreshold = Math.min(94, confidenceThreshold + 10);
+        if (barsElapsed <= 3 && confidence < flipThreshold) {
+          action = 'BEKLE';
+          finalClass = 'NÖTR';
+          tradePlan = { ...rawAssessment.tradePlan, direction: 'BEKLE' };
+          reasons = [
+            `Tutarlılık koruması: ${previousLock.action} sonrası erken ters yön filtrelendi`,
+            ...rawAssessment.reasons.slice(0, 4),
+          ];
+        }
+      } else if (
+        // 2) Hold settled AL/SAT during minor pullback pauses if SL intact & directional edge still supports
+        action === 'BEKLE' &&
+        !hasHardVeto &&
+        !stopBreached &&
+        barsElapsed <= 3 &&
+        ((previousLock.action === 'AL' && unifiedScore >= 53) ||
+          (previousLock.action === 'SAT' && unifiedScore <= 47))
+      ) {
+        action = previousLock.action;
+        finalClass = previousLock.finalClass;
+        confidence = Math.max(confidence, Math.min(82, previousLock.confidence - 4));
+        tradePlan = previousLock.tradePlan;
         reasons = [
-          `Tutarlılık koruması: ${previousLock.action} sonrası erken ters yön filtrelendi`,
+          `Karar istikrarı (${previousLock.action} korunuyor — stop ihlali yok)`,
           ...rawAssessment.reasons.slice(0, 4),
         ];
       }

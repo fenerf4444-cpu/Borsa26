@@ -52,6 +52,71 @@ const ASSET_TABS: { key: MacroAssetKey; shortLabel: string; desc: string }[] = [
   { key: 'DXY', shortLabel: 'DXY', desc: 'Dolar Endeksi · 1D' },
 ];
 
+function sanitizeMacroCandles(raw: Candle[]): Candle[] {
+  const valid = raw
+    .filter(
+      (c) =>
+        c &&
+        Number.isFinite(c.time) &&
+        Number.isFinite(c.open) &&
+        Number.isFinite(c.high) &&
+        Number.isFinite(c.low) &&
+        Number.isFinite(c.close)
+    )
+    .sort((a, b) => a.time - b.time);
+  const out: Candle[] = [];
+  let prevTime = -Infinity;
+  for (const c of valid) {
+    if (c.time > prevTime) {
+      out.push(c);
+      prevTime = c.time;
+    } else if (c.time === prevTime && out.length > 0) {
+      out[out.length - 1] = c;
+    }
+  }
+  return out;
+}
+
+function sanitizeMacroLine(
+  pts: { time: number; value: number }[]
+): ({ time: Time; value: number } | { time: Time })[] {
+  const out: ({ time: Time; value: number } | { time: Time })[] = [];
+  let prevTime = -Infinity;
+  for (const p of pts) {
+    if (!Number.isFinite(p.time) || p.time <= prevTime) continue;
+    prevTime = p.time;
+    if (Number.isFinite(p.value)) {
+      out.push({ time: p.time as Time, value: p.value });
+    } else {
+      out.push({ time: p.time as Time });
+    }
+  }
+  return out;
+}
+
+function sanitizeMacroHist(
+  pts: { time: number; value: number; color?: string }[]
+): ({ time: Time; value: number; color?: string } | { time: Time })[] {
+  const out: ({ time: Time; value: number; color?: string } | { time: Time })[] = [];
+  let prevTime = -Infinity;
+  for (const p of pts) {
+    if (!Number.isFinite(p.time) || p.time <= prevTime) continue;
+    prevTime = p.time;
+    out.push({
+      time: p.time as Time,
+      value: Number.isFinite(p.value) ? p.value : 0,
+      ...(p.color ? { color: p.color } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeMacroMarkers(markers: SeriesMarker<Time>[]): SeriesMarker<Time>[] {
+  return markers
+    .filter((m) => Number.isFinite(Number(m.time)))
+    .sort((a, b) => Number(a.time) - Number(b.time));
+}
+
 function splitSegmentedTrend(
   candles: Candle[],
   values: Float64Array,
@@ -59,12 +124,16 @@ function splitSegmentedTrend(
   targetDir: 1 | -1
 ): ({ time: Time; value: number } | { time: Time })[] {
   const out: ({ time: Time; value: number } | { time: Time })[] = [];
+  let prevTime = -Infinity;
   for (let i = 0; i < candles.length; i++) {
+    const t = candles[i].time;
+    if (!Number.isFinite(t) || t <= prevTime) continue;
+    prevTime = t;
     const v = values[i];
     if (direction[i] === targetDir && Number.isFinite(v) && v > 0) {
-      out.push({ time: candles[i].time as Time, value: v });
+      out.push({ time: t as Time, value: v });
     } else {
-      out.push({ time: candles[i].time as Time });
+      out.push({ time: t as Time });
     }
   }
   return out;
@@ -345,18 +414,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
   }, [activeSeries, selectedAsset]);
 
   const activeCandles = useMemo(() => {
-    const raw = selectedEntry?.candles || [];
-    return raw
-      .filter(
-        (c) =>
-          c &&
-          Number.isFinite(c.time) &&
-          Number.isFinite(c.open) &&
-          Number.isFinite(c.high) &&
-          Number.isFinite(c.low) &&
-          Number.isFinite(c.close)
-      )
-      .sort((a, b) => a.time - b.time);
+    return sanitizeMacroCandles(selectedEntry?.candles || []);
   }, [selectedEntry]);
 
   const chartComputations = useMemo(() => {
@@ -377,18 +435,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
 
   // Dedicated OTHERS.D series & indicator computations so Altcoin Dominance is always visible with full indicators
   const othersCandles = useMemo(() => {
-    const raw = activeSeries?.othersd?.candles || [];
-    return raw
-      .filter(
-        (c) =>
-          c &&
-          Number.isFinite(c.time) &&
-          Number.isFinite(c.open) &&
-          Number.isFinite(c.high) &&
-          Number.isFinite(c.low) &&
-          Number.isFinite(c.close)
-      )
-      .sort((a, b) => a.time - b.time);
+    return sanitizeMacroCandles(activeSeries?.othersd?.candles || []);
   }, [activeSeries]);
 
   const othersComputations = useMemo(() => {
@@ -602,7 +649,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lastPriceMarkerIdx = i;
       }
     }
-    cs.setMarkers(priceMarkers);
+    cs.setMarkers(sanitizeMacroMarkers(priceMarkers));
 
     // Sub-chart: Switchable between BUB3+RSI, TDI Pro, and Smart Flow
     if (macroSubPanel === 'TDI_PRO' && tdi.series.length > 0) {
@@ -611,11 +658,11 @@ export const MacroView: React.FC<MacroViewProps> = ({
       const mbl = c2.addLineSeries({ color: '#f59e0b', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
       const tsl = c2.addLineSeries({ color: '#ef4444', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
       const pl = c2.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: true });
-      vbH.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.vbHigh })));
-      vbL.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.vbLow })));
-      mbl.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.mbl })));
-      tsl.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.tsl })));
-      pl.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.rsiPl })));
+      vbH.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.vbHigh }))) as { time: Time; value: number }[]);
+      vbL.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.vbLow }))) as { time: Time; value: number }[]);
+      mbl.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.mbl }))) as { time: Time; value: number }[]);
+      tsl.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.tsl }))) as { time: Time; value: number }[]);
+      pl.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.rsiPl }))) as { time: Time; value: number }[]);
       pl.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
       pl.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
       const tMarkers: SeriesMarker<Time>[] = [];
@@ -639,32 +686,36 @@ export const MacroView: React.FC<MacroViewProps> = ({
           });
         }
       }
-      pl.setMarkers(tMarkers);
+      pl.setMarkers(sanitizeMacroMarkers(tMarkers));
     } else if (macroSubPanel === 'SMART_FLOW' && smartFlow.series.length > 0) {
       const cvdHist = c2.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, priceScaleId: 'msf_cvd' });
       cvdHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
       const cmfLine = c2.addLineSeries({ color: '#f59e0b', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
       const flowLine = c2.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: true });
       cvdHist.setData(
-        smartFlow.series.map((p) => ({
-          time: p.time as Time,
-          value: p.cvdPulse,
-          color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
-        }))
+        sanitizeMacroHist(
+          smartFlow.series.map((p) => ({
+            time: p.time,
+            value: p.cvdPulse,
+            color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
+          }))
+        ) as { time: Time; value: number; color?: string }[]
       );
-      cmfLine.setData(smartFlow.series.map((p) => ({ time: p.time as Time, value: p.cmfLine })));
-      flowLine.setData(smartFlow.series.map((p) => ({ time: p.time as Time, value: p.flowLine })));
+      cmfLine.setData(sanitizeMacroLine(smartFlow.series.map((p) => ({ time: p.time, value: p.cmfLine }))) as { time: Time; value: number }[]);
+      flowLine.setData(sanitizeMacroLine(smartFlow.series.map((p) => ({ time: p.time, value: p.flowLine }))) as { time: Time; value: number }[]);
       flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
       flowLine.setMarkers(
-        smartFlow.series
-          .filter((p) => p.signal !== null)
-          .map((p) => ({
-            time: p.time as Time,
-            position: p.signal === 'BİRİKİM' ? 'belowBar' : 'aboveBar',
-            color: p.signal === 'BİRİKİM' ? '#10b981' : '#f43f5e',
-            shape: p.signal === 'BİRİKİM' ? 'arrowUp' : 'arrowDown',
-            text: `${p.signal} %${p.strength}`,
-          }))
+        sanitizeMacroMarkers(
+          smartFlow.series
+            .filter((p) => p.signal !== null)
+            .map((p) => ({
+              time: p.time as Time,
+              position: p.signal === 'BİRİKİM' ? 'belowBar' : 'aboveBar',
+              color: p.signal === 'BİRİKİM' ? '#10b981' : '#f43f5e',
+              shape: p.signal === 'BİRİKİM' ? 'arrowUp' : 'arrowDown',
+              text: `${p.signal} %${p.strength}`,
+            }))
+        )
       );
     } else {
       const bLine = c2.addLineSeries({
@@ -672,7 +723,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lineWidth: 2,
         priceLineVisible: false,
       });
-      bLine.setData(bub3.series.map((p) => ({ time: p.time as Time, value: p.bub3 })));
+      bLine.setData(sanitizeMacroLine(bub3.series.map((p) => ({ time: p.time, value: p.bub3 }))) as { time: Time; value: number }[]);
       bLine.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
       bLine.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
 
@@ -683,10 +734,12 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lastValueVisible: false,
       });
       rsiLine.setData(
-        activeCandles.map((c, idx) => ({
-          time: c.time as Time,
-          value: Number((((rsi[idx] ?? 50) - 50) * 1.6).toFixed(1)),
-        }))
+        sanitizeMacroLine(
+          activeCandles.map((c, idx) => ({
+            time: c.time,
+            value: Number((((Number.isFinite(rsi[idx]) ? rsi[idx] : 50) - 50) * 1.6).toFixed(1)),
+          }))
+        ) as { time: Time; value: number }[]
       );
 
       const bubMarkers: SeriesMarker<Time>[] = [];
@@ -703,28 +756,33 @@ export const MacroView: React.FC<MacroViewProps> = ({
           lastBubIdx = idx;
         }
       });
-      bLine.setMarkers(bubMarkers);
+      bLine.setMarkers(sanitizeMacroMarkers(bubMarkers));
     }
 
     c1.timeScale().fitContent();
     c2.timeScale().fitContent();
     setIsMacroYZoomed(false);
 
+    let isDisposed = false;
     let lock = false;
     c1.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-      if (!r || lock) return;
+      if (isDisposed || !r || lock) return;
       try {
         lock = true;
         c2.timeScale().setVisibleLogicalRange(r);
+      } catch {
+        // ignore transient sync error
       } finally {
         lock = false;
       }
     });
     c2.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-      if (!r || lock) return;
+      if (isDisposed || !r || lock) return;
       try {
         lock = true;
         c1.timeScale().setVisibleLogicalRange(r);
+      } catch {
+        // ignore transient sync error
       } finally {
         lock = false;
       }
@@ -738,10 +796,17 @@ export const MacroView: React.FC<MacroViewProps> = ({
       rightAxisCell.style.cursor = 'ns-resize';
     }
     let macroAxisTouchActive = false;
+    let macroSyncTimer: ReturnType<typeof setTimeout> | null = null;
     const syncMacroYZoom = () => {
-      setIsMacroYZoomed(!c1.priceScale('right').options().autoScale);
+      if (isDisposed) return;
+      try {
+        setIsMacroYZoomed(!c1.priceScale('right').options().autoScale);
+      } catch {
+        // ignore disposed chart
+      }
     };
     const onMacroAxisStart = (clientX: number, isTouch: boolean) => {
+      if (isDisposed) return;
       const rect = macroHostEl.getBoundingClientRect();
       if (clientX >= rect.right - 70) {
         macroAxisTouchActive = true;
@@ -753,13 +818,17 @@ export const MacroView: React.FC<MacroViewProps> = ({
     };
     const onMacroMouseDown = (ev: MouseEvent) => onMacroAxisStart(ev.clientX, false);
     const onMacroAxisEnd = () => {
-      if (macroAxisTouchActive) {
+      if (macroAxisTouchActive && !isDisposed) {
         macroAxisTouchActive = false;
         c1.applyOptions({ handleScroll: { vertTouchDrag: false } });
-        setTimeout(syncMacroYZoom, 30);
+        if (macroSyncTimer) clearTimeout(macroSyncTimer);
+        macroSyncTimer = setTimeout(syncMacroYZoom, 30);
       }
     };
-    const onMacroDbl = () => setTimeout(syncMacroYZoom, 30);
+    const onMacroDbl = () => {
+      if (macroSyncTimer) clearTimeout(macroSyncTimer);
+      macroSyncTimer = setTimeout(syncMacroYZoom, 30);
+    };
     macroHostEl.addEventListener('touchstart', onMacroTouchStart, { capture: true, passive: true });
     macroHostEl.addEventListener('mousedown', onMacroMouseDown, { capture: true });
     window.addEventListener('touchend', onMacroAxisEnd, { passive: true });
@@ -768,6 +837,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
     macroHostEl.addEventListener('dblclick', onMacroDbl);
 
     const onResize = () => {
+      if (isDisposed) return;
       if (chartRef.current && chartRef.current.clientWidth > 0) {
         c1.applyOptions({ width: chartRef.current.clientWidth });
       }
@@ -790,6 +860,8 @@ export const MacroView: React.FC<MacroViewProps> = ({
     };
 
     return () => {
+      isDisposed = true;
+      if (macroSyncTimer) clearTimeout(macroSyncTimer);
       ro.disconnect();
       window.removeEventListener('resize', onResize);
       macroHostEl.removeEventListener('touchstart', onMacroTouchStart, true);
@@ -976,41 +1048,50 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lastIdx = i;
       }
     }
-    cs.setMarkers(priceMarkers);
+    cs.setMarkers(sanitizeMacroMarkers(priceMarkers));
 
     if (macroSubPanel === 'TDI_PRO' && tdi.series.length > 0) {
       oc2.addLineSeries({ color: 'rgba(18,188,201,0.7)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.vbHigh })));
+        .setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.vbHigh }))) as { time: Time; value: number }[]);
       oc2.addLineSeries({ color: 'rgba(18,188,201,0.7)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.vbLow })));
+        .setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.vbLow }))) as { time: Time; value: number }[]);
       oc2.addLineSeries({ color: '#f59e0b', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
-        .setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.mbl })));
+        .setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.mbl }))) as { time: Time; value: number }[]);
       oc2.addLineSeries({ color: '#ef4444', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
-        .setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.tsl })));
+        .setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.tsl }))) as { time: Time; value: number }[]);
       const pl = oc2.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: true });
-      pl.setData(tdi.series.map((p) => ({ time: p.time as Time, value: p.rsiPl })));
+      pl.setData(sanitizeMacroLine(tdi.series.map((p) => ({ time: p.time, value: p.rsiPl }))) as { time: Time; value: number }[]);
     } else if (macroSubPanel === 'SMART_FLOW' && smartFlow.series.length > 0) {
       const cvdHist = oc2.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, priceScaleId: 'o_sf' });
       cvdHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
       cvdHist.setData(
-        smartFlow.series.map((p) => ({
-          time: p.time as Time,
-          value: p.cvdPulse,
-          color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
-        }))
+        sanitizeMacroHist(
+          smartFlow.series.map((p) => ({
+            time: p.time,
+            value: p.cvdPulse,
+            color: p.cvdPulse >= 0 ? 'rgba(16,185,129,0.45)' : 'rgba(244,63,94,0.45)',
+          }))
+        ) as { time: Time; value: number; color?: string }[]
       );
       oc2.addLineSeries({ color: '#f59e0b', lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
-        .setData(smartFlow.series.map((p) => ({ time: p.time as Time, value: p.cmfLine })));
+        .setData(sanitizeMacroLine(smartFlow.series.map((p) => ({ time: p.time, value: p.cmfLine }))) as { time: Time; value: number }[]);
       oc2.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: true })
-        .setData(smartFlow.series.map((p) => ({ time: p.time as Time, value: p.flowLine })));
+        .setData(sanitizeMacroLine(smartFlow.series.map((p) => ({ time: p.time, value: p.flowLine }))) as { time: Time; value: number }[]);
     } else {
       const bLine = oc2.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
-      bLine.setData(bub3.series.map((p) => ({ time: p.time as Time, value: p.bub3 })));
+      bLine.setData(sanitizeMacroLine(bub3.series.map((p) => ({ time: p.time, value: p.bub3 }))) as { time: Time; value: number }[]);
       bLine.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
       bLine.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
       oc2
         .addLineSeries({ color: 'rgba(168,85,247,0.75)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
-        .setData(othersCandles.map((c, idx) => ({ time: c.time as Time, value: Number((((rsi[idx] ?? 50) - 50) * 1.6).toFixed(1)) })));
+        .setData(
+          sanitizeMacroLine(
+            othersCandles.map((c, idx) => ({
+              time: c.time,
+              value: Number((((Number.isFinite(rsi[idx]) ? rsi[idx] : 50) - 50) * 1.6).toFixed(1)),
+            }))
+          ) as { time: Time; value: number }[]
+        );
       const bubMarkers: SeriesMarker<Time>[] = [];
       let lastBubIdx = -20;
       bub3.series.forEach((p, idx) => {
@@ -1025,28 +1106,33 @@ export const MacroView: React.FC<MacroViewProps> = ({
           lastBubIdx = idx;
         }
       });
-      bLine.setMarkers(bubMarkers);
+      bLine.setMarkers(sanitizeMacroMarkers(bubMarkers));
     }
 
     oc1.timeScale().fitContent();
     oc2.timeScale().fitContent();
     setIsOthersYZoomed(false);
 
+    let isDisposed = false;
     let lock = false;
     oc1.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-      if (!r || lock) return;
+      if (isDisposed || !r || lock) return;
       try {
         lock = true;
         oc2.timeScale().setVisibleLogicalRange(r);
+      } catch {
+        // ignore transient sync error
       } finally {
         lock = false;
       }
     });
     oc2.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-      if (!r || lock) return;
+      if (isDisposed || !r || lock) return;
       try {
         lock = true;
         oc1.timeScale().setVisibleLogicalRange(r);
+      } catch {
+        // ignore transient sync error
       } finally {
         lock = false;
       }
@@ -1059,8 +1145,17 @@ export const MacroView: React.FC<MacroViewProps> = ({
       rightAxisCell.style.cursor = 'ns-resize';
     }
     let axisTouchActive = false;
-    const syncYZoom = () => setIsOthersYZoomed(!oc1.priceScale('right').options().autoScale);
+    let othersSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    const syncYZoom = () => {
+      if (isDisposed) return;
+      try {
+        setIsOthersYZoomed(!oc1.priceScale('right').options().autoScale);
+      } catch {
+        // ignore disposed chart
+      }
+    };
     const onAxisStart = (clientX: number, isTouch: boolean) => {
+      if (isDisposed) return;
       const rect = hostEl.getBoundingClientRect();
       if (clientX >= rect.right - 70) {
         axisTouchActive = true;
@@ -1072,13 +1167,17 @@ export const MacroView: React.FC<MacroViewProps> = ({
     };
     const onMouseDown = (ev: MouseEvent) => onAxisStart(ev.clientX, false);
     const onAxisEnd = () => {
-      if (axisTouchActive) {
+      if (axisTouchActive && !isDisposed) {
         axisTouchActive = false;
         oc1.applyOptions({ handleScroll: { vertTouchDrag: false } });
-        setTimeout(syncYZoom, 30);
+        if (othersSyncTimer) clearTimeout(othersSyncTimer);
+        othersSyncTimer = setTimeout(syncYZoom, 30);
       }
     };
-    const onDbl = () => setTimeout(syncYZoom, 30);
+    const onDbl = () => {
+      if (othersSyncTimer) clearTimeout(othersSyncTimer);
+      othersSyncTimer = setTimeout(syncYZoom, 30);
+    };
     hostEl.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
     hostEl.addEventListener('mousedown', onMouseDown, { capture: true });
     window.addEventListener('touchend', onAxisEnd, { passive: true });
@@ -1087,6 +1186,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
     hostEl.addEventListener('dblclick', onDbl);
 
     const onResize = () => {
+      if (isDisposed) return;
       if (othersChartRef.current && othersChartRef.current.clientWidth > 0) {
         oc1.applyOptions({ width: othersChartRef.current.clientWidth });
       }
@@ -1108,6 +1208,8 @@ export const MacroView: React.FC<MacroViewProps> = ({
     };
 
     return () => {
+      isDisposed = true;
+      if (othersSyncTimer) clearTimeout(othersSyncTimer);
       ro.disconnect();
       window.removeEventListener('resize', onResize);
       hostEl.removeEventListener('touchstart', onTouchStart, true);
@@ -1544,7 +1646,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
       <div
         className={
           macroFullscreen
-            ? 'fixed inset-0 z-50 bg-slate-50 dark:bg-[#090d16] overflow-y-auto overscroll-contain p-2 sm:p-3 space-y-2 pt-safe pb-safe px-safe'
+            ? 'fixed inset-0 z-50 bg-slate-50 dark:bg-[#090d16] overflow-y-auto overscroll-contain scroll-y-smooth p-2 sm:p-3 space-y-2 pt-safe pb-safe px-safe'
             : '-mx-2.5 sm:mx-0 rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] overflow-hidden'
         }
       >
@@ -1556,7 +1658,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
           }`}
         >
           {macroFullscreen && (
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar scroll-x-smooth pb-0.5">
               {ASSET_TABS.map((tab) => (
                 <button
                   key={tab.key}
@@ -1910,39 +2012,23 @@ export const MacroView: React.FC<MacroViewProps> = ({
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-3.5">
-          <div className="text-[11px] text-slate-500">On-Chain & Balina (Ücretsiz)</div>
+          <div className="text-[11px] text-slate-500">On-Chain & Ağ Verileri (Canlı)</div>
           <div className="text-sm font-bold font-mono tabular-nums mt-1">
-            {onChain?.whaleIndex !== undefined ? (
-              <>
-                Balina: {onChain.whaleIndex}/100
-                {onChain.whaleNetflowBias && (
-                  <span
-                    className={`ml-1.5 text-xs ${
-                      onChain.whaleNetflowBias === 'BİRİKİM'
-                        ? 'text-emerald-500'
-                        : onChain.whaleNetflowBias === 'DAĞITIM'
-                        ? 'text-rose-500'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    ({onChain.whaleNetflowBias})
-                  </span>
-                )}
-              </>
-            ) : onChain?.mvrvZScore !== undefined ? (
-              `MVRV-Z: ${onChain.mvrvZScore.toFixed(2)}`
+            {onChain?.mvrvZScore !== undefined ? (
+              <span className={onChain.mvrvZScore >= 3.2 ? 'text-rose-500' : onChain.mvrvZScore <= 0.5 ? 'text-emerald-500' : ''}>
+                MVRV-Z: {onChain.mvrvZScore.toFixed(2)}
+              </span>
             ) : onChain?.mempoolFastFee !== undefined ? (
               `Mempool: ${onChain.mempoolFastFee} sat/vB`
             ) : (
-              'Veri yok'
+              'Bağlanıyor...'
             )}
           </div>
-          <div className="text-[11px] font-mono text-slate-500 mt-1 space-y-0.5">
-            {(onChain?.mvrvZScore !== undefined || onChain?.sopr !== undefined || onChain?.nupl !== undefined) && (
+          <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-1 space-y-0.5">
+            {(onChain?.sopr !== undefined || onChain?.nupl !== undefined) && (
               <div className="truncate">
-                {onChain?.mvrvZScore !== undefined ? `MVRV-Z ${onChain.mvrvZScore.toFixed(2)}` : ''}
-                {onChain?.sopr !== undefined ? ` · SOPR ${onChain.sopr.toFixed(3)}` : ''}
-                {onChain?.nupl !== undefined ? ` · NUPL ${onChain.nupl.toFixed(2)}` : ''}
+                {onChain?.sopr !== undefined ? `SOPR ${onChain.sopr.toFixed(3)}` : ''}
+                {onChain?.nupl !== undefined ? `${onChain?.sopr !== undefined ? ' · ' : ''}NUPL ${onChain.nupl.toFixed(2)}` : ''}
               </div>
             )}
             <div className="truncate">
