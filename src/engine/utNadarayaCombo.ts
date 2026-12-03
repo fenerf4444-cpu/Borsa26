@@ -34,20 +34,32 @@ export interface UtNadarayaInput {
   derivatives?: DerivativesData | null;
 }
 
+interface PatternMatch {
+  name: string;
+  weight: number;
+}
+
 /**
- * Strictly causal LuxAlgo Nadaraya-Watson Envelope + UT Bot Alerts fusion engine.
- * - Uses spike-winsorized causal MAE envelope (no single-bar ATR runaway).
- * - Fires context-aware NW AL / NW SAT (and early NW ▲ / ▼ band alerts) on channel
- *   touches/crossovers validated by WaveTrend, RSI/StochRSI, MACD, OBV/CVD/CMF, ADX/Chop.
- * - Fuses UT Bot flips + Nadaraya channel alerts into GÜÇLÜ AL ★ / GÜÇLÜ SAT ★.
- * - Every actionable entry passes evaluateBigVolumeGate against post-spike FOMO traps.
+ * Strictly causal sniper Nadaraya-Watson + UT Bot + Multi-Indicator Fusion Engine.
+ *
+ * Key noise-elimination guarantees:
+ * 1. Zero raw band-touch spam: plain channel touches during trends never emit SAT/AL arrows.
+ * 2. Anti-Band-Walk Guard: if ADX + Supertrend + EMA21/50 + expanding MACD show an active
+ *    trend walk along the upper/lower band, counter-trend signals are blocked unless
+ *    exhaustion + candlestick reversal + momentum rollover + divergence/order-flow all align.
+ * 3. Multi-pillar confirmation: combines Candlestick Reversal Patterns (Engulfing, Pin Bar,
+ *    Morning/Evening Star, Liquidity Sweep SFP, Band Reclaim), StochRSI extreme cross,
+ *    MACD histogram slope deceleration/turn, WaveTrend curl, Causal RSI/MACD Divergence,
+ *    OBV/CVD/CMF flow, and Big-Volume FOMO Guard.
+ * 4. Reset-to-mid-zone gating: blocks repeated signals on consecutive band candles until price
+ *    cools back toward the channel midline or UT Bot confirms a clean flip.
  */
 export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboSummary {
   const { candles, arr, derivatives } = input;
   const n = arr.n;
   const nwBandwidth = input.nwBandwidth ?? 8.0;
-  // Calibrated for causal endpoint MAE: ~2.7 gives tight LuxAlgo-like channel fit without lag
-  const nwMultiplier = Math.max(2.35, Math.min(3.15, input.nwMultiplier ?? 2.72));
+  const rawMult = input.nwMultiplier ?? 2.8;
+  const nwMultiplier = Math.max(2.45, Math.min(3.35, rawMult < 2.45 ? 2.8 : rawMult));
 
   if (n < 30) {
     return {
@@ -65,10 +77,11 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
   }
 
   const nw = calcNonRepaintingNW(arr.high, arr.low, arr.close, nwBandwidth, nwMultiplier, 120);
-  const utAlert = calcUTBot(arr.high, arr.low, arr.close, 1.15, 10, 1);
-  const utConfirm = calcUTBot(arr.high, arr.low, arr.close, 1.85, 10, 2);
+  const utAlert = calcUTBot(arr.high, arr.low, arr.close, 1.25, 10, 1);
+  const utConfirm = calcUTBot(arr.high, arr.low, arr.close, 2.0, 10, 2);
 
   const ema21 = calcEMA(arr.close, 21);
+  const ema50 = calcEMA(arr.close, 50);
   const atr = calcATR(arr.high, arr.low, arr.close, 14);
   const rsi = calcRSI(arr.close, 14);
   const stoch = calcStochRSI(arr.close, 14, 14, 3, 3);
@@ -97,15 +110,209 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     };
   }
 
+  // Causal candlestick reversal detector at closed bar i
+  const detectBarPattern = (i: number, side: 'AL' | 'SAT', curAtr: number): PatternMatch | null => {
+    if (i < 3) return null;
+    const o = arr.open[i];
+    const h = arr.high[i];
+    const l = arr.low[i];
+    const c = arr.close[i];
+    const range = Math.max(h - l, curAtr * 0.15, 1e-9);
+    const body = Math.abs(c - o);
+    const upperWick = h - Math.max(o, c);
+    const lowerWick = Math.min(o, c) - l;
+    const upperWickRatio = upperWick / range;
+    const lowerWickRatio = lowerWick / range;
+    const closePos = (c - l) / range;
+
+    const po = arr.open[i - 1];
+    const ph = arr.high[i - 1];
+    const pl = arr.low[i - 1];
+    const pc = arr.close[i - 1];
+    const pBody = Math.abs(pc - po);
+
+    const p2o = arr.open[i - 2];
+    const p2c = arr.close[i - 2];
+    const p2Body = Math.abs(p2c - p2o);
+
+    const recent3High = Math.max(arr.high[i - 1], arr.high[i - 2], arr.high[i - 3]);
+    const recent3Low = Math.min(arr.low[i - 1], arr.low[i - 2], arr.low[i - 3]);
+
+    if (side === 'SAT') {
+      // 1. Evening Star (3-bar top reversal)
+      if (
+        p2c > p2o &&
+        p2Body >= curAtr * 0.35 &&
+        pBody <= p2Body * 0.48 &&
+        c < o &&
+        c <= (p2o + p2c) * 0.52
+      ) {
+        return { name: 'Evening Star', weight: 2 };
+      }
+      // 2. Bearish Engulfing
+      if (
+        pc > po &&
+        c < o &&
+        o >= pc - curAtr * 0.06 &&
+        c <= po + curAtr * 0.04 &&
+        body >= Math.max(pBody * 1.02, curAtr * 0.25) &&
+        closePos <= 0.36
+      ) {
+        return { name: 'Bearish Engulfing', weight: 2 };
+      }
+      // 3. Shooting Star / Pin Bar Rejection
+      if (
+        upperWickRatio >= 0.48 &&
+        lowerWickRatio <= 0.22 &&
+        closePos <= 0.38 &&
+        upperWick >= Math.max(body * 1.65, curAtr * 0.35)
+      ) {
+        return { name: 'Shooting Star / Pin Bar', weight: 2 };
+      }
+      // 4. Liquidity Sweep SFP Top
+      if (
+        h > recent3High &&
+        c < recent3High &&
+        ((c < o && closePos <= 0.45) || upperWickRatio >= 0.42)
+      ) {
+        return { name: 'Likidite Süpürme (SFP Tepe)', weight: 2 };
+      }
+      // 5. Nadaraya Upper Band Reclaim / Dark Cloud
+      if (
+        (ph >= nw.upper[i - 1] - curAtr * 0.04 || pc > nw.upper[i - 1]) &&
+        c < nw.upper[i] &&
+        c < o &&
+        c <= (po + pc) * 0.55 &&
+        closePos <= 0.44
+      ) {
+        return { name: 'Bant İçi Sert Ret', weight: 1 };
+      }
+      return null;
+    }
+
+    // side === 'AL'
+    if (
+      p2c < p2o &&
+      p2Body >= curAtr * 0.35 &&
+      pBody <= p2Body * 0.48 &&
+      c > o &&
+      c >= (p2o + p2c) * 0.48
+    ) {
+      return { name: 'Morning Star', weight: 2 };
+    }
+    if (
+      pc < po &&
+      c > o &&
+      o <= pc + curAtr * 0.06 &&
+      c >= po - curAtr * 0.04 &&
+      body >= Math.max(pBody * 1.02, curAtr * 0.25) &&
+      closePos >= 0.64
+    ) {
+      return { name: 'Bullish Engulfing', weight: 2 };
+    }
+    if (
+      lowerWickRatio >= 0.48 &&
+      upperWickRatio <= 0.22 &&
+      closePos >= 0.62 &&
+      lowerWick >= Math.max(body * 1.65, curAtr * 0.35)
+    ) {
+      return { name: 'Çekiç / Pin Bar', weight: 2 };
+    }
+    if (
+      l < recent3Low &&
+      c > recent3Low &&
+      ((c > o && closePos >= 0.55) || lowerWickRatio >= 0.42)
+    ) {
+      return { name: 'Likidite Süpürme (SFP Dip)', weight: 2 };
+    }
+    if (
+      (pl <= nw.lower[i - 1] + curAtr * 0.04 || pc < nw.lower[i - 1]) &&
+      c > nw.lower[i] &&
+      c > o &&
+      c >= (po + pc) * 0.45 &&
+      closePos >= 0.56
+    ) {
+      return { name: 'Bant İçi Güçlü Toparlanma', weight: 1 };
+    }
+    return null;
+  };
+
+  // Causal RSI + MACD Histogram Divergence over past [4..20] bars
+  const detectCausalDivergence = (i: number, side: 'AL' | 'SAT'): string | null => {
+    if (i < 24) return null;
+    const lookStart = Math.max(4, i - 20);
+    const lookEnd = i - 4;
+    if (lookEnd <= lookStart) return null;
+
+    if (side === 'SAT') {
+      const curHigh = Math.max(arr.high[i], arr.high[i - 1]);
+      const curRsi = Math.max(rsi[i] ?? 50, rsi[i - 1] ?? 50);
+      const curHist = macd.hist[i] ?? 0;
+
+      let bestHigh = -Infinity;
+      let bestRsiAtHigh = 0;
+      let bestHistAtHigh = -Infinity;
+      for (let j = lookStart; j <= lookEnd; j++) {
+        if (arr.high[j] > bestHigh) {
+          bestHigh = arr.high[j];
+          bestRsiAtHigh = rsi[j] ?? 50;
+          bestHistAtHigh = macd.hist[j] ?? 0;
+        }
+      }
+      if (curHigh >= bestHigh * 0.998 && curRsi <= bestRsiAtHigh - 3.2 && curRsi >= 52) {
+        return 'RSI Ayı Uyumsuzluğu';
+      }
+      if (
+        curHigh >= bestHigh * 0.998 &&
+        bestHistAtHigh > 0 &&
+        curHist < bestHistAtHigh * 0.72 &&
+        curHist < (macd.hist[i - 1] ?? curHist)
+      ) {
+        return 'MACD İvme Uyumsuzluğu';
+      }
+      return null;
+    }
+
+    const curLow = Math.min(arr.low[i], arr.low[i - 1]);
+    const curRsi = Math.min(rsi[i] ?? 50, rsi[i - 1] ?? 50);
+    const curHist = macd.hist[i] ?? 0;
+
+    let bestLow = Infinity;
+    let bestRsiAtLow = 100;
+    let bestHistAtLow = Infinity;
+    for (let j = lookStart; j <= lookEnd; j++) {
+      if (arr.low[j] < bestLow) {
+        bestLow = arr.low[j];
+        bestRsiAtLow = rsi[j] ?? 50;
+        bestHistAtLow = macd.hist[j] ?? 0;
+      }
+    }
+    if (curLow <= bestLow * 1.002 && curRsi >= bestRsiAtLow + 3.2 && curRsi <= 48) {
+      return 'RSI Boğa Uyumsuzluğu';
+    }
+    if (
+      curLow <= bestLow * 1.002 &&
+      bestHistAtLow < 0 &&
+      curHist > bestHistAtLow * 0.72 &&
+      curHist > (macd.hist[i - 1] ?? curHist)
+    ) {
+      return 'MACD İvme Uyumsuzluğu';
+    }
+    return null;
+  };
+
   const lastClosedIdx = Math.max(0, n - 2);
   const allSignals: UtNadarayaSignal[] = [];
-  const actionableSignals: UtNadarayaSignal[] = [];
 
-  let lastNwLowIdx = -999;
-  let lastNwHighIdx = -999;
+  let lastDipIdx = -999;
+  let lastTopIdx = -999;
   let lastLongIdx = -999;
   let lastShortIdx = -999;
   let lastAnyActionIdx = -999;
+
+  // Track channel pullback reset between top/bottom reversals so band walks never spam
+  let minNwPosSinceTop = 0.0;
+  let maxNwPosSinceDip = 1.0;
 
   for (let i = 24; i <= lastClosedIdx; i++) {
     const close = arr.close[i];
@@ -116,8 +323,6 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     const curAtr = Math.max(atr[i] || 0, close * 0.002, 1e-9);
     const range = Math.max(high - low, curAtr * 0.15);
     const closePos = (close - low) / range;
-    const lowerWickRatio = (Math.min(open, close) - low) / range;
-    const upperWickRatio = (high - Math.max(open, close)) / range;
 
     const nwL = nw.lower[i];
     const nwU = nw.upper[i];
@@ -125,179 +330,258 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     const nwWidth = Math.max(nwU - nwL, curAtr * 1.2);
     const nwPos = (close - nwL) / nwWidth; // 0 = lower band, 1 = upper band
 
+    if (nwPos < minNwPosSinceTop) minNwPosSinceTop = nwPos;
+    if (nwPos > maxNwPosSinceDip) maxNwPosSinceDip = nwPos;
+
     const wt1 = wt.wt1[i];
     const wt1Prev = wt.wt1[i - 1];
     const wt2 = wt.wt2[i];
     const rsiVal = rsi[i] ?? 50;
     const rsiPrev = rsi[i - 1] ?? 50;
+
     const kVal = stoch.k[i] ?? 50;
+    const kPrev = stoch.k[i - 1] ?? 50;
     const dVal = stoch.d[i] ?? 50;
+    const dPrev = stoch.d[i - 1] ?? 50;
+
     const macdH = macd.hist[i] ?? 0;
     const macdHPrev = macd.hist[i - 1] ?? 0;
-    const obvBull = obv[i] > obvEma[i] || obv[i] > obv[i - 2];
-    const obvBear = obv[i] < obvEma[i] || obv[i] < obv[i - 2];
+    const macdHPrev2 = macd.hist[i - 2] ?? macdHPrev;
+
+    const obvBull = obv[i] > obvEma[i] && obv[i] >= obv[i - 1];
+    const obvBear = obv[i] < obvEma[i] && obv[i] <= obv[i - 1];
     const cvdDelta3 = cvd.cvd[i] - cvd.cvd[Math.max(0, i - 3)];
     const cmfVal = cmf[i] ?? 0;
+
     const stBull = st.direction[i] === 1;
     const stBear = st.direction[i] === -1;
-    const emaBull = close >= ema21[i];
-    const emaBear = close <= ema21[i];
+    const emaBullTrend = close > ema21[i] && ema21[i] > ema50[i];
+    const emaBearTrend = close < ema21[i] && ema21[i] < ema50[i];
     const adxVal = adxRes.adx[i] ?? 18;
+    const diPlus = adxRes.diPlus[i] ?? 20;
+    const diMinus = adxRes.diMinus[i] ?? 20;
     const chopVal = chop[i] ?? 50;
     const trendHealthy = adxVal >= 18 && chopVal < 60;
-    const strongTrend = adxVal >= 26 && chopVal < 50;
 
-    // -----------------------------------------------------------------------
-    // 1. Nadaraya-Watson Channel Arrival / Cross Signals (Context-Aware)
-    // -----------------------------------------------------------------------
-    const crossUnderLower = close < nwL && prevClose >= nw.lower[i - 1];
-    const crossBackInsideLower = prevClose < nw.lower[i - 1] && close >= nwL;
-    const touchedLowerBand = low <= nwL + curAtr * 0.05;
-    const atLowerChannel = crossUnderLower || crossBackInsideLower || touchedLowerBand;
+    // Detect active "band-walk" and ADX-dominant strong trend regimes where counter-trend touches must NOT fire
+    const macdExpandingUp = macdH > macdHPrev && (macdH > 0 || macdHPrev > macdHPrev2);
+    const macdExpandingDown = macdH < macdHPrev && (macdH < 0 || macdHPrev < macdHPrev2);
+    const adxBearDominance = adxVal >= 24 && diMinus > diPlus * 1.3 && close < ema21[i];
+    const adxBullDominance = adxVal >= 24 && diPlus > diMinus * 1.3 && close > ema21[i];
 
-    const crossOverUpper = close > nwU && prevClose <= nw.upper[i - 1];
-    const crossBackInsideUpper = prevClose > nw.upper[i - 1] && close <= nwU;
-    const touchedUpperBand = high >= nwU - curAtr * 0.05;
-    const atUpperChannel = crossOverUpper || crossBackInsideUpper || touchedUpperBand;
+    const strongBullWalk =
+      (stBull && emaBullTrend && adxVal >= 22 && diPlus > diMinus && macdExpandingUp) ||
+      (adxBullDominance && stBull && macdH >= 0 && cmfVal >= 0);
+    const strongBearWalk =
+      (stBear && emaBearTrend && adxVal >= 22 && diMinus > diPlus && macdExpandingDown) ||
+      (adxBearDominance && stBear && macdH <= 0 && cmfVal <= 0);
+
+    const bullExtremeMacroTrend =
+      (stBull && emaBullTrend && adxVal >= 25 && diPlus > diMinus + 4) || adxBullDominance;
+    const bearExtremeMacroTrend =
+      (stBear && emaBearTrend && adxVal >= 25 && diMinus > diPlus + 4) || adxBearDominance;
+
+    // Oscillator sniper hooks & crosses
+    const stochBullCross =
+      (kVal <= 32 || kPrev <= 28) &&
+      ((kVal > dVal && kPrev <= dPrev) || (kVal > kPrev + 2.0 && kVal > dVal - 3));
+    const stochBearCross =
+      (kVal >= 68 || kPrev >= 72) &&
+      ((kVal < dVal && kPrev >= dPrev) || (kVal < kPrev - 2.0 && kVal < dVal + 3));
+
+    const macdBullTurn =
+      macdH > macdHPrev && (macdHPrev <= macdHPrev2 || macdH > 0 || macd.macd[i] > macd.signal[i]);
+    const macdBearTurn =
+      macdH < macdHPrev && (macdHPrev >= macdHPrev2 || macdH < 0 || macd.macd[i] < macd.signal[i]);
+
+    const wtBullTurn = wt1 > wt1Prev && (wt1 <= -20 || wt1 > wt2 || wt1Prev <= -35);
+    const wtBearTurn = wt1 < wt1Prev && (wt1 >= 20 || wt1 < wt2 || wt1Prev >= 35);
 
     const fastFlipUp = utAlert.direction[i - 1] === -1 && utAlert.direction[i] === 1;
     const fastFlipDown = utAlert.direction[i - 1] === 1 && utAlert.direction[i] === -1;
     const mainFlipUp = utConfirm.direction[i - 1] === -1 && utConfirm.direction[i] === 1;
     const mainFlipDown = utConfirm.direction[i - 1] === 1 && utConfirm.direction[i] === -1;
 
-    if (atLowerChannel && i - lastNwLowIdx >= 3) {
-      const nwAligned: string[] = ['Nadaraya Alt Bant'];
-      if (lowerWickRatio >= 0.28 || closePos >= 0.50 || crossBackInsideLower) nwAligned.push('Fitil/Tepki');
-      if (wt1 <= -28 || wt1 > wt1Prev) nwAligned.push('WaveTrend');
-      if (rsiVal <= 38 || kVal <= 28 || rsiVal > rsiPrev) nwAligned.push('RSI/Stoch');
-      if (macdH > macdHPrev) nwAligned.push('MACD İvme');
-      if (obvBull || cvdDelta3 > 0 || cmfVal > -0.02) nwAligned.push('OBV/CVD');
+    // Channel touch / reclaim proximity (causal)
+    const touchedOrOutsideLower =
+      low <= nwL + curAtr * 0.08 ||
+      arr.low[i - 1] <= nw.lower[i - 1] + curAtr * 0.05 ||
+      nwPos <= 0.14;
+    const touchedOrOutsideUpper =
+      high >= nwU - curAtr * 0.08 ||
+      arr.high[i - 1] >= nw.upper[i - 1] - curAtr * 0.05 ||
+      nwPos >= 0.86;
 
-      const minReq = strongTrend ? 3 : 2;
-      const hasRejection = lowerWickRatio >= 0.28 || close > open || crossBackInsideLower || fastFlipUp;
+    // -----------------------------------------------------------------------
+    // 1. Sniper Nadaraya Channel Reversal (DİP ↑ / TEPE ↓) — ZERO touch spam!
+    // -----------------------------------------------------------------------
+    const bullPattern = detectBarPattern(i, 'AL', curAtr);
+    const bearPattern = detectBarPattern(i, 'SAT', curAtr);
+    const bullDiv = detectCausalDivergence(i, 'AL');
+    const bearDiv = detectCausalDivergence(i, 'SAT');
 
-      const gate = evaluateBigVolumeGate({
-        idx: i,
-        side: 'AL',
-        candles,
-        arr,
-        atr,
-        ema21,
-        rvol,
-        obv,
-        obvEma,
-        cvd: cvd.cvd,
-        cmf,
-        rsi,
-        nwUpper: nw.upper,
-        nwLower: nw.lower,
-        derivatives: i === lastClosedIdx ? derivatives : undefined,
-        isLiveEvalBar: i === lastClosedIdx,
-      });
+    // Bottom Reversal (DİP ↑)
+    const dipResetOk = maxNwPosSinceDip >= 0.35 || i - lastDipIdx >= 11;
+    if (
+      touchedOrOutsideLower &&
+      !(fastFlipUp || mainFlipUp) &&
+      !strongBearWalk &&
+      i - lastDipIdx >= 6 &&
+      i - lastAnyActionIdx >= 3 &&
+      dipResetOk &&
+      bullPattern !== null
+    ) {
+      const oscAlign: string[] = [];
+      if (stochBullCross) oscAlign.push('StochRSI↑');
+      if (macdBullTurn) oscAlign.push('MACD İvme↑');
+      if (wtBullTurn) oscAlign.push('WaveTrend↑');
 
-      const isConfirmedNwBuy = nwAligned.length >= minReq + 1 && hasRejection && gate.allowed;
-      lastNwLowIdx = i;
+      const structAlign: string[] = [];
+      if (bullDiv) structAlign.push(bullDiv);
+      if (obvBull || cvdDelta3 > 0 || cmfVal > 0.02) structAlign.push('OBV/CVD Alım');
+      if (rsiVal <= 36 && rsiVal > rsiPrev) structAlign.push('RSI Dönüş');
 
-      const risk = Math.max(curAtr * 1.15, close * 0.004);
-      const nwStop = Math.min(low - curAtr * 0.4, close - risk);
-      const nwTp1 = Math.max(close + risk * 1.35, nwM > close + curAtr * 0.35 ? nwM : close + risk * 1.35);
-      const nwTp2 = Math.max(nwTp1 + risk * 0.85, nwU);
-      const nwConf = isConfirmedNwBuy
-        ? Math.min(91, Math.round(74 + (nwAligned.length - 2) * 3 + gate.confidenceBonus))
-        : 66;
+      const reqOsc = bearExtremeMacroTrend ? 3 : 2;
+      const reqStruct = bearExtremeMacroTrend ? 2 : 1;
+      const adxFlowGate = !adxBearDominance || obvBull || cmfVal > 0 || bullDiv !== null;
 
-      // Avoid emitting duplicate NW_AL on the exact same bar where UT Bot also flips into COMBO_BUY
-      if (!(fastFlipUp || mainFlipUp)) {
-        const sig: UtNadarayaSignal = {
-          barIndex: i,
-          time: candles[i].time,
-          kind: 'NW_TOUCH_LOW',
-          direction: 'AL',
-          label: isConfirmedNwBuy ? 'NW AL' : 'NW',
-          price: close,
-          confidence: nwConf,
-          stopLoss: nwStop,
-          tp1: nwTp1,
-          tp2: nwTp2,
-          riskReward: Number((Math.abs(nwTp1 - close) / Math.max(1e-9, Math.abs(close - nwStop))).toFixed(2)),
-          reason: isConfirmedNwBuy
-            ? `Nadaraya alt kanalı teması/kırılımı sonrası güçlü dip dönüşü (${nwAligned.join(' · ')}).`
-            : `Fiyat Nadaraya alt bandına (${nwL.toFixed(4)}) ulaştı — erken dip teması, teyit bekleniyor.`,
-          isBigVolConfirmed: gate.isConfirmedBigVolume,
-          alignedIndicators: nwAligned,
-        };
-        allSignals.push(sig);
-        if (isConfirmedNwBuy) actionableSignals.push(sig);
+      if (oscAlign.length >= reqOsc && structAlign.length >= reqStruct && close > open && adxFlowGate) {
+        const gate = evaluateBigVolumeGate({
+          idx: i,
+          side: 'AL',
+          candles,
+          arr,
+          atr,
+          ema21,
+          rvol,
+          obv,
+          obvEma,
+          cvd: cvd.cvd,
+          cmf,
+          rsi,
+          nwUpper: nw.upper,
+          nwLower: nw.lower,
+          derivatives: i === lastClosedIdx ? derivatives : undefined,
+          isLiveEvalBar: i === lastClosedIdx,
+        });
+
+        if (gate.allowed) {
+          const aligned = ['Nadaraya Alt Bant', bullPattern.name, ...oscAlign, ...structAlign];
+          const recentLow = Math.min(low, arr.low[i - 1], arr.low[Math.max(0, i - 2)]);
+          const stopLoss = Math.min(recentLow - curAtr * 0.4, close - curAtr * 1.25);
+          const risk = Math.max(Math.abs(close - stopLoss), curAtr * 0.75);
+          const tp1 = Math.max(close + risk * 1.45, nwM > close + curAtr * 0.4 ? nwM : close + risk * 1.45);
+          const tp2 = Math.max(tp1 + risk * 0.9, nwU);
+          const conf = Math.min(93, Math.round(78 + oscAlign.length * 3 + structAlign.length * 2 + gate.confidenceBonus));
+
+          const sig: UtNadarayaSignal = {
+            barIndex: i,
+            time: candles[i].time,
+            kind: 'DIP_BUY',
+            direction: 'AL',
+            label: 'DİP ↑',
+            price: close,
+            confidence: conf,
+            stopLoss,
+            tp1,
+            tp2,
+            riskReward: Number((Math.abs(tp1 - close) / risk).toFixed(2)),
+            reason: `Nadaraya alt bantta çoklu dönüş teyidi (${aligned.join(' · ')}).`,
+            isBigVolConfirmed: gate.isConfirmedBigVolume,
+            isBandFusion: true,
+            alignedIndicators: aligned,
+          };
+          allSignals.push(sig);
+          lastDipIdx = i;
+          lastLongIdx = i;
+          lastAnyActionIdx = i;
+          maxNwPosSinceDip = nwPos;
+        }
       }
     }
 
-    if (atUpperChannel && i - lastNwHighIdx >= 3) {
-      const nwAligned: string[] = ['Nadaraya Üst Bant'];
-      if (upperWickRatio >= 0.28 || closePos <= 0.50 || crossBackInsideUpper) nwAligned.push('Fitil/Ret');
-      if (wt1 >= 28 || wt1 < wt1Prev) nwAligned.push('WaveTrend');
-      if (rsiVal >= 62 || kVal >= 72 || rsiVal < rsiPrev) nwAligned.push('RSI/Stoch');
-      if (macdH < macdHPrev) nwAligned.push('MACD İvme');
-      if (obvBear || cvdDelta3 < 0 || cmfVal < 0.02) nwAligned.push('OBV/CVD');
+    // Top Reversal (TEPE ↓)
+    const topResetOk = minNwPosSinceTop <= 0.65 || i - lastTopIdx >= 11;
+    if (
+      touchedOrOutsideUpper &&
+      !(fastFlipDown || mainFlipDown) &&
+      !strongBullWalk &&
+      i - lastTopIdx >= 6 &&
+      i - lastAnyActionIdx >= 3 &&
+      topResetOk &&
+      bearPattern !== null
+    ) {
+      const oscAlign: string[] = [];
+      if (stochBearCross) oscAlign.push('StochRSI↓');
+      if (macdBearTurn) oscAlign.push('MACD İvme↓');
+      if (wtBearTurn) oscAlign.push('WaveTrend↓');
 
-      const minReq = strongTrend ? 3 : 2;
-      const hasRejection = upperWickRatio >= 0.28 || close < open || crossBackInsideUpper || fastFlipDown;
+      const structAlign: string[] = [];
+      if (bearDiv) structAlign.push(bearDiv);
+      if (obvBear || cvdDelta3 < 0 || cmfVal < -0.02) structAlign.push('OBV/CVD Satış');
+      if (rsiVal >= 64 && rsiVal < rsiPrev) structAlign.push('RSI Yorgunluk');
 
-      const gate = evaluateBigVolumeGate({
-        idx: i,
-        side: 'SAT',
-        candles,
-        arr,
-        atr,
-        ema21,
-        rvol,
-        obv,
-        obvEma,
-        cvd: cvd.cvd,
-        cmf,
-        rsi,
-        nwUpper: nw.upper,
-        nwLower: nw.lower,
-        derivatives: i === lastClosedIdx ? derivatives : undefined,
-        isLiveEvalBar: i === lastClosedIdx,
-      });
+      const reqOsc = bullExtremeMacroTrend ? 3 : 2;
+      const reqStruct = bullExtremeMacroTrend ? 2 : 1;
+      const adxFlowGate = !adxBullDominance || obvBear || cmfVal < 0 || bearDiv !== null;
 
-      const isConfirmedNwSell = nwAligned.length >= minReq + 1 && hasRejection && gate.allowed;
-      lastNwHighIdx = i;
+      if (oscAlign.length >= reqOsc && structAlign.length >= reqStruct && close < open && adxFlowGate) {
+        const gate = evaluateBigVolumeGate({
+          idx: i,
+          side: 'SAT',
+          candles,
+          arr,
+          atr,
+          ema21,
+          rvol,
+          obv,
+          obvEma,
+          cvd: cvd.cvd,
+          cmf,
+          rsi,
+          nwUpper: nw.upper,
+          nwLower: nw.lower,
+          derivatives: i === lastClosedIdx ? derivatives : undefined,
+          isLiveEvalBar: i === lastClosedIdx,
+        });
 
-      const risk = Math.max(curAtr * 1.15, close * 0.004);
-      const nwStop = Math.max(high + curAtr * 0.4, close + risk);
-      const nwTp1 = Math.min(close - risk * 1.35, nwM < close - curAtr * 0.35 ? nwM : close - risk * 1.35);
-      const nwTp2 = Math.min(nwTp1 - risk * 0.85, nwL);
-      const nwConf = isConfirmedNwSell
-        ? Math.min(91, Math.round(74 + (nwAligned.length - 2) * 3 + gate.confidenceBonus))
-        : 66;
+        if (gate.allowed) {
+          const aligned = ['Nadaraya Üst Bant', bearPattern.name, ...oscAlign, ...structAlign];
+          const recentHigh = Math.max(high, arr.high[i - 1], arr.high[Math.max(0, i - 2)]);
+          const stopLoss = Math.max(recentHigh + curAtr * 0.4, close + curAtr * 1.25);
+          const risk = Math.max(Math.abs(stopLoss - close), curAtr * 0.75);
+          const tp1 = Math.min(close - risk * 1.45, nwM < close - curAtr * 0.4 ? nwM : close - risk * 1.45);
+          const tp2 = Math.min(tp1 - risk * 0.9, nwL);
+          const conf = Math.min(93, Math.round(78 + oscAlign.length * 3 + structAlign.length * 2 + gate.confidenceBonus));
 
-      if (!(fastFlipDown || mainFlipDown)) {
-        const sig: UtNadarayaSignal = {
-          barIndex: i,
-          time: candles[i].time,
-          kind: 'NW_TOUCH_HIGH',
-          direction: 'SAT',
-          label: isConfirmedNwSell ? 'NW SAT' : 'NW',
-          price: close,
-          confidence: nwConf,
-          stopLoss: nwStop,
-          tp1: nwTp1,
-          tp2: nwTp2,
-          riskReward: Number((Math.abs(close - nwTp1) / Math.max(1e-9, Math.abs(nwStop - close))).toFixed(2)),
-          reason: isConfirmedNwSell
-            ? `Nadaraya üst kanalı teması/taşması sonrası tepe satış reddi (${nwAligned.join(' · ')}).`
-            : `Fiyat Nadaraya üst bandına (${nwU.toFixed(4)}) ulaştı — erken tepe teması, teyit bekleniyor.`,
-          isBigVolConfirmed: gate.isConfirmedBigVolume,
-          alignedIndicators: nwAligned,
-        };
-        allSignals.push(sig);
-        if (isConfirmedNwSell) actionableSignals.push(sig);
+          const sig: UtNadarayaSignal = {
+            barIndex: i,
+            time: candles[i].time,
+            kind: 'TOP_SELL',
+            direction: 'SAT',
+            label: 'TEPE ↓',
+            price: close,
+            confidence: conf,
+            stopLoss,
+            tp1,
+            tp2,
+            riskReward: Number((Math.abs(close - tp1) / risk).toFixed(2)),
+            reason: `Nadaraya üst bantta çoklu tepe reddi (${aligned.join(' · ')}).`,
+            isBigVolConfirmed: gate.isConfirmedBigVolume,
+            isBandFusion: true,
+            alignedIndicators: aligned,
+          };
+          allSignals.push(sig);
+          lastTopIdx = i;
+          lastShortIdx = i;
+          lastAnyActionIdx = i;
+          minNwPosSinceTop = nwPos;
+        }
       }
     }
 
     // -----------------------------------------------------------------------
-    // 2. UT Bot Alerts & Nadaraya Fusion
+    // 2. UT Bot + Nadaraya Fusion & Trend Pullback Entries (AL / SAT / GÜÇLÜ)
     // -----------------------------------------------------------------------
     if (!fastFlipUp && !fastFlipDown && !mainFlipUp && !mainFlipDown) continue;
 
@@ -308,42 +592,83 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     const side: 'AL' | 'SAT' = bullTrigger ? 'AL' : 'SAT';
     const isBuy = side === 'AL';
 
+    // Never chase exhausted extremes at the wrong band edge
+    if (isBuy && nwPos >= 0.84 && (rsiVal >= 66 || kVal >= 82)) continue;
+    if (!isBuy && nwPos <= 0.16 && (rsiVal <= 34 || kVal <= 18)) continue;
+
+    // Anti-Band-Walk counter-trend veto: do NOT let fast UT flip short while strong bull walk runs (and vice versa)
+    if (!isBuy && strongBullWalk) continue;
+    if (isBuy && strongBearWalk) continue;
+
     const aligned: string[] = [];
+    let hasMomentumConfirm = false;
+    let hasNwBandFusion = false;
+
     if (isBuy) {
       if (fastFlipUp && utConfirm.direction[i] === 1) aligned.push('Çift UT Bot');
       else aligned.push('UT Bot');
 
-      const nwNearBottom = i - lastNwLowIdx <= 5 || nwPos <= 0.28;
-      if (nwNearBottom) aligned.push('Nadaraya Alt Bant');
-      if (wt1 > wt1Prev && (wt1 > wt2 || wt1 <= -20)) aligned.push('WaveTrend');
-      if ((rsiVal > rsiPrev && rsiVal <= 62) || (kVal > dVal && kVal <= 55)) aligned.push('RSI/Stoch');
-      if (macdH > macdHPrev || macdH > 0) aligned.push('MACD');
+      hasNwBandFusion = i - lastDipIdx <= 6 || nwPos <= 0.32 || touchedOrOutsideLower;
+      if (hasNwBandFusion) aligned.push('Nadaraya Alt Bölge');
+      if (bullPattern) aligned.push(bullPattern.name);
+      if (bullDiv) aligned.push(bullDiv);
+      if (stochBullCross || (kVal > dVal && kVal <= 62)) {
+        aligned.push('StochRSI↑');
+        hasMomentumConfirm = true;
+      }
+      if (macdBullTurn) {
+        aligned.push('MACD↑');
+        hasMomentumConfirm = true;
+      }
+      if (wtBullTurn) {
+        aligned.push('WaveTrend↑');
+        hasMomentumConfirm = true;
+      }
       if (obvBull && (cvdDelta3 > 0 || cmfVal > 0)) aligned.push('OBV/CVD');
-      if (stBull || emaBull) aligned.push(stBull ? 'Supertrend' : 'EMA21');
-      if (trendHealthy && adxRes.diPlus[i] >= adxRes.diMinus[i]) aligned.push('ADX');
+      if (stBull || emaBullTrend) aligned.push(stBull ? 'Supertrend' : 'EMA21>50');
+      if (trendHealthy && diPlus >= diMinus) aligned.push('ADX Yön');
 
-      if (nwPos >= 0.88 && rsiVal >= 70 && !stBull) continue;
-      if (aligned.length < 2 && !(close > open && closePos >= 0.55)) continue;
+      // Counter-trend UT buy against bearish Supertrend+EMA or ADX DI- dominance requires Nadaraya fusion + candle pattern/divergence + flow backing
+      const counterTrend = (stBear && emaBearTrend) || adxBearDominance;
+      if (counterTrend && (!hasNwBandFusion || (!bullPattern && !bullDiv) || (adxBearDominance && !obvBull && cmfVal <= 0))) continue;
+      if (!hasMomentumConfirm) continue;
+      if (aligned.length < (hasNwBandFusion ? 3 : 4)) continue;
+      if (!(close > open || closePos >= 0.52)) continue;
     } else {
       if (fastFlipDown && utConfirm.direction[i] === -1) aligned.push('Çift UT Bot');
       else aligned.push('UT Bot');
 
-      const nwNearTop = i - lastNwHighIdx <= 5 || nwPos >= 0.72;
-      if (nwNearTop) aligned.push('Nadaraya Üst Bant');
-      if (wt1 < wt1Prev && (wt1 < wt2 || wt1 >= 20)) aligned.push('WaveTrend');
-      if ((rsiVal < rsiPrev && rsiVal >= 38) || (kVal < dVal && kVal >= 45)) aligned.push('RSI/Stoch');
-      if (macdH < macdHPrev || macdH < 0) aligned.push('MACD');
+      hasNwBandFusion = i - lastTopIdx <= 6 || nwPos >= 0.68 || touchedOrOutsideUpper;
+      if (hasNwBandFusion) aligned.push('Nadaraya Üst Bölge');
+      if (bearPattern) aligned.push(bearPattern.name);
+      if (bearDiv) aligned.push(bearDiv);
+      if (stochBearCross || (kVal < dVal && kVal >= 38)) {
+        aligned.push('StochRSI↓');
+        hasMomentumConfirm = true;
+      }
+      if (macdBearTurn) {
+        aligned.push('MACD↓');
+        hasMomentumConfirm = true;
+      }
+      if (wtBearTurn) {
+        aligned.push('WaveTrend↓');
+        hasMomentumConfirm = true;
+      }
       if (obvBear && (cvdDelta3 < 0 || cmfVal < 0)) aligned.push('OBV/CVD');
-      if (stBear || emaBear) aligned.push(stBear ? 'Supertrend' : 'EMA21');
-      if (trendHealthy && adxRes.diMinus[i] >= adxRes.diPlus[i]) aligned.push('ADX');
+      if (stBear || emaBearTrend) aligned.push(stBear ? 'Supertrend' : 'EMA21<50');
+      if (trendHealthy && diMinus >= diPlus) aligned.push('ADX Yön');
 
-      if (nwPos <= 0.12 && rsiVal <= 30 && !stBear) continue;
-      if (aligned.length < 2 && !(close < open && closePos <= 0.45)) continue;
+      // Counter-trend UT sell against bullish Supertrend+EMA or ADX DI+ dominance requires Nadaraya fusion + candle pattern/divergence + flow backing
+      const counterTrend = (stBull && emaBullTrend) || adxBullDominance;
+      if (counterTrend && (!hasNwBandFusion || (!bearPattern && !bearDiv) || (adxBullDominance && !obvBear && cmfVal >= 0))) continue;
+      if (!hasMomentumConfirm) continue;
+      if (aligned.length < (hasNwBandFusion ? 3 : 4)) continue;
+      if (!(close < open || closePos <= 0.48)) continue;
     }
 
-    if (i - lastAnyActionIdx < 2) continue;
-    if (isBuy && i - lastLongIdx < 4) continue;
-    if (!isBuy && i - lastShortIdx < 4) continue;
+    if (i - lastAnyActionIdx < 3) continue;
+    if (isBuy && i - lastLongIdx < 6) continue;
+    if (!isBuy && i - lastShortIdx < 6) continue;
 
     const gate = evaluateBigVolumeGate({
       idx: i,
@@ -365,14 +690,11 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     });
     if (!gate.allowed) continue;
 
-    const hasNwBandFusion = isBuy
-      ? i - lastNwLowIdx <= 5 || nwPos <= 0.28
-      : i - lastNwHighIdx <= 5 || nwPos >= 0.72;
+    const hasPatternOrDiv = isBuy ? Boolean(bullPattern || bullDiv) : Boolean(bearPattern || bearDiv);
+    const isSuperCombo = hasNwBandFusion && aligned.length >= 4 && (hasPatternOrDiv || aligned.length >= 5);
 
-    const isSuperCombo = hasNwBandFusion && aligned.length >= 4;
-
-    let baseConf = isSuperCombo ? 83 : hasNwBandFusion ? 78 : 73;
-    baseConf += Math.min(10, (aligned.length - 2) * 2.5);
+    let baseConf = isSuperCombo ? 84 : hasNwBandFusion ? 79 : 75;
+    baseConf += Math.min(10, (aligned.length - 3) * 2.5);
     if (mainFlipUp || mainFlipDown) baseConf += 3;
     const conf = Math.min(96, Math.round(baseConf + gate.confidenceBonus));
 
@@ -385,8 +707,8 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
 
     const risk = Math.max(Math.abs(close - stopLoss), curAtr * 0.75);
     const tp1 = isBuy
-      ? Math.max(close + risk * 1.4, nwM > close + curAtr * 0.5 ? nwM : close + risk * 1.4)
-      : Math.min(close - risk * 1.4, nwM < close - curAtr * 0.5 ? nwM : close - risk * 1.4);
+      ? Math.max(close + risk * 1.45, nwM > close + curAtr * 0.5 ? nwM : close + risk * 1.45)
+      : Math.min(close - risk * 1.45, nwM < close - curAtr * 0.5 ? nwM : close - risk * 1.45);
     const tp2 = isBuy
       ? Math.max(tp1 + risk * 0.9, nwU > close + risk * 1.9 ? nwU : close + risk * 2.5)
       : Math.min(tp1 - risk * 0.9, nwL < close - risk * 1.9 ? nwL : close - risk * 2.5);
@@ -409,10 +731,10 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
       : 'SAT';
 
     const baseReason = isSuperCombo
-      ? `UT Bot + Nadaraya kanal uyarısı birleşti (${aligned.join(' · ')}).`
+      ? `UT Bot + Nadaraya füzyon dönüşü (${aligned.join(' · ')}).`
       : hasNwBandFusion
-      ? `UT Bot + Nadaraya bant bölgesinde dönüş (${aligned.join(' · ')}).`
-      : `UT Bot ${side} sinyali · ${aligned.join(' · ')} teyitli.`;
+      ? `UT Bot + Nadaraya bant bölgesinde teyitli dönüş (${aligned.join(' · ')}).`
+      : `UT Bot trend devam/dönüş teyidi (${aligned.join(' · ')}).`;
 
     const reason = gate.isConfirmedBigVolume ? `${baseReason} · ${gate.reason}` : baseReason;
 
@@ -435,20 +757,19 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
     };
 
     allSignals.push(sigObj);
-    actionableSignals.push(sigObj);
 
     lastAnyActionIdx = i;
-    if (isBuy) lastLongIdx = i;
-    else lastShortIdx = i;
+    if (isBuy) {
+      lastLongIdx = i;
+      maxNwPosSinceDip = nwPos;
+    } else {
+      lastShortIdx = i;
+      minNwPosSinceTop = nwPos;
+    }
   }
 
-  const recentSignals = allSignals.slice(-36);
-  const latestSignal =
-    actionableSignals.length > 0
-      ? actionableSignals[actionableSignals.length - 1]
-      : recentSignals.length > 0
-      ? recentSignals[recentSignals.length - 1]
-      : null;
+  const recentSignals = allSignals.slice(-28);
+  const latestSignal = recentSignals.length > 0 ? recentSignals[recentSignals.length - 1] : null;
 
   const curClose = arr.close[lastClosedIdx];
   const curNwL = nw.lower[lastClosedIdx];
@@ -458,12 +779,24 @@ export function computeUtNadarayaCombo(input: UtNadarayaInput): UtNadarayaComboS
 
   const fastBull = utAlert.direction[lastClosedIdx] === 1;
   const mainBull = utConfirm.direction[lastClosedIdx] === 1;
+  const adxEnd = adxRes.adx[lastClosedIdx] ?? 18;
+  const endBearDom = adxEnd >= 24 && (adxRes.diMinus[lastClosedIdx] ?? 20) > (adxRes.diPlus[lastClosedIdx] ?? 20) * 1.25 && curClose < ema21[lastClosedIdx];
+  const endBullDom = adxEnd >= 24 && (adxRes.diPlus[lastClosedIdx] ?? 20) > (adxRes.diMinus[lastClosedIdx] ?? 20) * 1.25 && curClose > ema21[lastClosedIdx];
 
   let currentDirection: TrendDirection = 'NÖTR';
   if (fastBull && mainBull) currentDirection = 'AL';
   else if (!fastBull && !mainBull) currentDirection = 'SAT';
-  else if (latestSignal && lastClosedIdx - latestSignal.barIndex <= 5) {
+  else if (
+    latestSignal &&
+    lastClosedIdx - latestSignal.barIndex <= 6 &&
+    !(latestSignal.direction === 'AL' && endBearDom) &&
+    !(latestSignal.direction === 'SAT' && endBullDom)
+  ) {
     currentDirection = latestSignal.direction;
+  } else if (endBearDom) {
+    currentDirection = 'SAT';
+  } else if (endBullDom) {
+    currentDirection = 'AL';
   }
 
   let currentZone: UtNadarayaComboSummary['currentZone'] = 'ORTA TREND';

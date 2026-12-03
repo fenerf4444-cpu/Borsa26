@@ -94,13 +94,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const earlyRadar = scannerRows.filter((r) => r.isEarly).slice(0, 8);
 
-  // Unified Daily + Weekly Direction & Buy/Sell Signal Strength Engine (Macro + Indicators)
+  // Unified 4H + Daily + Weekly + Monthly Direction & Buy/Sell Signal Strength Engine (Macro + Indicators)
   const hd = macro?.intelligence?.horizonDiagnosis;
+  const fourHourVerdict = hd?.fourHour;
   const dailyVerdict = hd?.daily;
   const weeklyVerdict = hd?.weekly;
+  const monthlyVerdict = hd?.monthly;
 
   const dailyScore = dailyVerdict?.score ?? btcAssessment?.unifiedScore ?? 50;
+  const fourHourScore = fourHourVerdict?.score ?? dailyScore;
   const weeklyScore = weeklyVerdict?.score ?? dailyScore;
+  const monthlyScore = monthlyVerdict?.score ?? weeklyScore;
   const macroScore = macro?.intelligence?.macroScore ?? 50;
   const liqNorm = macro?.intelligence?.liquidityPulse
     ? clamp(50 + macro.intelligence.liquidityPulse.score * 0.5, 0, 100)
@@ -124,42 +128,48 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const btcScore = btcAssessment?.unifiedScore ?? dailyScore;
 
-  // AL Signal Strength (0..100): Daily + Weekly + Macro Liquidity + BTC + Scanner Bull Breadth
+  // AL Signal Strength (0..100): 4H + Daily + Weekly + Monthly + Macro Liquidity + BTC + Scanner Bull Breadth
   const alSignalStrength = Math.round(
     clamp(
-      dailyScore * 0.28 +
-        weeklyScore * 0.22 +
-        macroScore * 0.22 +
-        liqNorm * 0.1 +
-        btcScore * 0.08 +
-        (totalScanned > 0 ? scannerBullShare * 0.65 + confirmedBuyAvgConf * 0.35 : dailyScore) * 0.1,
+      fourHourScore * 0.12 +
+        dailyScore * 0.22 +
+        weeklyScore * 0.18 +
+        monthlyScore * 0.1 +
+        macroScore * 0.16 +
+        liqNorm * 0.08 +
+        btcScore * 0.06 +
+        (totalScanned > 0 ? scannerBullShare * 0.65 + confirmedBuyAvgConf * 0.35 : dailyScore) * 0.08,
       4,
       96
     )
   );
 
-  // SAT Signal Strength (0..100): Inverse Daily + Inverse Weekly + Risk-Off Macro + Scanner Bear Breadth
+  // SAT Signal Strength (0..100): Inverse 4H + Daily + Weekly + Monthly + Risk-Off Macro + Scanner Bear Breadth
   const satSignalStrength = Math.round(
     clamp(
-      (100 - dailyScore) * 0.28 +
-        (100 - weeklyScore) * 0.22 +
-        (100 - macroScore) * 0.22 +
-        (100 - liqNorm) * 0.1 +
-        (100 - btcScore) * 0.08 +
-        (totalScanned > 0 ? scannerBearShare * 0.65 + confirmedSellAvgConf * 0.35 : 100 - dailyScore) * 0.1,
+      (100 - fourHourScore) * 0.12 +
+        (100 - dailyScore) * 0.22 +
+        (100 - weeklyScore) * 0.18 +
+        (100 - monthlyScore) * 0.1 +
+        (100 - macroScore) * 0.16 +
+        (100 - liqNorm) * 0.08 +
+        (100 - btcScore) * 0.06 +
+        (totalScanned > 0 ? scannerBearShare * 0.65 + confirmedSellAvgConf * 0.35 : 100 - dailyScore) * 0.08,
       4,
       96
     )
   );
 
   // Alım Güveni (0..100): Strictly penalizes buying against Weekly/Daily downtrends or Risk-Off macro
-  const dailyPenalty = dailyVerdict?.bias === 'SAT' ? -10 : dailyVerdict?.bias === 'AL' ? 5 : -2;
-  const weeklyPenalty = weeklyVerdict?.bias === 'SAT' ? -10 : weeklyVerdict?.bias === 'AL' ? 5 : -2;
+  const fourHourPenalty = fourHourVerdict?.bias === 'SAT' ? -4 : fourHourVerdict?.bias === 'AL' ? 3 : 0;
+  const dailyPenalty = dailyVerdict?.bias === 'SAT' ? -9 : dailyVerdict?.bias === 'AL' ? 5 : -2;
+  const weeklyPenalty = weeklyVerdict?.bias === 'SAT' ? -9 : weeklyVerdict?.bias === 'AL' ? 5 : -2;
   const buyConfidence = Math.round(
     clamp(
       alSignalStrength * 0.72 +
         (alSignalStrength - satSignalStrength) * 0.22 +
         macroScore * 0.18 +
+        fourHourPenalty +
         dailyPenalty +
         weeklyPenalty,
       5,
@@ -389,9 +399,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* Clean Daily (1D) & Weekly (1W) Direction Strip (in light of Indicators & Macro) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
+        {/* Clean 4H · 1D · 1W · 1M Direction Strip (Closed-Candle Macro & Indicators) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
           {[
+            {
+              title: '4 Saatlik Yön (4H)',
+              verdict: fourHourVerdict,
+              fallbackScore: fourHourScore,
+              desc:
+                fourHourVerdict?.stance ||
+                (fourHourScore >= 58
+                  ? '4H momentum yukarı hizalı'
+                  : fourHourScore <= 42
+                  ? '4H kısa vadeli satış baskısı'
+                  : '4H konsolidasyon bandı'),
+            },
             {
               title: 'Günlük Yön (1D)',
               verdict: dailyVerdict,
@@ -416,6 +438,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   ? 'Haftalık ana trend aşağı baskıda'
                   : 'Haftalık yapı geçiş fazında'),
             },
+            {
+              title: 'Aylık Yön (1M)',
+              verdict: monthlyVerdict,
+              fallbackScore: monthlyScore,
+              desc:
+                monthlyVerdict?.stance ||
+                (monthlyScore >= 58
+                  ? 'Aylık makro döngü yukarı'
+                  : monthlyScore <= 42
+                  ? 'Aylık makro yapı aşağı baskıda'
+                  : 'Aylık yapı denge fazında'),
+            },
           ].map(({ title, verdict, fallbackScore, desc }) => {
             const derivedBias: 'AL' | 'SAT' | 'NÖTR' =
               verdict?.bias ?? (fallbackScore >= 58 ? 'AL' : fallbackScore <= 42 ? 'SAT' : 'NÖTR');
@@ -431,17 +465,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
-                  <span className="font-medium">{desc}</span>
+                  <span className="font-medium truncate">{desc}</span>
                   {verdict?.keyLevels && (verdict.keyLevels.support || verdict.keyLevels.resistance) && (
                     <span className="font-mono text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
-                      Destek{' '}
-                      <strong className="text-emerald-600 dark:text-emerald-400">
-                        {verdict.keyLevels.support ? `$${formatPrice(verdict.keyLevels.support)}` : '—'}
-                      </strong>
-                      {' · '}Direnç{' '}
-                      <strong className="text-rose-600 dark:text-rose-400">
-                        {verdict.keyLevels.resistance ? `$${formatPrice(verdict.keyLevels.resistance)}` : '—'}
-                      </strong>
+                      D:{verdict.keyLevels.support ? `$${formatPrice(verdict.keyLevels.support)}` : '—'}
+                      {' · '}R:{verdict.keyLevels.resistance ? `$${formatPrice(verdict.keyLevels.resistance)}` : '—'}
                     </span>
                   )}
                 </div>

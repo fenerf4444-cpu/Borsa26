@@ -93,6 +93,7 @@ import {
   computeSubPanelConfluence,
 } from '../engine/quantumOscillators';
 import { computeTdiPro } from '../engine/tdiPro';
+import { computeBub3 } from '../engine/bub3';
 import { computeClassicComboSuite, resolveSubPanelLiveVerdict, SubPanelLiveVerdict } from '../engine/subPanelProEngine';
 import { computeAutoChartGeometry } from '../engine/chartGeometry';
 import { NexusAutoGeoPrimitive } from '../engine/chartPrimitive';
@@ -620,6 +621,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const [searchText, setSearchText] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [overlayMenuOpen, setOverlayMenuOpen] = useState(false);
+  const [indicatorDrawerOpen, setIndicatorDrawerOpen] = useState(false);
+  const [indicatorSearch, setIndicatorSearch] = useState('');
+  const [indicatorCatFilter, setIndicatorCatFilter] = useState<'ALL' | 'TOP' | 'MOMENTUM' | 'FLOW' | 'CLASSIC'>('ALL');
+  const [indicatorSlotTarget, setIndicatorSlotTarget] = useState<1 | 2>(1);
   const [layerGroupFilter, setLayerGroupFilter] = useState<'ALL' | 'TOP' | 'COMBO' | 'STRUCTURE' | 'TREND'>('ALL');
   const [layerSearchQuery, setLayerSearchQuery] = useState('');
   const [subPanelsHiddenByClean, setSubPanelsHiddenByClean] = useState(false);
@@ -633,6 +638,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const [algoInfoOpen, setAlgoInfoOpen] = useState(false);
   const [inspectedMarker, setInspectedMarker] = useState<ChartSignalMarker | null>(null);
   const [isYZoomed, setIsYZoomed] = useState(false);
+  const [isScrolledBack, setIsScrolledBack] = useState(false);
   const [focusedEvidenceId, setFocusedEvidenceId] = useState<string | null>(null);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
   const [selectedFormationIdx, setSelectedFormationIdx] = useState(0);
@@ -764,6 +770,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const overlayBoxRef = useRef<HTMLDivElement | null>(null);
   const fsOverlayBoxRef = useRef<HTMLDivElement | null>(null);
   const katmanlarPanelRef = useRef<HTMLDivElement | null>(null);
+  const indicatorBoxRef = useRef<HTMLDivElement | null>(null);
+  const fsIndicatorBoxRef = useRef<HTMLDivElement | null>(null);
+  const indicatorDrawerRef = useRef<HTMLDivElement | null>(null);
   const mainChartWrapperRef = useRef<HTMLDivElement | null>(null);
   const priceMenuRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -777,11 +786,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const mainChartRef = useRef<IChartApi | null>(null);
   const sub1ChartRef = useRef<IChartApi | null>(null);
   const sub2ChartRef = useRef<IChartApi | null>(null);
+  const sub1ReadyRef = useRef(false);
+  const sub2ReadyRef = useRef(false);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const syncLockRef = useRef(false);
+  const manualYZoomRef = useRef(false);
   const historyRequestedRef = useRef(false);
   const viewportKeyRef = useRef<string>('');
   const initialRangeAppliedRef = useRef(false);
+  const lastRangeProgrammaticAtRef = useRef(0);
+  const userScrolledHistoryRef = useRef(false);
+  const lastCandleDataKeyRef = useRef('');
+  const lastVolumeDataKeyRef = useRef('');
+  const prevIndicatorSigRef = useRef('');
+  const prevCandlesMetaRef = useRef<{ viewportKey: string; count: number; firstTime: number; lastTime: number } | null>(null);
 
   const isLandscapeMobile = viewport.width > viewport.height && viewport.height <= 560;
   const isFullscreenLayout = manualFullscreen || (isLandscapeMobile && !autoLandscapeDismissed);
@@ -841,7 +859,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   }, [isLandscapeMobile, autoLandscapeDismissed]);
 
   useEffect(() => {
-    if (!searchOpen && !overlayMenuOpen && !priceContextMenu && !captureMode) return;
+    if (!searchOpen && !overlayMenuOpen && !indicatorDrawerOpen && !priceContextMenu && !captureMode) return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target) return;
@@ -861,6 +879,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ) {
         setOverlayMenuOpen(false);
       }
+      if (
+        indicatorDrawerOpen &&
+        !indicatorBoxRef.current?.contains(target) &&
+        !fsIndicatorBoxRef.current?.contains(target) &&
+        !indicatorDrawerRef.current?.contains(target) &&
+        !mainChartWrapperRef.current?.contains(target)
+      ) {
+        setIndicatorDrawerOpen(false);
+      }
       if (priceContextMenu && !priceMenuRef.current?.contains(target)) {
         setPriceContextMenu(null);
       }
@@ -869,6 +896,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (ev.key === 'Escape') {
         setSearchOpen(false);
         setOverlayMenuOpen(false);
+        setIndicatorDrawerOpen(false);
         setPriceContextMenu(null);
         setCaptureMode(false);
       }
@@ -879,7 +907,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [searchOpen, overlayMenuOpen, priceContextMenu, captureMode]);
+  }, [searchOpen, overlayMenuOpen, indicatorDrawerOpen, priceContextMenu, captureMode]);
 
   const toggleFullscreen = async () => {
     if (isFullscreenLayout) {
@@ -986,7 +1014,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const latestPropsRef = useRef({
     assessment,
+    symbol,
     timeframe,
+    subPanel1,
+    subPanel2,
+    isCleanChart,
     onLoadMoreHistory,
     loadingHistory,
     overlays,
@@ -999,7 +1031,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     utNadarayaSignals: [] as ChartSignalMarker[],
   });
   latestPropsRef.current.assessment = assessment;
+  latestPropsRef.current.symbol = symbol;
   latestPropsRef.current.timeframe = timeframe;
+  latestPropsRef.current.subPanel1 = subPanel1;
+  latestPropsRef.current.subPanel2 = subPanel2;
+  latestPropsRef.current.isCleanChart = isCleanChart;
   latestPropsRef.current.onLoadMoreHistory = onLoadMoreHistory;
   latestPropsRef.current.loadingHistory = loadingHistory;
   latestPropsRef.current.overlays = overlays;
@@ -1450,7 +1486,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   }, [computedOverlays?.utNadarayaCombo?.signals, timeframe]);
 
   // Helper for shared chart options (mobile touch safe + identical rightPriceScale width for alignment)
-  const buildChartOptions = (height: number, showTimeScale: boolean, width?: number) => ({
+  const buildChartOptions = (
+    height: number,
+    showTimeScale: boolean,
+    width?: number,
+    allowVertTouchDrag = false
+  ) => ({
     width,
     height,
     layout: {
@@ -1484,7 +1525,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       mouseWheel: true,
       pressedMouseMove: true,
       horzTouchDrag: true,
-      vertTouchDrag: false,
+      vertTouchDrag: allowVertTouchDrag,
     },
     handleScale: {
       mouseWheel: true,
@@ -1500,42 +1541,601 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     },
   });
 
-  // Effect 1: Create & wire chart instances ONLY when structural UI options change (not on every live WS tick)
-  useEffect(() => {
-    if (!mainContainerRef.current || !sub1ContainerRef.current) {
-      return;
+  const createSubSeries = (chart: IChartApi, panelType: SubPanelType): SubSeriesSet => {
+    if (panelType === 'STC') {
+      const stcHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'stc_slope',
+      });
+      stcHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const stcLine = chart.addLineSeries({
+        color: '#14b8a6',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      stcLine.createPriceLine({ price: 75, color: 'rgba(244,63,94,0.52)', lineWidth: 1, lineStyle: 2, title: '75', axisLabelVisible: false });
+      stcLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      stcLine.createPriceLine({ price: 25, color: 'rgba(16,185,129,0.52)', lineWidth: 1, lineStyle: 2, title: '25', axisLabelVisible: false });
+      return { panelType, primary: stcLine, hist: stcHist };
     }
+    if (panelType === 'QQE_MOD') {
+      const qqeHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const bbUpper = chart.addLineSeries({
+        color: 'rgba(245, 158, 11, 0.55)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const bbLower = chart.addLineSeries({
+        color: 'rgba(245, 158, 11, 0.55)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const qqeLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      qqeLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.35)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      return { panelType, primary: qqeLine, aux1: bbUpper, aux2: bbLower, hist: qqeHist };
+    }
+    if (panelType === 'COMPOSITE_REVERSAL') {
+      const momHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'comp_hist',
+      });
+      momHist.priceScale().applyOptions({ scaleMargins: { top: 0.65, bottom: 0 } });
+      const sigLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const compLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      compLine.createPriceLine({ price: 55, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+      compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      compLine.createPriceLine({ price: -55, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+      return { panelType, primary: compLine, aux1: sigLine, hist: momHist };
+    }
+
+    if (panelType === 'TDI_PRO') {
+      const vbHighLine = chart.addLineSeries({
+        color: 'rgba(18, 188, 201, 0.72)',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const vbLowLine = chart.addLineSeries({
+        color: 'rgba(18, 188, 201, 0.72)',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const mblLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const tslLine = chart.addLineSeries({
+        color: '#ef4444',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      const rsiPlLine = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      rsiPlLine.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      rsiPlLine.createPriceLine({ price: 50, color: 'rgba(245,158,11,0.38)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
+      rsiPlLine.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return {
+        panelType,
+        primary: rsiPlLine,
+        aux1: vbHighLine,
+        aux2: vbLowLine,
+        aux3: mblLine,
+        aux4: tslLine,
+      };
+    }
+
+    if (panelType === 'SMART_FLOW') {
+      const cvdHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'sf_cvd',
+      });
+      cvdHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const mfiLine = chart.addLineSeries({
+        color: 'rgba(168, 85, 247, 0.72)',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const cmfLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const flowLine = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      flowLine.createPriceLine({ price: 35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      flowLine.createPriceLine({ price: -35, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: flowLine, aux1: cmfLine, aux2: mfiLine, hist: cvdHist };
+    }
+
+    if (panelType === 'QUANTUM_TREND') {
+      const sqzHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const fisherLine = chart.addLineSeries({
+        color: 'rgba(56, 189, 248, 0.65)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const wt2Line = chart.addLineSeries({
+        color: '#f43f5e',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const wt1Line = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      wt1Line.createPriceLine({ price: 53, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      wt1Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      wt1Line.createPriceLine({ price: -53, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: wt1Line, aux1: sqzHist, aux2: wt2Line, aux3: fisherLine };
+    }
+
+    if (panelType === 'MARKET_REGIME') {
+      const chopLine = chart.addLineSeries({
+        color: 'rgba(245, 158, 11, 0.72)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const diPlusLine = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const diMinusLine = chart.addLineSeries({
+        color: '#f43f5e',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const adxLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      adxLine.createPriceLine({ price: 25, color: 'rgba(56,189,248,0.38)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      adxLine.createPriceLine({ price: 61.8, color: 'rgba(245,158,11,0.38)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
+      return { panelType, primary: adxLine, aux1: diPlusLine, aux2: diMinusLine, aux3: chopLine };
+    }
+
+    if (panelType === 'EARLY_PULSE') {
+      const leadHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'ep_lead',
+      });
+      leadHist.priceScale().applyOptions({ scaleMargins: { top: 0.72, bottom: 0 } });
+      const sigLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const compLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      compLine.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      compLine.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: compLine, aux1: sigLine, hist: leadHist };
+    }
+
+    if (panelType === 'NEXUS_POWER') {
+      const flowHist = chart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
+      const fisherLine = chart.addLineSeries({
+        color: 'rgba(245,158,11,0.72)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const bub3Line = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      bub3Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      bub3Line.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      bub3Line.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: bub3Line, aux1: flowHist, aux2: fisherLine };
+    }
+
+    if (panelType === 'BUB3') {
+      const macdHist = chart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
+      const stochLine = chart.addLineSeries({
+        color: 'rgba(148,163,184,0.55)',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const bub3Line = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      bub3Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      bub3Line.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      bub3Line.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: bub3Line, aux1: macdHist, aux2: stochLine };
+    }
+
+    if (panelType === 'RSI') {
+      const bbUpper = chart.addLineSeries({
+        color: 'rgba(244,63,94,0.42)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const bbLower = chart.addLineSeries({
+        color: 'rgba(16,185,129,0.42)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const s = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
+      const sig = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      s.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      s.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
+      s.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: s, aux1: sig, aux2: bbUpper, aux3: bbLower };
+    }
+
+    if (panelType === 'STOCHRSI') {
+      const sk = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
+      const sd = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false });
+      sk.createPriceLine({ price: 80, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      sk.createPriceLine({ price: 20, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: sk, aux1: sd };
+    }
+
+    if (panelType === 'MACD') {
+      const h = chart.addHistogramSeries({ priceLineVisible: false });
+      const m = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
+      const sg = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false });
+      m.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: m, aux1: h, aux2: sg };
+    }
+
+    if (panelType === 'OBV_CVD') {
+      const deltaHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'delta',
+      });
+      deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.65, bottom: 0 } });
+      const cvdLine = chart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false });
+      const cvdEmaLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      return { panelType, primary: cvdLine, aux1: deltaHist, aux2: cvdEmaLine };
+    }
+
+    if (panelType === 'WAVETREND') {
+      const s1 = chart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false });
+      const s2 = chart.addLineSeries({ color: '#ef4444', lineWidth: 1, priceLineVisible: false });
+      s1.createPriceLine({ price: 53, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      s1.createPriceLine({ price: -53, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
+      return { panelType, primary: s1, aux1: s2 };
+    }
+
+    if (panelType === 'SQUEEZE') {
+      const h = chart.addHistogramSeries({ priceLineVisible: false });
+      return { panelType, primary: h };
+    }
+
+    if (panelType === 'NQ_REVERSAL_MATRIX') {
+      const netHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'nq_rev_hist',
+      });
+      netHist.priceScale().applyOptions({ scaleMargins: { top: 0.70, bottom: 0 } });
+      const topLine = chart.addLineSeries({
+        color: '#f43f5e',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      const bottomLine = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.6)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 82', axisLabelVisible: false });
+      bottomLine.createPriceLine({ price: 65, color: 'rgba(56,189,248,0.45)', lineWidth: 1, lineStyle: 2, title: 'AL/SAT 65', axisLabelVisible: false });
+      return { panelType, primary: bottomLine, aux1: topLine, hist: netHist };
+    }
+
+    if (panelType === 'NQ_FLOW_PULSE') {
+      const deltaHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'nq_fp_hist',
+      });
+      deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const imbLine = chart.addLineSeries({
+        color: 'rgba(245,158,11,0.72)',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const flowLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      flowLine.createPriceLine({ price: 55, color: 'rgba(244,63,94,0.48)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+      flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      flowLine.createPriceLine({ price: -55, color: 'rgba(16,185,129,0.48)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+      return { panelType, primary: flowLine, aux1: imbLine, hist: deltaHist };
+    }
+
+    if (panelType === 'NQ_MOMENTUM_VECTOR') {
+      const velHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'nq_mv_hist',
+      });
+      velHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const upBand = chart.addLineSeries({
+        color: 'rgba(244,63,94,0.55)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const loBand = chart.addLineSeries({
+        color: 'rgba(16,185,129,0.55)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const mLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+      mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+      return { panelType, primary: mLine, aux1: upBand, aux2: loBand, hist: velHist };
+    }
+
+    if (panelType === 'NQ_DIVERGENCE_GRAPH') {
+      const cvdNormLine = chart.addLineSeries({
+        color: 'rgba(168, 85, 247, 0.72)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const mLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+      mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+      return { panelType, primary: mLine, aux1: cvdNormLine };
+    }
+
+    if (panelType === 'NQ_PRESSURE_RADAR') {
+      const oiHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'nq_pr_hist',
+      });
+      oiHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const premLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const fundLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      fundLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      return { panelType, primary: fundLine, aux1: premLine, hist: oiHist };
+    }
+
+    if (panelType === 'NQ_IMPULSE_COMPRESSION') {
+      const impHist = chart.addHistogramSeries({
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: 'nq_ic_hist',
+      });
+      impHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
+      const volLine = chart.addLineSeries({
+        color: '#f59e0b',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const compLine = chart.addLineSeries({
+        color: '#38bdf8',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      compLine.createPriceLine({ price: 65, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
+      compLine.createPriceLine({ price: 35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 3, title: 'AL', axisLabelVisible: false });
+      compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
+      compLine.createPriceLine({ price: -35, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 3, title: 'SAT', axisLabelVisible: false });
+      compLine.createPriceLine({ price: -65, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
+      return { panelType, primary: compLine, aux1: volLine, hist: impHist };
+    }
+
+    if (panelType === 'NQ_PROBABILITY_COMPASS') {
+      const tpLine = chart.addLineSeries({
+        color: 'rgba(56, 189, 248, 0.72)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const winLine = chart.addLineSeries({
+        color: '#10b981',
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+      winLine.createPriceLine({ price: 60, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 60%', axisLabelVisible: false });
+      winLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.40)', lineWidth: 1, lineStyle: 2, title: '50%', axisLabelVisible: false });
+      return { panelType, primary: winLine, aux1: tpLine };
+    }
+
+    const vh = chart.addHistogramSeries({ priceFormat: { type: 'volume' }, priceLineVisible: false });
+    const smaLine = chart.addLineSeries({
+      color: '#f59e0b',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    return { panelType, primary: vh, aux1: smaLine };
+  };
+
+  const syncTimeRangeFrom = (sourceChart: IChartApi, range: LogicalRange) => {
+    if (syncLockRef.current) return;
+    syncLockRef.current = true;
+    try {
+      const targets: (IChartApi | null)[] = [mainChartRef.current, sub1ChartRef.current, sub2ChartRef.current];
+      for (const target of targets) {
+        if (!target || target === sourceChart) continue;
+        if (target === sub1ChartRef.current && !sub1ReadyRef.current) continue;
+        if (target === sub2ChartRef.current && !sub2ReadyRef.current) continue;
+        try {
+          target.timeScale().setVisibleLogicalRange(range);
+        } catch {
+          // Ignore transient range errors before target receives initial data
+        }
+      }
+    } finally {
+      syncLockRef.current = false;
+    }
+  };
+
+  const syncCrosshairFrom = (sourceChart: IChartApi, time: Time | undefined) => {
+    if (syncLockRef.current) return;
+    syncLockRef.current = true;
+    try {
+      const candidates: Array<{ chart: IChartApi | null; series: ISeriesApi<'Candlestick' | 'Line' | 'Histogram'> | undefined; ready: boolean }> = [
+        { chart: mainChartRef.current, series: mainSeriesRef.current?.candle, ready: true },
+        { chart: sub1ChartRef.current, series: sub1SeriesRef.current?.primary, ready: sub1ReadyRef.current },
+        { chart: sub2ChartRef.current, series: sub2SeriesRef.current?.primary, ready: sub2ReadyRef.current },
+      ];
+      for (const target of candidates) {
+        if (!target.chart || target.chart === sourceChart || !target.series || !target.ready) continue;
+        try {
+          if (!time) {
+            target.chart.clearCrosshairPosition();
+          } else {
+            target.chart.setCrosshairPosition(0, time, target.series);
+          }
+        } catch {
+          // Ignore crosshair sync errors when target series has empty data
+        }
+      }
+    } finally {
+      syncLockRef.current = false;
+    }
+  };
+
+  // Effect 1A: Create main candlestick chart ONLY when theme changes so selecting indicators NEVER destroys or jumps it
+  useEffect(() => {
+    const mainHostEl = mainContainerRef.current;
+    if (!mainHostEl) return;
 
     initialRangeAppliedRef.current = false;
     historyRequestedRef.current = false;
+    lastCandleDataKeyRef.current = '';
+    lastVolumeDataKeyRef.current = '';
+    lastRangeProgrammaticAtRef.current = Date.now();
 
-    const { mainH, sub1H, sub2H } = getChartHeights();
-
+    const { mainH } = getChartHeights();
+    const showMainTimeScale = !latestPropsRef.current.subPanel2;
     const mainChart = createChart(
-      mainContainerRef.current,
-      buildChartOptions(mainH, !subPanel2, mainContainerRef.current.clientWidth || undefined)
+      mainHostEl,
+      buildChartOptions(mainH, showMainTimeScale, mainHostEl.clientWidth || undefined, true)
     );
-    const sub1Chart = createChart(
-      sub1ContainerRef.current,
-      buildChartOptions(sub1H, !subPanel2, sub1ContainerRef.current.clientWidth || undefined)
-    );
-    sub1Chart.priceScale('right').applyOptions({
-      scaleMargins: { top: 0.08, bottom: 0.08 },
-    });
-    let sub2Chart: IChartApi | null = null;
-    if (subPanel2 && sub2ContainerRef.current) {
-      sub2Chart = createChart(
-        sub2ContainerRef.current,
-        buildChartOptions(sub2H, true, sub2ContainerRef.current.clientWidth || undefined)
-      );
-      sub2Chart.priceScale('right').applyOptions({
-        scaleMargins: { top: 0.08, bottom: 0.08 },
-      });
-    }
-
     mainChartRef.current = mainChart;
-    sub1ChartRef.current = sub1Chart;
-    sub2ChartRef.current = sub2Chart;
 
     const candle = mainChart.addCandlestickSeries({
       upColor: '#10b981',
@@ -1572,608 +2172,51 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       scaleMargins: { top: 0.85, bottom: 0 },
     });
 
-    const mainSeries: MainSeriesSet = { candle, volume };
-    mainSeriesRef.current = mainSeries;
+    mainSeriesRef.current = { candle, volume };
     priceLinesRef.current = [];
     lastFullRenderRef.current = '';
 
-    const createSubSeries = (chart: IChartApi, panelType: SubPanelType): SubSeriesSet => {
-      if (panelType === 'STC') {
-        const stcHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'stc_slope',
-        });
-        stcHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const stcLine = chart.addLineSeries({
-          color: '#14b8a6',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        stcLine.createPriceLine({ price: 75, color: 'rgba(244,63,94,0.52)', lineWidth: 1, lineStyle: 2, title: '75', axisLabelVisible: false });
-        stcLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        stcLine.createPriceLine({ price: 25, color: 'rgba(16,185,129,0.52)', lineWidth: 1, lineStyle: 2, title: '25', axisLabelVisible: false });
-        return { panelType, primary: stcLine, hist: stcHist };
-      }
-      if (panelType === 'QQE_MOD') {
-        const qqeHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const bbUpper = chart.addLineSeries({
-          color: 'rgba(245, 158, 11, 0.55)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const bbLower = chart.addLineSeries({
-          color: 'rgba(245, 158, 11, 0.55)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const qqeLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        qqeLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.35)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        return { panelType, primary: qqeLine, aux1: bbUpper, aux2: bbLower, hist: qqeHist };
-      }
-      if (panelType === 'COMPOSITE_REVERSAL') {
-        const momHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'comp_hist',
-        });
-        momHist.priceScale().applyOptions({ scaleMargins: { top: 0.65, bottom: 0 } });
-        const sigLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const compLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        compLine.createPriceLine({ price: 55, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
-        compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        compLine.createPriceLine({ price: -55, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
-        return { panelType, primary: compLine, aux1: sigLine, hist: momHist };
-      }
-
-      if (panelType === 'TDI_PRO') {
-        const vbHighLine = chart.addLineSeries({
-          color: 'rgba(18, 188, 201, 0.72)',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const vbLowLine = chart.addLineSeries({
-          color: 'rgba(18, 188, 201, 0.72)',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const mblLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const tslLine = chart.addLineSeries({
-          color: '#ef4444',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        const rsiPlLine = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        rsiPlLine.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        rsiPlLine.createPriceLine({ price: 50, color: 'rgba(245,158,11,0.38)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
-        rsiPlLine.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return {
-          panelType,
-          primary: rsiPlLine,
-          aux1: vbHighLine,
-          aux2: vbLowLine,
-          aux3: mblLine,
-          aux4: tslLine,
-        };
-      }
-
-      if (panelType === 'SMART_FLOW') {
-        const cvdHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'sf_cvd',
-        });
-        cvdHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const mfiLine = chart.addLineSeries({
-          color: 'rgba(168, 85, 247, 0.72)',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const cmfLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const flowLine = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        flowLine.createPriceLine({ price: 35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        flowLine.createPriceLine({ price: -35, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: flowLine, aux1: cmfLine, aux2: mfiLine, hist: cvdHist };
-      }
-
-      if (panelType === 'QUANTUM_TREND') {
-        const sqzHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const fisherLine = chart.addLineSeries({
-          color: 'rgba(56, 189, 248, 0.65)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const wt2Line = chart.addLineSeries({
-          color: '#f43f5e',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const wt1Line = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        wt1Line.createPriceLine({ price: 53, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        wt1Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        wt1Line.createPriceLine({ price: -53, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: wt1Line, aux1: sqzHist, aux2: wt2Line, aux3: fisherLine };
-      }
-
-      if (panelType === 'MARKET_REGIME') {
-        const chopLine = chart.addLineSeries({
-          color: 'rgba(245, 158, 11, 0.72)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const diPlusLine = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const diMinusLine = chart.addLineSeries({
-          color: '#f43f5e',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const adxLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        adxLine.createPriceLine({ price: 25, color: 'rgba(56,189,248,0.38)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        adxLine.createPriceLine({ price: 61.8, color: 'rgba(245,158,11,0.38)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
-        return { panelType, primary: adxLine, aux1: diPlusLine, aux2: diMinusLine, aux3: chopLine };
-      }
-
-      if (panelType === 'EARLY_PULSE') {
-        const leadHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'ep_lead',
-        });
-        leadHist.priceScale().applyOptions({ scaleMargins: { top: 0.72, bottom: 0 } });
-        const sigLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const compLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        compLine.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        compLine.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: compLine, aux1: sigLine, hist: leadHist };
-      }
-
-      if (panelType === 'NEXUS_POWER') {
-        const flowHist = chart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
-        const fisherLine = chart.addLineSeries({
-          color: 'rgba(245,158,11,0.72)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const bub3Line = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        bub3Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        bub3Line.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        bub3Line.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: bub3Line, aux1: flowHist, aux2: fisherLine };
-      }
-
-      if (panelType === 'BUB3') {
-        const macdHist = chart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
-        const stochLine = chart.addLineSeries({
-          color: 'rgba(148,163,184,0.55)',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const bub3Line = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        bub3Line.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.28)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        bub3Line.createPriceLine({ price: 35, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        bub3Line.createPriceLine({ price: -35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: bub3Line, aux1: macdHist, aux2: stochLine };
-      }
-
-      if (panelType === 'RSI') {
-        const bbUpper = chart.addLineSeries({
-          color: 'rgba(244,63,94,0.42)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const bbLower = chart.addLineSeries({
-          color: 'rgba(16,185,129,0.42)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const s = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
-        const sig = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        s.createPriceLine({ price: 70, color: 'rgba(239,68,68,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        s.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 3, title: '', axisLabelVisible: false });
-        s.createPriceLine({ price: 30, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: s, aux1: sig, aux2: bbUpper, aux3: bbLower };
-      }
-
-      if (panelType === 'STOCHRSI') {
-        const sk = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
-        const sd = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false });
-        sk.createPriceLine({ price: 80, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        sk.createPriceLine({ price: 20, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: sk, aux1: sd };
-      }
-
-      if (panelType === 'MACD') {
-        const h = chart.addHistogramSeries({ priceLineVisible: false });
-        const m = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, priceLineVisible: false });
-        const sg = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false });
-        m.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.3)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: m, aux1: h, aux2: sg };
-      }
-
-      if (panelType === 'OBV_CVD') {
-        const deltaHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'delta',
-        });
-        deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.65, bottom: 0 } });
-        const cvdLine = chart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false });
-        const cvdEmaLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        return { panelType, primary: cvdLine, aux1: deltaHist, aux2: cvdEmaLine };
-      }
-
-      if (panelType === 'WAVETREND') {
-        const s1 = chart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false });
-        const s2 = chart.addLineSeries({ color: '#ef4444', lineWidth: 1, priceLineVisible: false });
-        s1.createPriceLine({ price: 53, color: 'rgba(239,68,68,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        s1.createPriceLine({ price: -53, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: '', axisLabelVisible: false });
-        return { panelType, primary: s1, aux1: s2 };
-      }
-
-      if (panelType === 'SQUEEZE') {
-        const h = chart.addHistogramSeries({ priceLineVisible: false });
-        return { panelType, primary: h };
-      }
-
-      if (panelType === 'NQ_REVERSAL_MATRIX') {
-        const netHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'nq_rev_hist',
-        });
-        netHist.priceScale().applyOptions({ scaleMargins: { top: 0.70, bottom: 0 } });
-        const topLine = chart.addLineSeries({
-          color: '#f43f5e',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        const bottomLine = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.6)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 82', axisLabelVisible: false });
-        bottomLine.createPriceLine({ price: 65, color: 'rgba(56,189,248,0.45)', lineWidth: 1, lineStyle: 2, title: 'AL/SAT 65', axisLabelVisible: false });
-        return { panelType, primary: bottomLine, aux1: topLine, hist: netHist };
-      }
-
-      if (panelType === 'NQ_FLOW_PULSE') {
-        const deltaHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'nq_fp_hist',
-        });
-        deltaHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const imbLine = chart.addLineSeries({
-          color: 'rgba(245,158,11,0.72)',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const flowLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        flowLine.createPriceLine({ price: 55, color: 'rgba(244,63,94,0.48)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
-        flowLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        flowLine.createPriceLine({ price: -55, color: 'rgba(16,185,129,0.48)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
-        return { panelType, primary: flowLine, aux1: imbLine, hist: deltaHist };
-      }
-
-      if (panelType === 'NQ_MOMENTUM_VECTOR') {
-        const velHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'nq_mv_hist',
-        });
-        velHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const upBand = chart.addLineSeries({
-          color: 'rgba(244,63,94,0.55)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const loBand = chart.addLineSeries({
-          color: 'rgba(16,185,129,0.55)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const mLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
-        mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.32)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
-        return { panelType, primary: mLine, aux1: upBand, aux2: loBand, hist: velHist };
-      }
-
-      if (panelType === 'NQ_DIVERGENCE_GRAPH') {
-        const cvdNormLine = chart.addLineSeries({
-          color: 'rgba(168, 85, 247, 0.72)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const mLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        mLine.createPriceLine({ price: 50, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
-        mLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        mLine.createPriceLine({ price: -50, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
-        return { panelType, primary: mLine, aux1: cvdNormLine };
-      }
-
-      if (panelType === 'NQ_PRESSURE_RADAR') {
-        const oiHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'nq_pr_hist',
-        });
-        oiHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const premLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const fundLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        fundLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        return { panelType, primary: fundLine, aux1: premLine, hist: oiHist };
-      }
-
-      if (panelType === 'NQ_IMPULSE_COMPRESSION') {
-        const impHist = chart.addHistogramSeries({
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceScaleId: 'nq_ic_hist',
-        });
-        impHist.priceScale().applyOptions({ scaleMargins: { top: 0.68, bottom: 0 } });
-        const volLine = chart.addLineSeries({
-          color: '#f59e0b',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const compLine = chart.addLineSeries({
-          color: '#38bdf8',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        compLine.createPriceLine({ price: 65, color: 'rgba(244,63,94,0.45)', lineWidth: 1, lineStyle: 2, title: 'TEPE', axisLabelVisible: false });
-        compLine.createPriceLine({ price: 35, color: 'rgba(16,185,129,0.42)', lineWidth: 1, lineStyle: 3, title: 'AL', axisLabelVisible: false });
-        compLine.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.30)', lineWidth: 1, lineStyle: 0, title: '', axisLabelVisible: false });
-        compLine.createPriceLine({ price: -35, color: 'rgba(244,63,94,0.42)', lineWidth: 1, lineStyle: 3, title: 'SAT', axisLabelVisible: false });
-        compLine.createPriceLine({ price: -65, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'DİP', axisLabelVisible: false });
-        return { panelType, primary: compLine, aux1: volLine, hist: impHist };
-      }
-
-      if (panelType === 'NQ_PROBABILITY_COMPASS') {
-        const tpLine = chart.addLineSeries({
-          color: 'rgba(56, 189, 248, 0.72)',
-          lineWidth: 1,
-          lineStyle: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-        });
-        const winLine = chart.addLineSeries({
-          color: '#10b981',
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: true,
-        });
-        winLine.createPriceLine({ price: 60, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 60%', axisLabelVisible: false });
-        winLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.40)', lineWidth: 1, lineStyle: 2, title: '50%', axisLabelVisible: false });
-        return { panelType, primary: winLine, aux1: tpLine };
-      }
-
-      const vh = chart.addHistogramSeries({ priceFormat: { type: 'volume' }, priceLineVisible: false });
-      const smaLine = chart.addLineSeries({
-        color: '#f59e0b',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      });
-      return { panelType, primary: vh, aux1: smaLine };
-    };
-
-    const sub1Set = createSubSeries(sub1Chart, subPanel1);
-    sub1SeriesRef.current = sub1Set;
-
-    let sub2Set: SubSeriesSet | null = null;
-    if (sub2Chart && subPanel2) {
-      sub2Set = createSubSeries(sub2Chart, subPanel2);
-    }
-    sub2SeriesRef.current = sub2Set;
-
     let isDisposed = false;
 
-    // Bidirectional Time Scale Sync with re-entry guard + Lazy History Fetch
-    const charts: IChartApi[] = [mainChart, sub1Chart, ...(sub2Chart ? [sub2Chart] : [])];
-    charts.forEach((sourceChart, idx) => {
-      sourceChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-        if (isDisposed || !range || syncLockRef.current) return;
-        syncLockRef.current = true;
-        try {
-          charts.forEach((target, tIdx) => {
-            if (tIdx !== idx) {
-              try {
-                target.timeScale().setVisibleLogicalRange(range);
-              } catch {
-                // Ignore transient range errors before target receives initial data
-              }
-            }
-          });
-        } finally {
-          syncLockRef.current = false;
+    mainChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (isDisposed || !range || syncLockRef.current) return;
+      syncTimeRangeFrom(mainChart, range);
+
+      const {
+        loadingHistory: isLoadingHist,
+        onLoadMoreHistory: fetchMore,
+        safeCandles: latestCandles,
+      } = latestPropsRef.current;
+      const totalBars = latestCandles.length;
+      const isProgrammatic = Date.now() - lastRangeProgrammaticAtRef.current < 450;
+
+      if (!isProgrammatic && initialRangeAppliedRef.current && totalBars > 0) {
+        const scrolledIntoPast = range.to < totalBars - 8;
+        if (scrolledIntoPast !== userScrolledHistoryRef.current) {
+          userScrolledHistoryRef.current = scrolledIntoPast;
+          setIsScrolledBack(scrolledIntoPast);
+        } else if (!scrolledIntoPast && range.to >= totalBars - 6) {
+          userScrolledHistoryRef.current = false;
+          setIsScrolledBack(false);
         }
-        const { loadingHistory: isLoadingHist, onLoadMoreHistory: fetchMore } = latestPropsRef.current;
-        if (idx === 0 && range.from < 12 && !historyRequestedRef.current && !isLoadingHist) {
-          historyRequestedRef.current = true;
-          fetchMore();
-        }
-      });
+      }
+
+      if (
+        initialRangeAppliedRef.current &&
+        !isProgrammatic &&
+        totalBars >= 80 &&
+        range.from < 12 &&
+        !historyRequestedRef.current &&
+        !isLoadingHist
+      ) {
+        historyRequestedRef.current = true;
+        fetchMore();
+      }
     });
 
-    // Bidirectional Crosshair Sync
-    const primarySeriesList = [
-      { chart: mainChart, series: candle },
-      { chart: sub1Chart, series: sub1Set.primary },
-      ...(sub2Chart && sub2Set ? [{ chart: sub2Chart, series: sub2Set.primary }] : []),
-    ];
-
-    primarySeriesList.forEach(({ chart }, idx) => {
-      chart.subscribeCrosshairMove((param) => {
-        if (isDisposed || syncLockRef.current) return;
-        syncLockRef.current = true;
-        try {
-          primarySeriesList.forEach((target, tIdx) => {
-            if (tIdx === idx) return;
-            try {
-              if (!param.time) {
-                target.chart.clearCrosshairPosition();
-              } else {
-                target.chart.setCrosshairPosition(0, param.time, target.series);
-              }
-            } catch {
-              // Ignore crosshair sync errors when target series has empty data
-            }
-          });
-        } finally {
-          syncLockRef.current = false;
-        }
-      });
+    mainChart.subscribeCrosshairMove((param) => {
+      if (isDisposed || syncLockRef.current) return;
+      syncCrosshairFrom(mainChart, param.time);
     });
 
     // Tap / Click marker & PatternOverlay formation inspection
@@ -2224,34 +2267,35 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const handleResize = () => {
       if (isDisposed) return;
       try {
-        if (mainContainerRef.current && mainContainerRef.current.clientWidth > 0) {
-          mainChart.applyOptions({ width: mainContainerRef.current.clientWidth });
-        }
-        if (sub1ContainerRef.current && sub1ContainerRef.current.clientWidth > 0) {
-          sub1Chart.applyOptions({ width: sub1ContainerRef.current.clientWidth });
-        }
-        if (sub2Chart && sub2ContainerRef.current && sub2ContainerRef.current.clientWidth > 0) {
-          sub2Chart.applyOptions({ width: sub2ContainerRef.current.clientWidth });
+        if (mainHostEl.clientWidth > 0) {
+          mainChart.applyOptions({ width: mainHostEl.clientWidth });
         }
       } catch {
-        // Ignore resize errors if charts were disposed
+        // Ignore resize errors if chart was disposed
       }
     };
 
-    // Enable TradingView-style right price-axis vertical scaling on both desktop mouse AND mobile touch
-    const mainHostEl = mainContainerRef.current;
+    // Enable TradingView-style 4-way panning (left, right, up, down) inside candlestick area AND right price-axis scaling
     const rightAxisCell = mainChart.chartElement()?.querySelectorAll('tr')[0]?.children[2] as HTMLElement | undefined;
     if (rightAxisCell) {
       rightAxisCell.style.touchAction = 'none';
       rightAxisCell.style.cursor = 'ns-resize';
     }
 
-    let axisTouchActive = false;
+    let axisPointerActive = false;
+    let panActive = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panTriggeredVertical = false;
+    let panWasAutoScale = true;
+    let panPrevManualY = false;
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
+
     const syncYZoomFlag = () => {
       if (isDisposed) return;
       try {
         const auto = mainChart.priceScale('right').options().autoScale;
+        manualYZoomRef.current = !auto;
         setIsYZoomed(!auto);
       } catch {
         // Ignore if chart was disposed
@@ -2262,38 +2306,90 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(syncYZoomFlag, delayMs);
     };
-    const onAxisPointerStart = (clientX: number, clientY: number, isTouch: boolean) => {
+
+    const startGesture = (clientX: number, clientY: number) => {
       if (isDisposed) return;
       const rect = mainHostEl.getBoundingClientRect();
       if (clientX >= rect.right - 74 && clientY <= rect.bottom - 28) {
-        axisTouchActive = true;
-        if (isTouch) {
+        axisPointerActive = true;
+        panActive = false;
+        return;
+      }
+      if (clientX < rect.right - 74 && clientY < rect.bottom - 28) {
+        axisPointerActive = false;
+        panActive = true;
+        panStartX = clientX;
+        panStartY = clientY;
+        panTriggeredVertical = false;
+        panPrevManualY = manualYZoomRef.current;
+        try {
+          const auto = mainChart.priceScale('right').options().autoScale;
+          panWasAutoScale = auto;
+          if (auto) {
+            mainChart.priceScale('right').applyOptions({ autoScale: false });
+          }
+        } catch {
+          panWasAutoScale = true;
+        }
+      }
+    };
+
+    const moveGesture = (clientX: number, clientY: number) => {
+      if (!panActive || isDisposed) return;
+      const dy = Math.abs(clientY - panStartY);
+      const dx = Math.abs(clientX - panStartX);
+      if (dy >= 10 && dy >= dx * 0.35) {
+        panTriggeredVertical = true;
+        if (!manualYZoomRef.current) {
+          manualYZoomRef.current = true;
+          setIsYZoomed(true);
+        }
+      }
+    };
+
+    const endGesture = () => {
+      if (axisPointerActive && !isDisposed) {
+        axisPointerActive = false;
+        scheduleSyncYZoom(30);
+      }
+      if (panActive && !isDisposed) {
+        panActive = false;
+        if (!panPrevManualY && panWasAutoScale && !panTriggeredVertical) {
           try {
-            mainChart.applyOptions({ handleScroll: { vertTouchDrag: true } });
+            mainChart.priceScale('right').applyOptions({ autoScale: true });
+            manualYZoomRef.current = false;
+            setIsYZoomed(false);
           } catch {
             // Ignore if chart was disposed
           }
+        } else if (panTriggeredVertical) {
+          manualYZoomRef.current = true;
+          setIsYZoomed(true);
+        } else {
+          scheduleSyncYZoom(20);
         }
       }
     };
+
     const onTouchStartCapture = (ev: TouchEvent) => {
       if (ev.touches.length === 1) {
-        onAxisPointerStart(ev.touches[0].clientX, ev.touches[0].clientY, true);
+        startGesture(ev.touches[0].clientX, ev.touches[0].clientY);
+      } else {
+        panActive = false;
+        axisPointerActive = false;
+      }
+    };
+    const onTouchMoveWindow = (ev: TouchEvent) => {
+      if (ev.touches.length === 1) {
+        moveGesture(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     };
     const onMouseDownCapture = (ev: MouseEvent) => {
-      onAxisPointerStart(ev.clientX, ev.clientY, false);
+      if (ev.button !== 0) return;
+      startGesture(ev.clientX, ev.clientY);
     };
-    const onAxisPointerEnd = () => {
-      if (axisTouchActive && !isDisposed) {
-        axisTouchActive = false;
-        try {
-          mainChart.applyOptions({ handleScroll: { vertTouchDrag: false } });
-        } catch {
-          // Ignore if chart was disposed
-        }
-        scheduleSyncYZoom(30);
-      }
+    const onMouseMoveWindow = (ev: MouseEvent) => {
+      moveGesture(ev.clientX, ev.clientY);
     };
     const onAxisDblClick = () => {
       scheduleSyncYZoom(30);
@@ -2304,16 +2400,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     mainHostEl.addEventListener('touchstart', onTouchStartCapture, { capture: true, passive: true });
     mainHostEl.addEventListener('mousedown', onMouseDownCapture, { capture: true });
-    window.addEventListener('touchend', onAxisPointerEnd, { passive: true });
-    window.addEventListener('touchcancel', onAxisPointerEnd, { passive: true });
-    window.addEventListener('mouseup', onAxisPointerEnd);
+    window.addEventListener('touchmove', onTouchMoveWindow, { passive: true });
+    window.addEventListener('mousemove', onMouseMoveWindow, { passive: true });
+    window.addEventListener('touchend', endGesture, { passive: true });
+    window.addEventListener('touchcancel', endGesture, { passive: true });
+    window.addEventListener('mouseup', endGesture);
     mainHostEl.addEventListener('dblclick', onAxisDblClick);
     mainHostEl.addEventListener('wheel', onWheelCheck, { passive: true });
 
     const ro = new ResizeObserver(handleResize);
-    if (mainContainerRef.current) ro.observe(mainContainerRef.current);
-    if (sub1ContainerRef.current) ro.observe(sub1ContainerRef.current);
-    if (sub2ContainerRef.current) ro.observe(sub2ContainerRef.current);
+    ro.observe(mainHostEl);
     window.addEventListener('resize', handleResize);
 
     return () => {
@@ -2323,9 +2419,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       window.removeEventListener('resize', handleResize);
       mainHostEl.removeEventListener('touchstart', onTouchStartCapture, true);
       mainHostEl.removeEventListener('mousedown', onMouseDownCapture, true);
-      window.removeEventListener('touchend', onAxisPointerEnd);
-      window.removeEventListener('touchcancel', onAxisPointerEnd);
-      window.removeEventListener('mouseup', onAxisPointerEnd);
+      window.removeEventListener('touchmove', onTouchMoveWindow);
+      window.removeEventListener('mousemove', onMouseMoveWindow);
+      window.removeEventListener('touchend', endGesture);
+      window.removeEventListener('touchcancel', endGesture);
+      window.removeEventListener('mouseup', endGesture);
       mainHostEl.removeEventListener('dblclick', onAxisDblClick);
       mainHostEl.removeEventListener('wheel', onWheelCheck);
       try {
@@ -2336,13 +2434,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       geoPrimitiveRef.current = null;
       candleSeriesRef.current = null;
       mainSeriesRef.current = null;
-      sub1SeriesRef.current = null;
-      sub2SeriesRef.current = null;
       priceLinesRef.current = [];
       mainChartRef.current = null;
-      sub1ChartRef.current = null;
-      sub2ChartRef.current = null;
       lastFullRenderRef.current = '';
+      lastCandleDataKeyRef.current = '';
+      lastVolumeDataKeyRef.current = '';
       lastRenderedCandleTimeRef.current = -Infinity;
       lastRenderedFirstTimeRef.current = -Infinity;
       try {
@@ -2350,20 +2446,131 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       } catch {
         // ignore if already disposed
       }
+    };
+  }, [theme]);
+
+  // Effect 1B: Dedicated lifecycle for Sub-Panel 1 so changing indicators never recreates mainChart
+  useEffect(() => {
+    const sub1HostEl = sub1ContainerRef.current;
+    if (!sub1HostEl) return;
+
+    sub1ReadyRef.current = false;
+    lastFullRenderRef.current = '';
+    const { sub1H } = getChartHeights();
+    const sub1Chart = createChart(
+      sub1HostEl,
+      buildChartOptions(sub1H, !latestPropsRef.current.subPanel2, sub1HostEl.clientWidth || undefined, false)
+    );
+    sub1Chart.priceScale('right').applyOptions({
+      scaleMargins: { top: 0.08, bottom: 0.08 },
+    });
+    sub1ChartRef.current = sub1Chart;
+    sub1SeriesRef.current = createSubSeries(sub1Chart, subPanel1);
+
+    let isDisposed = false;
+
+    sub1Chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (isDisposed || !range || syncLockRef.current || !sub1ReadyRef.current) return;
+      if (Date.now() - lastRangeProgrammaticAtRef.current < 350) return;
+      syncTimeRangeFrom(sub1Chart, range);
+    });
+
+    sub1Chart.subscribeCrosshairMove((param) => {
+      if (isDisposed || syncLockRef.current || !sub1ReadyRef.current) return;
+      syncCrosshairFrom(sub1Chart, param.time);
+    });
+
+    const handleResize = () => {
+      if (isDisposed) return;
+      try {
+        if (sub1HostEl.clientWidth > 0) {
+          sub1Chart.applyOptions({ width: sub1HostEl.clientWidth });
+        }
+      } catch {
+        // Ignore if disposed
+      }
+    };
+    const ro = new ResizeObserver(handleResize);
+    ro.observe(sub1HostEl);
+
+    return () => {
+      isDisposed = true;
+      sub1ReadyRef.current = false;
+      ro.disconnect();
+      sub1SeriesRef.current = null;
+      sub1ChartRef.current = null;
       try {
         sub1Chart.remove();
       } catch {
-        // ignore if already disposed
-      }
-      try {
-        sub2Chart?.remove();
-      } catch {
-        // ignore if already disposed
+        // Ignore if already disposed
       }
     };
-  }, [theme, subPanel1, subPanel2]);
+  }, [theme, subPanel1]);
 
-  // Dynamically update chart width & height on mobile rotation / fullscreen / docked Katmanlar toggle without resetting zoom
+  // Effect 1C: Dedicated lifecycle for optional Sub-Panel 2
+  useEffect(() => {
+    const sub2HostEl = sub2ContainerRef.current;
+    if (!subPanel2 || !sub2HostEl) {
+      sub2ReadyRef.current = false;
+      sub2SeriesRef.current = null;
+      sub2ChartRef.current = null;
+      return;
+    }
+
+    sub2ReadyRef.current = false;
+    lastFullRenderRef.current = '';
+    const { sub2H } = getChartHeights();
+    const sub2Chart = createChart(
+      sub2HostEl,
+      buildChartOptions(sub2H, true, sub2HostEl.clientWidth || undefined, false)
+    );
+    sub2Chart.priceScale('right').applyOptions({
+      scaleMargins: { top: 0.08, bottom: 0.08 },
+    });
+    sub2ChartRef.current = sub2Chart;
+    sub2SeriesRef.current = createSubSeries(sub2Chart, subPanel2);
+
+    let isDisposed = false;
+
+    sub2Chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (isDisposed || !range || syncLockRef.current || !sub2ReadyRef.current) return;
+      if (Date.now() - lastRangeProgrammaticAtRef.current < 350) return;
+      syncTimeRangeFrom(sub2Chart, range);
+    });
+
+    sub2Chart.subscribeCrosshairMove((param) => {
+      if (isDisposed || syncLockRef.current || !sub2ReadyRef.current) return;
+      syncCrosshairFrom(sub2Chart, param.time);
+    });
+
+    const handleResize = () => {
+      if (isDisposed) return;
+      try {
+        if (sub2HostEl.clientWidth > 0) {
+          sub2Chart.applyOptions({ width: sub2HostEl.clientWidth });
+        }
+      } catch {
+        // Ignore if disposed
+      }
+    };
+    const ro = new ResizeObserver(handleResize);
+    ro.observe(sub2HostEl);
+
+    return () => {
+      isDisposed = true;
+      sub2ReadyRef.current = false;
+      ro.disconnect();
+      sub2SeriesRef.current = null;
+      sub2ChartRef.current = null;
+      try {
+        sub2Chart.remove();
+      } catch {
+        // Ignore if already disposed
+      }
+    };
+  }, [theme, subPanel2]);
+
+  // Dynamically update chart width, height & timeScale visibility without resetting zoom or destroying charts
   useEffect(() => {
     const applyChartSizes = () => {
       const { mainH, sub1H, sub2H } = getChartHeights();
@@ -2372,12 +2579,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           mainChartRef.current.applyOptions({
             width: mainContainerRef.current.clientWidth || viewport.width,
             height: mainH,
+            timeScale: { visible: !subPanel2 },
           });
         }
         if (sub1ChartRef.current && sub1ContainerRef.current) {
           sub1ChartRef.current.applyOptions({
             width: sub1ContainerRef.current.clientWidth || viewport.width,
             height: sub1H,
+            timeScale: { visible: !subPanel2 },
           });
         }
         if (sub2ChartRef.current && sub2ContainerRef.current) {
@@ -2419,7 +2628,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const sub1Set = sub1SeriesRef.current;
     const sub2Set = sub2SeriesRef.current;
 
-    if (!mainChart || !sub1Chart || !mainSeries || !sub1Set || safeCandles.length === 0 || !computedOverlays) {
+    if (!mainChart || !mainSeries || safeCandles.length === 0 || !computedOverlays) {
       return;
     }
 
@@ -2456,7 +2665,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       overlays.obFvg ? 1 : 0,
       overlays.markers ? 1 : 0,
     ].join('');
-    const renderStructKey = `${symbol}|${timeframe}|${theme}|${subPanel1}|${subPanel2 ?? ''}|${isCleanChart ? 1 : 0}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.isClosed ? 1 : 0}|${overlaySig}|${assessment?.timestamp ?? 0}|${alertsSig}`;
+    const indicatorSig = `${subPanel1}|${subPanel2 ?? ''}|${isCleanChart ? 1 : 0}|${overlaySig}`;
+    const renderStructKey = `${symbol}|${timeframe}|${theme}|${indicatorSig}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.isClosed ? 1 : 0}|${assessment?.timestamp ?? 0}|${alertsSig}`;
 
     // O(1) live intra-bar tick fast path: update ONLY the active candle + volume bar instead of resetting 1000+ bars & markers
     if (
@@ -2532,6 +2742,17 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       return out;
     };
 
+    const sanitizePriceLineData = (
+      items: Array<{ time: Time; value?: number }>
+    ): Array<{ time: Time; value?: number }> =>
+      sanitizeLineData(
+        items.map((item) =>
+          item.value !== undefined && Number.isFinite(item.value) && item.value > 0
+            ? item
+            : { time: item.time }
+        )
+      );
+
     const sanitizeHistData = (
       items: Array<{ time: Time; value: number; color?: string }>
     ): Array<{ time: Time; value: number; color?: string }> => {
@@ -2565,13 +2786,26 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         Number.isFinite(arr[i]) ? { time: c.time as Time, value: arr[i] } : { time: c.time as Time }
       );
 
+    const toPriceLineData = (arr: Float64Array) =>
+      safeCandles.map((c, i) =>
+        Number.isFinite(arr[i]) && arr[i] > 0 ? { time: c.time as Time, value: arr[i] } : { time: c.time as Time }
+      );
+
+    // Ensure overlay LineSeries NEVER distort candle Y-axis autoscaling
+    const overlayAutoScaleZero = () => null;
     const ensureLine = (
       key: keyof MainSeriesSet,
       opts: Parameters<IChartApi['addLineSeries']>[0]
     ): ISeriesApi<'Line'> => {
       const existing = mainSeries[key] as ISeriesApi<'Line'> | undefined;
-      if (existing) return existing;
-      const created = mainChart.addLineSeries(opts);
+      if (existing) {
+        existing.applyOptions({ visible: true, autoscaleInfoProvider: overlayAutoScaleZero });
+        return existing;
+      }
+      const created = mainChart.addLineSeries({
+        ...opts,
+        autoscaleInfoProvider: overlayAutoScaleZero,
+      });
       (mainSeries as unknown as Record<string, unknown>)[key as string] = created;
       return created;
     };
@@ -2582,57 +2816,66 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
 
     const showOv = !isCleanChart;
+    const useUtCandleColors = showOv && overlays.utBot && computedOverlays.ut.stop.length === n;
+    const candleDataKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.open ?? 0}|${lastC?.high ?? 0}|${lastC?.low ?? 0}|${lastC?.close ?? 0}|${useUtCandleColors ? 1 : 0}`;
+    const volumeDataKey = `${symbol}|${timeframe}|${showOv ? 1 : 0}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastC?.volume ?? 0}`;
 
     try {
-      mainSeries.candle.setData(
-        safeCandles.map((c, idx) => {
-          if (showOv && overlays.utBot && computedOverlays.ut.stop.length === n) {
-            const stopVal = computedOverlays.ut.stop[idx];
-            if (Number.isFinite(stopVal)) {
-              const isUtBull = c.close > stopVal;
-              return {
-                time: c.time as Time,
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-                color: isUtBull ? '#10b981' : '#f43f5e',
-                borderColor: isUtBull ? '#10b981' : '#f43f5e',
-                wickColor: isUtBull ? '#34d399' : '#fb7185',
-              };
+      if (lastCandleDataKeyRef.current !== candleDataKey) {
+        mainSeries.candle.setData(
+          safeCandles.map((c, idx) => {
+            if (useUtCandleColors) {
+              const stopVal = computedOverlays.ut.stop[idx];
+              if (Number.isFinite(stopVal)) {
+                const isUtBull = c.close > stopVal;
+                return {
+                  time: c.time as Time,
+                  open: c.open,
+                  high: c.high,
+                  low: c.low,
+                  close: c.close,
+                  color: isUtBull ? '#10b981' : '#f43f5e',
+                  borderColor: isUtBull ? '#10b981' : '#f43f5e',
+                  wickColor: isUtBull ? '#34d399' : '#fb7185',
+                };
+              }
             }
-          }
-          return {
-            time: c.time as Time,
-            open: c.open,
-            high: c.high,
-            low: c.low,
-            close: c.close,
-          };
-        })
-      );
+            return {
+              time: c.time as Time,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+            };
+          })
+        );
+        lastCandleDataKeyRef.current = candleDataKey;
+      }
 
       mainSeries.volume.applyOptions({ visible: showOv });
-      mainSeries.volume.setData(
-        showOv
-          ? sanitizeHistData(
-              safeCandles.map((c) => ({
-                time: c.time as Time,
-                value: Number.isFinite(c.volume) ? c.volume : 0,
-                color: c.close >= c.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
-              }))
-            )
-          : []
-      );
+      if (lastVolumeDataKeyRef.current !== volumeDataKey) {
+        mainSeries.volume.setData(
+          showOv
+            ? sanitizeHistData(
+                safeCandles.map((c) => ({
+                  time: c.time as Time,
+                  value: Number.isFinite(c.volume) ? c.volume : 0,
+                  color: c.close >= c.open ? 'rgba(16,185,129,0.13)' : 'rgba(148,163,184,0.13)',
+                }))
+              )
+            : []
+        );
+        lastVolumeDataKeyRef.current = volumeDataKey;
+      }
 
       if (showOv && overlays.nwEnvelope) {
         const u = ensureLine('nwUpper', { color: 'rgba(129, 140, 248, 0.32)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         const m = ensureLine('nwMid', { color: 'rgba(148, 163, 184, 0.18)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
         const l = ensureLine('nwLower', { color: 'rgba(45, 212, 191, 0.32)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         u.applyOptions({ visible: true }); m.applyOptions({ visible: true }); l.applyOptions({ visible: true });
-        u.setData(toLineData(computedOverlays.nw.upper));
-        m.setData(toLineData(computedOverlays.nw.mid));
-        l.setData(toLineData(computedOverlays.nw.lower));
+        u.setData(toPriceLineData(computedOverlays.nw.upper));
+        m.setData(toPriceLineData(computedOverlays.nw.mid));
+        l.setData(toPriceLineData(computedOverlays.nw.lower));
       } else {
         setLineVisible('nwUpper', false); setLineVisible('nwMid', false); setLineVisible('nwLower', false);
       }
@@ -2644,8 +2887,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           const nl = ensureLine('utNwLower', { color: 'rgba(244, 63, 94, 0.84)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
           nu.applyOptions({ visible: true, color: 'rgba(20, 184, 166, 0.84)', lineStyle: 2, lineWidth: 1 });
           nl.applyOptions({ visible: true, color: 'rgba(244, 63, 94, 0.84)', lineStyle: 2, lineWidth: 1 });
-          nu.setData(sanitizeLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwUpper }))));
-          nl.setData(sanitizeLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwLower }))));
+          nu.setData(sanitizePriceLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwUpper }))));
+          nl.setData(sanitizePriceLineData(utNwSeries.map((p) => ({ time: p.time as Time, value: p.nwLower }))));
         } else {
           setLineVisible('utNwUpper', false);
           setLineVisible('utNwLower', false);
@@ -2667,10 +2910,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const e50 = ensureLine('ema50', { color: 'rgba(168, 85, 247, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         const e200 = ensureLine('ema200', { color: 'rgba(99, 102, 241, 0.48)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         e9.applyOptions({ visible: true }); e21.applyOptions({ visible: true }); e50.applyOptions({ visible: true }); e200.applyOptions({ visible: true });
-        e9.setData(toLineData(computedOverlays.ema9));
-        e21.setData(toLineData(computedOverlays.ema21));
-        e50.setData(toLineData(computedOverlays.ema50));
-        e200.setData(toLineData(computedOverlays.ema200));
+        e9.setData(toPriceLineData(computedOverlays.ema9));
+        e21.setData(toPriceLineData(computedOverlays.ema21));
+        e50.setData(toPriceLineData(computedOverlays.ema50));
+        e200.setData(toPriceLineData(computedOverlays.ema200));
       } else {
         setLineVisible('ema9', false); setLineVisible('ema21', false); setLineVisible('ema50', false); setLineVisible('ema200', false);
       }
@@ -2680,7 +2923,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const sr = ensureLine('stBear', { color: 'rgba(245, 158, 11, 0.78)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         sb.applyOptions({ visible: true }); sr.applyOptions({ visible: true });
         sb.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.st.direction[i] === 1 && Number.isFinite(computedOverlays.st.line[i])
                 ? { time: c.time as Time, value: computedOverlays.st.line[i] }
@@ -2689,7 +2932,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           )
         );
         sr.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.st.direction[i] === -1 && Number.isFinite(computedOverlays.st.line[i])
                 ? { time: c.time as Time, value: computedOverlays.st.line[i] }
@@ -2706,7 +2949,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ur = ensureLine('utBear', { color: 'rgba(244, 63, 94, 0.72)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
         ub.applyOptions({ visible: true }); ur.applyOptions({ visible: true });
         ub.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.ut.direction[i] === 1 && Number.isFinite(computedOverlays.ut.stop[i])
                 ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
@@ -2715,7 +2958,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           )
         );
         ur.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.ut.direction[i] === -1 && Number.isFinite(computedOverlays.ut.stop[i])
                 ? { time: c.time as Time, value: computedOverlays.ut.stop[i] }
@@ -2732,9 +2975,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const hb = ensureLine('hullBull', { color: '#10b981', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
         const hr = ensureLine('hullBear', { color: '#f43f5e', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
         hs.applyOptions({ visible: true }); hb.applyOptions({ visible: true }); hr.applyOptions({ visible: true });
-        hs.setData(toLineData(computedOverlays.hull.shull));
+        hs.setData(toPriceLineData(computedOverlays.hull.shull));
         hb.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.hull.trend[i] === 1 && Number.isFinite(computedOverlays.hull.mhull[i])
                 ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
@@ -2743,7 +2986,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           )
         );
         hr.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             safeCandles.map((c, i) =>
               computedOverlays.hull.trend[i] === -1 && Number.isFinite(computedOverlays.hull.mhull[i])
                 ? { time: c.time as Time, value: computedOverlays.hull.mhull[i] }
@@ -2760,9 +3003,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const sUp = ensureLine('sslUp', { color: 'rgba(16, 185, 129, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         const sDn = ensureLine('sslDown', { color: 'rgba(244, 63, 94, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         sBase.applyOptions({ visible: true }); sUp.applyOptions({ visible: true }); sDn.applyOptions({ visible: true });
-        sBase.setData(toLineData(computedOverlays.ssl.baseline));
-        sUp.setData(toLineData(computedOverlays.ssl.sslUp));
-        sDn.setData(toLineData(computedOverlays.ssl.sslDown));
+        sBase.setData(toPriceLineData(computedOverlays.ssl.baseline));
+        sUp.setData(toPriceLineData(computedOverlays.ssl.sslUp));
+        sDn.setData(toPriceLineData(computedOverlays.ssl.sslDown));
       } else {
         setLineVisible('sslBaseline', false); setLineVisible('sslUp', false); setLineVisible('sslDown', false);
       }
@@ -2771,8 +3014,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ah = ensureLine('avwapHigh', { color: 'rgba(244, 63, 94, 0.72)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         const al = ensureLine('avwapLow', { color: 'rgba(16, 185, 129, 0.72)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         ah.applyOptions({ visible: true }); al.applyOptions({ visible: true });
-        ah.setData(toLineData(computedOverlays.avwap.avwapHigh));
-        al.setData(toLineData(computedOverlays.avwap.avwapLow));
+        ah.setData(toPriceLineData(computedOverlays.avwap.avwapHigh));
+        al.setData(toPriceLineData(computedOverlays.avwap.avwapLow));
       } else {
         setLineVisible('avwapHigh', false); setLineVisible('avwapLow', false);
       }
@@ -2783,10 +3026,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const kl = ensureLine('kcLower', { color: 'rgba(14, 165, 233, 0.42)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         const mg = ensureLine('mcGinley', { color: '#a855f7', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
         ku.applyOptions({ visible: true }); km.applyOptions({ visible: true }); kl.applyOptions({ visible: true }); mg.applyOptions({ visible: true });
-        ku.setData(toLineData(computedOverlays.kc.upper));
-        km.setData(toLineData(computedOverlays.kc.mid));
-        kl.setData(toLineData(computedOverlays.kc.lower));
-        mg.setData(toLineData(computedOverlays.mcGinley));
+        ku.setData(toPriceLineData(computedOverlays.kc.upper));
+        km.setData(toPriceLineData(computedOverlays.kc.mid));
+        kl.setData(toPriceLineData(computedOverlays.kc.lower));
+        mg.setData(toPriceLineData(computedOverlays.mcGinley));
       } else {
         setLineVisible('kcUpper', false); setLineVisible('kcMid', false); setLineVisible('kcLower', false); setLineVisible('mcGinley', false);
       }
@@ -2795,8 +3038,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const bu = ensureLine('bbUpper', { color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         const bl = ensureLine('bbLower', { color: 'rgba(99, 102, 241, 0.38)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         bu.applyOptions({ visible: true }); bl.applyOptions({ visible: true });
-        bu.setData(toLineData(computedOverlays.bb.upper));
-        bl.setData(toLineData(computedOverlays.bb.lower));
+        bu.setData(toPriceLineData(computedOverlays.bb.upper));
+        bl.setData(toPriceLineData(computedOverlays.bb.lower));
       } else {
         setLineVisible('bbUpper', false); setLineVisible('bbLower', false);
       }
@@ -2805,8 +3048,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ia = ensureLine('ichiA', { color: 'rgba(16, 185, 129, 0.28)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         const ib = ensureLine('ichiB', { color: 'rgba(244, 63, 94, 0.28)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         ia.applyOptions({ visible: true }); ib.applyOptions({ visible: true });
-        ia.setData(toLineData(computedOverlays.ichi.spanA));
-        ib.setData(toLineData(computedOverlays.ichi.spanB));
+        ia.setData(toPriceLineData(computedOverlays.ichi.spanA));
+        ib.setData(toPriceLineData(computedOverlays.ichi.spanB));
       } else {
         setLineVisible('ichiA', false); setLineVisible('ichiB', false);
       }
@@ -2815,7 +3058,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ik = ensureLine('ichiKijun', { color: 'rgba(56, 189, 248, 0.62)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         ik.applyOptions({ visible: true });
         ik.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             computedOverlays.nqSuite.ichimokuFusion?.series.map((p) => ({
               time: p.time as Time,
               value: p.kijun,
@@ -2829,7 +3072,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (showOv && overlays.vwap) {
         const vw = ensureLine('vwap', { color: 'rgba(234, 179, 8, 0.55)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
         vw.applyOptions({ visible: true });
-        vw.setData(toLineData(computedOverlays.vwap));
+        vw.setData(toPriceLineData(computedOverlays.vwap));
       } else {
         setLineVisible('vwap', false);
       }
@@ -2843,11 +3086,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const kl97 = ensureLine('nqKfLower97', { color: 'rgba(16, 185, 129, 0.42)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
         ku97.applyOptions({ visible: true }); ku90.applyOptions({ visible: true }); km.applyOptions({ visible: true }); kl90.applyOptions({ visible: true }); kl97.applyOptions({ visible: true });
         const kf = nqSuite.kernelFusion.series;
-        km.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.base }))));
-        ku90.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper90 }))));
-        kl90.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower90 }))));
-        ku97.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper97 }))));
-        kl97.setData(sanitizeLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower97 }))));
+        km.setData(sanitizePriceLineData(kf.map((p) => ({ time: p.time as Time, value: p.base }))));
+        ku90.setData(sanitizePriceLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper90 }))));
+        kl90.setData(sanitizePriceLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower90 }))));
+        ku97.setData(sanitizePriceLineData(kf.map((p) => ({ time: p.time as Time, value: p.upper97 }))));
+        kl97.setData(sanitizePriceLineData(kf.map((p) => ({ time: p.time as Time, value: p.lower97 }))));
       } else {
         setLineVisible('nqKfUpper97', false); setLineVisible('nqKfUpper90', false); setLineVisible('nqKfMid', false); setLineVisible('nqKfLower90', false); setLineVisible('nqKfLower97', false);
       }
@@ -2859,7 +3102,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         nub.applyOptions({ visible: true }); nur.applyOptions({ visible: true }); nuc.applyOptions({ visible: true });
         const utx = nqSuite.utFusionX.series;
         nub.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             utx.map((p) =>
               p.slowDir === 1 && Number.isFinite(p.slowStop)
                 ? { time: p.time as Time, value: p.slowStop }
@@ -2868,7 +3111,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           )
         );
         nur.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             utx.map((p) =>
               p.slowDir === -1 && Number.isFinite(p.slowStop)
                 ? { time: p.time as Time, value: p.slowStop }
@@ -2877,7 +3120,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           )
         );
         nuc.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             utx.map((p) => ({
               time: p.time as Time,
               value: p.slowDir === 1 ? p.chandelierLong : p.chandelierShort,
@@ -2894,9 +3137,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const nvLo = ensureLine('nqVtCorridorLo', { color: 'rgba(168, 85, 247, 0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         nvHi.applyOptions({ visible: true }); nvMid.applyOptions({ visible: true }); nvLo.applyOptions({ visible: true });
         const vt = nqSuite.vectorTrend.series;
-        nvMid.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackMid }))));
-        nvHi.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackTop }))));
-        nvLo.setData(sanitizeLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackBottom }))));
+        nvMid.setData(sanitizePriceLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackMid }))));
+        nvHi.setData(sanitizePriceLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackTop }))));
+        nvLo.setData(sanitizePriceLineData(vt.map((p) => ({ time: p.time as Time, value: p.pullbackBottom }))));
       } else {
         setLineVisible('nqVtCorridorHi', false); setLineVisible('nqVtAvwap', false); setLineVisible('nqVtCorridorLo', false);
       }
@@ -2905,7 +3148,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const nsa = ensureLine('nqStAvwap', { color: 'rgba(56, 189, 248, 0.78)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         nsa.applyOptions({ visible: true });
         nsa.setData(
-          sanitizeLineData(
+          sanitizePriceLineData(
             nqSuite.structureAtlas.series.map((p) =>
               p.avwap !== null && Number.isFinite(p.avwap)
                 ? { time: p.time as Time, value: p.avwap }
@@ -2923,9 +3166,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const ncl = ensureLine('nqCcDcLow', { color: 'rgba(245, 158, 11, 0.65)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
         nch.applyOptions({ visible: true }); ncm.applyOptions({ visible: true }); ncl.applyOptions({ visible: true });
         const cc = nqSuite.compressionCorridor.series;
-        nch.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianHigh }))));
-        ncm.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianMid }))));
-        ncl.setData(sanitizeLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianLow }))));
+        nch.setData(sanitizePriceLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianHigh }))));
+        ncm.setData(sanitizePriceLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianMid }))));
+        ncl.setData(sanitizePriceLineData(cc.map((p) => ({ time: p.time as Time, value: p.donchianLow }))));
       } else {
         setLineVisible('nqCcDcHigh', false); setLineVisible('nqCcDcMid', false); setLineVisible('nqCcDcLow', false);
       }
@@ -3336,7 +3579,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         }
       }
 
-      if (overlays.utBot) {
+      if (overlays.utBot && !overlays.utNadaraya) {
         const smartFilterUt = overlays.markers || overlays.nqUtFusionX || overlays.nqIchimokuFusion;
         for (let i = 1; i < safeCandles.length; i++) {
           const sig = computedOverlays.ut.signal[i];
@@ -3437,20 +3680,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (overlays.utNadaraya && computedOverlays.utNadarayaCombo?.signals.length) {
         computedOverlays.utNadarayaCombo.signals.forEach((sig) => {
           if (!safeCandles[sig.barIndex]?.isClosed) return;
-          const isBandWarning = (sig.kind === 'NW_TOUCH_LOW' || sig.kind === 'NW_TOUCH_HIGH') && sig.label === 'NW';
-          const isConfirmedNw = (sig.kind === 'NW_TOUCH_LOW' || sig.kind === 'NW_TOUCH_HIGH') && sig.label !== 'NW';
+          const isReversal =
+            sig.kind === 'DIP_BUY' ||
+            sig.kind === 'TOP_SELL' ||
+            sig.kind === 'NW_TOUCH_LOW' ||
+            sig.kind === 'NW_TOUCH_HIGH';
           const isCombo = sig.kind === 'COMBO_BUY' || sig.kind === 'COMBO_SELL';
           const isBull = sig.direction === 'AL';
           combinedMarkers.push({
             barIdx: sig.barIndex,
-            priority: isCombo ? 99 : isConfirmedNw ? 90 : isBandWarning ? 78 : 94,
+            priority: isCombo ? 99 : isReversal ? 92 : 95,
             polarity: isBull ? 'BULL' : 'BEAR',
             time: sig.time as Time,
             position: isBull ? 'belowBar' : 'aboveBar',
             color:
-              sig.kind === 'NW_TOUCH_LOW'
+              sig.kind === 'DIP_BUY' || sig.kind === 'NW_TOUCH_LOW'
                 ? '#14b8a6'
-                : sig.kind === 'NW_TOUCH_HIGH'
+                : sig.kind === 'TOP_SELL' || sig.kind === 'NW_TOUCH_HIGH'
                 ? '#f43f5e'
                 : sig.kind === 'COMBO_BUY'
                 ? '#059669'
@@ -3505,19 +3751,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       })[] = [];
       for (const cand of byPriority) {
         if (accepted.length >= maxMarkers) break;
-        const isSmallBandAlert = cand.text === 'NW' || cand.text === '';
         const conflicts = accepted.some((acc) => {
-          const accIsSmallBand = acc.text === 'NW' || acc.text === '';
           const dist = Math.abs(cand.barIdx - acc.barIdx);
-          if (isSmallBandAlert && accIsSmallBand) {
-            return acc.position === cand.position && dist < 3;
-          }
-          if (isSmallBandAlert || accIsSmallBand) {
-            return acc.position === cand.position && dist === 0;
-          }
-          const minGap = overlays.utNadaraya ? 2 : 5;
-          const sameSideGap = overlays.utNadaraya ? 4 : 10;
-          const oppGap = overlays.utNadaraya ? 2 : 6;
+          const minGap = overlays.utNadaraya ? 3 : 5;
+          const sameSideGap = overlays.utNadaraya ? 6 : 10;
+          const oppGap = overlays.utNadaraya ? 3 : 6;
           return (
             dist < minGap ||
             (acc.position === cand.position && dist < sameSideGap) ||
@@ -3885,7 +4123,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             }))
           )
         );
-        const bubSeries = assessment?.bub3?.series;
+        const bubSeries =
+          assessment?.bub3?.series && assessment.bub3.series.length === safeCandles.length
+            ? assessment.bub3.series
+            : computeBub3(safeCandles, computedOverlays.arr).series;
         if (bubSeries && bubSeries.length > 0) {
           (primary as ISeriesApi<'Line'>).setData(
             sanitizeLineData(
@@ -3920,7 +4161,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
 
       if (panelType === 'BUB3') {
-        const bubSeries = assessment?.bub3?.series;
+        const bubSeries =
+          assessment?.bub3?.series && assessment.bub3.series.length === safeCandles.length
+            ? assessment.bub3.series
+            : computeBub3(safeCandles, computedOverlays.arr).series;
         if (bubSeries && bubSeries.length > 0) {
           (aux1 as ISeriesApi<'Histogram'>)?.setData(
             sanitizeHistData(
@@ -4156,7 +4400,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           let lastBullIdx = -99;
           let lastBearIdx = -99;
           rm.forEach((p, idx) => {
-            if (!p.signal) return;
+            if (!p.signal || !safeCandles[idx]?.isClosed) return;
             const bull = p.signal === 'DİP ADAYI' || p.signal === 'GÜÇLÜ DİP';
             if (bull && idx - lastBullIdx < 7) return;
             if (!bull && idx - lastBearIdx < 7) return;
@@ -4200,7 +4444,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             )
           );
           const fpMarkers: SeriesMarker<Time>[] = fp
-            .filter((p) => p.flowSignal != null || p.absorptionTag !== null)
+            .filter((p, idx) => Boolean(safeCandles[idx]?.isClosed) && (p.flowSignal != null || p.absorptionTag !== null))
             .map((p) => {
               const sig =
                 p.flowSignal ??
@@ -4237,7 +4481,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           (aux2 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(mv.map((p) => ({ time: p.time as Time, value: p.lowerBand * 100 }))));
           (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(mv.map((p) => ({ time: p.time as Time, value: p.m * 100 }))));
           const mvMarkers: SeriesMarker<Time>[] = mv
-            .filter((p) => p.actionTag != null || p.signal !== null)
+            .filter((p, idx) => Boolean(safeCandles[idx]?.isClosed) && (p.actionTag != null || p.signal !== null))
             .map((p) => {
               const tag = p.actionTag ?? (p.signal === 'BULL_TURN' ? 'DİP AL' : 'TEPE SAT');
               const isBull = tag === 'DİP AL' || tag === 'AL';
@@ -4300,12 +4544,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               }))
             )
           );
+          const hasPremPoint = pr.some((p) => p.premiumPct !== null && Number.isFinite(p.premiumPct));
+          const hasFundPoint = pr.some((p) => p.fundingBps !== null && Number.isFinite(p.fundingBps));
           (aux1 as ISeriesApi<'Line'>)?.setData(
             sanitizeLineData(
               pr.map((p) =>
                 p.premiumPct !== null && Number.isFinite(p.premiumPct)
                   ? { time: p.time as Time, value: p.premiumPct * 100 }
-                  : { time: p.time as Time }
+                  : hasPremPoint
+                  ? { time: p.time as Time }
+                  : { time: p.time as Time, value: 0 }
               )
             )
           );
@@ -4314,7 +4562,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               pr.map((p) =>
                 p.fundingBps !== null && Number.isFinite(p.fundingBps)
                   ? { time: p.time as Time, value: p.fundingBps }
-                  : { time: p.time as Time }
+                  : hasFundPoint
+                  ? { time: p.time as Time }
+                  : { time: p.time as Time, value: 0 }
               )
             )
           );
@@ -4375,7 +4625,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             sanitizeLineData(ic.map((p) => ({ time: p.time as Time, value: p.composite * 100 })))
           );
           const icMarkers: SeriesMarker<Time>[] = ic
-            .filter((p) => p.signal != null)
+            .filter((p, idx) => Boolean(safeCandles[idx]?.isClosed) && p.signal != null)
             .map((p) => {
               const sig = p.signal!;
               const isBull = sig === 'PATLAMA AL' || sig === 'DİP AL';
@@ -4469,34 +4719,144 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       );
     };
 
-    updateSubSeries(sub1Set);
+    if (sub1Chart && sub1Set) {
+      updateSubSeries(sub1Set);
+    }
     if (sub2Chart && sub2Set) {
       updateSubSeries(sub2Set);
     }
 
-    // Apply initial ~120-bar viewport on symbol/timeframe change or initial mount without hijacking active scroll on live WS ticks
+    const totalBars = safeCandles.length;
     const nextViewportKey = `${symbol}:${timeframe}`;
-    if (viewportKeyRef.current !== nextViewportKey || !initialRangeAppliedRef.current) {
+    const prevMeta = prevCandlesMetaRef.current;
+    const viewportChanged = viewportKeyRef.current !== nextViewportKey || !initialRangeAppliedRef.current;
+    const indicatorChanged = prevIndicatorSigRef.current !== indicatorSig;
+    const prependedHistory =
+      !viewportChanged &&
+      prevMeta !== null &&
+      prevMeta.viewportKey === nextViewportKey &&
+      safeCandles[0]?.time < prevMeta.firstTime;
+
+    const applyRangeToAllCharts = (targetRange: LogicalRange | null, useFitContent: boolean) => {
+      syncLockRef.current = true;
+      lastRangeProgrammaticAtRef.current = Date.now();
+      try {
+        if (useFitContent || !targetRange) {
+          mainChart.timeScale().fitContent();
+          sub1Chart?.timeScale().fitContent();
+          sub2Chart?.timeScale().fitContent();
+        } else {
+          mainChart.timeScale().setVisibleLogicalRange(targetRange);
+          sub1Chart?.timeScale().setVisibleLogicalRange(targetRange);
+          sub2Chart?.timeScale().setVisibleLogicalRange(targetRange);
+        }
+      } catch {
+        // Ignore transient range errors during rapid mount/unmount
+      } finally {
+        syncLockRef.current = false;
+      }
+      requestAnimationFrame(() => {
+        lastRangeProgrammaticAtRef.current = Date.now();
+        if (sub1Chart && sub1ChartRef.current === sub1Chart) {
+          if (targetRange && !useFitContent) {
+            try {
+              sub1Chart.timeScale().setVisibleLogicalRange(targetRange);
+            } catch {
+              // ignore
+            }
+          }
+          sub1ReadyRef.current = true;
+        }
+        if (sub2Chart && sub2ChartRef.current === sub2Chart) {
+          if (targetRange && !useFitContent) {
+            try {
+              sub2Chart.timeScale().setVisibleLogicalRange(targetRange);
+            } catch {
+              // ignore
+            }
+          }
+          sub2ReadyRef.current = true;
+        }
+      });
+    };
+
+    if (viewportChanged) {
       viewportKeyRef.current = nextViewportKey;
       initialRangeAppliedRef.current = true;
-      const totalBars = safeCandles.length;
+      userScrolledHistoryRef.current = false;
+      setIsScrolledBack(false);
+      manualYZoomRef.current = false;
+      setIsYZoomed(false);
+      try {
+        mainChart.priceScale('right').applyOptions({ autoScale: true });
+      } catch {
+        // ignore
+      }
       if (totalBars > 120) {
-        const range = { from: totalBars - 120, to: totalBars + 4 } as unknown as LogicalRange;
-        mainChart.timeScale().setVisibleLogicalRange(range);
-        sub1Chart.timeScale().setVisibleLogicalRange(range);
-        sub2Chart?.timeScale().setVisibleLogicalRange(range);
+        const range = { from: totalBars - 120, to: totalBars + 6 } as unknown as LogicalRange;
+        applyRangeToAllCharts(range, false);
       } else {
-        mainChart.timeScale().fitContent();
-        sub1Chart.timeScale().fitContent();
-        sub2Chart?.timeScale().fitContent();
+        applyRangeToAllCharts(null, true);
+      }
+    } else if (prependedHistory && prevMeta) {
+      const idxOfOldFirst = safeCandles.findIndex((c) => c.time === prevMeta.firstTime);
+      const addedBars = idxOfOldFirst > 0 ? idxOfOldFirst : Math.max(0, totalBars - prevMeta.count);
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      if (addedBars > 0 && curRange) {
+        const shiftedRange = {
+          from: curRange.from + addedBars,
+          to: curRange.to + addedBars,
+        } as unknown as LogicalRange;
+        applyRangeToAllCharts(shiftedRange, false);
+      }
+    } else if (indicatorChanged) {
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      if (!userScrolledHistoryRef.current) {
+        const curSpan = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 120;
+        if (totalBars > curSpan) {
+          const snapped = { from: totalBars - curSpan, to: totalBars + 6 } as unknown as LogicalRange;
+          applyRangeToAllCharts(snapped, false);
+        } else {
+          applyRangeToAllCharts(null, true);
+        }
+      } else if (curRange) {
+        applyRangeToAllCharts(curRange, false);
+      }
+    } else {
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      if (curRange && ((sub1Chart && !sub1ReadyRef.current) || (sub2Chart && !sub2ReadyRef.current))) {
+        syncLockRef.current = true;
+        lastRangeProgrammaticAtRef.current = Date.now();
+        try {
+          if (sub1Chart && !sub1ReadyRef.current) sub1Chart.timeScale().setVisibleLogicalRange(curRange);
+          if (sub2Chart && !sub2ReadyRef.current) sub2Chart.timeScale().setVisibleLogicalRange(curRange);
+        } catch {
+          // ignore
+        } finally {
+          syncLockRef.current = false;
+        }
+        requestAnimationFrame(() => {
+          if (sub1Chart && sub1ChartRef.current === sub1Chart) sub1ReadyRef.current = true;
+          if (sub2Chart && sub2ChartRef.current === sub2Chart) sub2ReadyRef.current = true;
+        });
       }
     }
+
+    prevIndicatorSigRef.current = indicatorSig;
+    prevCandlesMetaRef.current = {
+      viewportKey: nextViewportKey,
+      count: totalBars,
+      firstTime: safeCandles[0]?.time ?? 0,
+      lastTime: lastC?.time ?? 0,
+    };
 
     lastFullRenderRef.current = renderStructKey;
     lastRenderedCandleTimeRef.current = lastC?.time ?? -Infinity;
     lastRenderedFirstTimeRef.current = safeCandles[0]?.time ?? -Infinity;
     } catch (err) {
       lastFullRenderRef.current = '';
+      lastCandleDataKeyRef.current = '';
+      lastVolumeDataKeyRef.current = '';
       lastRenderedCandleTimeRef.current = -Infinity;
       lastRenderedFirstTimeRef.current = -Infinity;
       console.warn('[ChartWorkspace] chart sync recovery:', err);
@@ -4637,20 +4997,38 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         };
       case 'MARKET_REGIME': {
         const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        const chopText = lastMr
+          ? lastMr.chop > 61.8
+            ? 'Yatay'
+            : lastMr.chop <= 38.2 && lastMr.adx >= 25
+            ? 'Güçlü Trend'
+            : lastMr.chop <= 50 && lastMr.adx >= 25
+            ? 'Trend'
+            : lastMr.adx >= 25
+            ? 'Yorulan Trend'
+            : 'Karışık'
+          : '';
         return {
           label: optLabel,
           summary: lastMr
-            ? `ADX ${lastMr.adx.toFixed(1)} · DI+ ${lastMr.diPlus.toFixed(1)} · CHOP ${lastMr.chop.toFixed(1)}`
+            ? `ADX ${lastMr.adx.toFixed(1)} · ${lastMr.diMinus > lastMr.diPlus + 2 ? 'DI- > DI+ (SAT)' : lastMr.diPlus > lastMr.diMinus + 2 ? 'DI+ > DI- (AL)' : 'DI Dengeli'} · CHOP ${lastMr.chop.toFixed(1)} (${chopText})`
             : '',
         };
       }
       case 'NQ_REVERSAL_MATRIX': {
         const rm = computedOverlays.nqSuite.reversalMatrix;
+        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
         const biasHint =
-          rm.currentBottomScore >= 65
+          rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
             ? 'DİP BÖLGESİ (AL FIRSATI)'
-            : rm.currentTopScore >= 65
+            : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
             ? 'TEPE BÖLGESİ (SAT RİSKİ)'
+            : adxBear
+            ? 'SATIŞ BASKISI (SAT)'
+            : adxBull
+            ? 'YÜKSELİŞ TRENDİ (AL)'
             : 'NÖTR';
         return {
           label: optLabel,
@@ -4660,14 +5038,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       case 'NQ_FLOW_PULSE': {
         const fp = computedOverlays.nqSuite.flowPulse;
         const fs = fp.currentFlowScore ?? 0;
-        const flowHint =
-          fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 3
-            ? fp.lastFlowSignal.type
-            : fs >= 25
-            ? 'ALICI BASKIN (AL)'
-            : fs <= -25
-            ? 'SATICI BASKIN (SAT)'
-            : 'DENGELİ';
+        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+        const validSig =
+          fp.lastFlowSignal &&
+          fp.lastFlowSignal.barsAgo <= 3 &&
+          !(fp.lastFlowSignal.type.includes('AL') && adxBear) &&
+          !(fp.lastFlowSignal.type.includes('SAT') && adxBull);
+        const flowHint = validSig
+          ? fp.lastFlowSignal!.type
+          : fs >= 25
+          ? 'ALICI BASKIN (AL)'
+          : fs <= -25
+          ? 'SATICI BASKIN (SAT)'
+          : 'DENGELİ';
         return {
           label: optLabel,
           summary: `${flowHint} · Akış ${fs >= 0 ? '+' : ''}${fs} · RVOL ${fp.currentRvol.toFixed(2)}×`,
@@ -4676,16 +5061,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       case 'NQ_MOMENTUM_VECTOR': {
         const mv = computedOverlays.nqSuite.momentumVector;
         const mPct = mv.currentM * 100;
-        const mvHint =
-          mPct <= -45
-            ? 'DİP BÖLGESİ (AL HAZIRLIĞI)'
-            : mPct >= 45
-            ? 'TEPE BÖLGESİ (SAT RİSKİ)'
-            : mPct > 12
-            ? 'YUKARI MOMENTUM (AL)'
-            : mPct < -12
-            ? 'AŞAĞI MOMENTUM (SAT)'
-            : 'NÖTR';
+        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+        const dipReady = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
+        const topReady = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
+        const mvHint = dipReady
+          ? 'DİP DÖNÜŞÜ (AL)'
+          : topReady
+          ? 'TEPE DÖNÜŞÜ (SAT)'
+          : mPct > 12 && (!adxBear || mv.currentVelocity > 0.05)
+          ? 'YUKARI MOMENTUM (AL)'
+          : mPct < -12
+          ? 'AŞAĞI MOMENTUM (SAT)'
+          : 'NÖTR';
         return {
           label: optLabel,
           summary: `${mvHint} · Güç ${mPct >= 0 ? '+' : ''}${mPct.toFixed(0)}`,
@@ -4708,13 +5097,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       case 'NQ_IMPULSE_COMPRESSION': {
         const ic = computedOverlays.nqSuite.impulseCompression;
         const score = Math.round(ic.currentComposite * 100);
+        const lastIc = ic.series[ic.series.length - 1];
+        const acc = lastIc?.acc ?? 0;
+        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+        const dipReady = score <= -65 && acc > 0.3 && !adxBear;
+        const topReady = score >= 65 && acc < -0.3 && !adxBull;
         const icHint =
           ic.currentPhase === 'SIKIŞMA'
             ? 'SIKIŞMA (KIRILIM BEKLE)'
-            : score >= 65
-            ? 'TEPE İVMESİ (KÂR AL / DİKKAT)'
-            : score <= -65
-            ? 'DİP İVMESİ (DÖNÜŞ ARA)'
+            : topReady
+            ? 'TEPE İVMESİ (SAT)'
+            : dipReady
+            ? 'DİP İVMESİ (AL)'
             : score >= 25
             ? 'YUKARI PATLAMA (AL)'
             : score <= -25
@@ -5498,6 +5894,291 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     );
   };
 
+  const renderIndicatorPanelDrawer = (isFullscreen: boolean) => {
+    const isSideDock = viewport.width >= 768 || isLandscapeMobile;
+    const MOMENTUM_KEYS: SubPanelType[] = [
+      'COMPOSITE_REVERSAL',
+      'NQ_REVERSAL_MATRIX',
+      'NQ_MOMENTUM_VECTOR',
+      'NQ_DIVERGENCE_GRAPH',
+      'NQ_IMPULSE_COMPRESSION',
+      'QQE_MOD',
+      'STC',
+      'TDI_PRO',
+      'QUANTUM_TREND',
+      'EARLY_PULSE',
+    ];
+    const FLOW_KEYS: SubPanelType[] = [
+      'NQ_FLOW_PULSE',
+      'NQ_PRESSURE_RADAR',
+      'NQ_PROBABILITY_COMPASS',
+      'SMART_FLOW',
+      'MARKET_REGIME',
+      'NEXUS_POWER',
+      'BUB3',
+    ];
+    const CLASSIC_KEYS: SubPanelType[] = [
+      'RSI',
+      'STOCHRSI',
+      'MACD',
+      'OBV_CVD',
+      'WAVETREND',
+      'SQUEEZE',
+      'VOLUME',
+    ];
+
+    const q = indicatorSearch.trim().toLowerCase();
+    const filteredPanels = sortedSubPanelOptions.filter((opt) => {
+      if (q && !opt.label.toLowerCase().includes(q) && !opt.key.toLowerCase().includes(q)) return false;
+      if (indicatorCatFilter === 'TOP') return opt.rank <= 6;
+      if (indicatorCatFilter === 'MOMENTUM') return MOMENTUM_KEYS.includes(opt.key);
+      if (indicatorCatFilter === 'FLOW') return FLOW_KEYS.includes(opt.key);
+      if (indicatorCatFilter === 'CLASSIC') return CLASSIC_KEYS.includes(opt.key);
+      return true;
+    });
+
+    const handleAssignIndicatorPanel = (panelKey: SubPanelType) => {
+      setSubPanelsHiddenByClean(false);
+      if (indicatorSlotTarget === 2) {
+        onChangeSubPanel2(panelKey);
+      } else {
+        onChangeSubPanel1(panelKey);
+      }
+    };
+
+    const panelBody = (
+      <>
+        {/* Panel Visibility & Dual-Stack Controls */}
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSubPanelsHiddenByClean((v) => !v)}
+            className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              !subPanelsHiddenByClean
+                ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b101b] text-slate-600 dark:text-slate-300 hover:border-sky-500'
+            }`}
+          >
+            {subPanelsHiddenByClean ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>{subPanelsHiddenByClean ? 'Panelleri Göster' : 'Panelleri Gizle'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (subPanel2) {
+                onChangeSubPanel2(null);
+                setIndicatorSlotTarget(1);
+              } else {
+                setSubPanelsHiddenByClean(false);
+                const nextBest =
+                  sortedSubPanelOptions.find((o) => o.key !== subPanel1)?.key ?? 'QQE_MOD';
+                onChangeSubPanel2(nextBest);
+                setIndicatorSlotTarget(2);
+              }
+            }}
+            className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              subPanel2
+                ? 'border-rose-500/45 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/15'
+                : 'border-emerald-500/45 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-500/20'
+            }`}
+          >
+            {subPanel2 ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+            <span>{subPanel2 ? '2. Paneli Kapat' : '2. Panel Ekle'}</span>
+          </button>
+        </div>
+
+        {/* Active Slot Assignment Selector */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400">
+            Atanacak Alt Panel Slotu
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80">
+            <button
+              type="button"
+              onClick={() => setIndicatorSlotTarget(1)}
+              className={`min-h-[34px] px-2 py-1 rounded-lg text-[10.5px] font-semibold text-left truncate cursor-pointer transition-colors ${
+                indicatorSlotTarget === 1
+                  ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <span className="font-mono text-[9.5px] text-sky-500 mr-1">P1</span>
+              {SUB_PANEL_OPTIONS.find((o) => o.key === subPanel1)?.label.split('·')[0].trim() ?? subPanel1}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIndicatorSlotTarget(2)}
+              className={`min-h-[34px] px-2 py-1 rounded-lg text-[10.5px] font-semibold text-left truncate cursor-pointer transition-colors ${
+                indicatorSlotTarget === 2
+                  ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <span className="font-mono text-[9.5px] text-emerald-500 mr-1">P2</span>
+              {subPanel2
+                ? SUB_PANEL_OPTIONS.find((o) => o.key === subPanel2)?.label.split('·')[0].trim() ?? subPanel2
+                : 'Boş (Ekle)'}
+            </button>
+          </div>
+        </div>
+
+        {/* Search Input */}
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={indicatorSearch}
+            onChange={(e) => setIndicatorSearch(e.target.value)}
+            placeholder="24 indikatör içinde ara (RSI, MACD, TDI...)"
+            className="w-full min-h-[36px] pl-8 pr-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b101b] text-xs focus:outline-none focus:border-sky-500"
+          />
+        </div>
+
+        {/* Category Filter Tabs */}
+        <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80">
+          {(
+            [
+              { id: 'ALL', label: 'Tümü' },
+              { id: 'TOP', label: `${timeframe} ★` },
+              { id: 'MOMENTUM', label: 'Dönüş' },
+              { id: 'FLOW', label: 'Akış' },
+              { id: 'CLASSIC', label: 'Klasik' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setIndicatorCatFilter(tab.id)}
+              className={`min-h-[32px] sm:min-h-[28px] rounded-lg text-[10.5px] font-semibold cursor-pointer transition-colors ${
+                indicatorCatFilter === tab.id
+                  ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* All 24 Indicator Panels List */}
+        <div className="space-y-1.5">
+          {filteredPanels.map((opt) => {
+            const isP1 = subPanel1 === opt.key;
+            const isP2 = subPanel2 === opt.key;
+            const isSelectedForTarget =
+              (indicatorSlotTarget === 1 && isP1) || (indicatorSlotTarget === 2 && isP2);
+            const accTone =
+              opt.accuracyPct >= 75
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : opt.accuracyPct >= 62
+                ? 'text-sky-600 dark:text-sky-400'
+                : 'text-amber-600 dark:text-amber-400';
+
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => handleAssignIndicatorPanel(opt.key)}
+                className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left cursor-pointer transition-colors min-h-[42px] ${
+                  isSelectedForTarget
+                    ? 'border-sky-500 bg-sky-500/12 dark:bg-sky-500/15'
+                    : isP1 || isP2
+                    ? 'border-emerald-500/40 bg-emerald-500/6 dark:bg-emerald-500/10'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] hover:border-sky-500/50'
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs sm:text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                    <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                      #{opt.rank}
+                    </span>
+                    <span className="truncate">{opt.label}</span>
+                  </div>
+                  {(isP1 || isP2) && (
+                    <div className="text-[10px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                      {isP1 && isP2 ? 'Panel 1 & Panel 2 Aktif' : isP1 ? 'Panel 1 Aktif' : 'Panel 2 Aktif'}
+                    </div>
+                  )}
+                </div>
+                <span className={`font-mono text-[11px] font-extrabold tabular-nums shrink-0 ${accTone}`}>
+                  %{opt.accuracyPct}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </>
+    );
+
+    if (!isSideDock) {
+      return (
+        <div
+          className="fixed inset-0 z-[95] flex flex-col justify-end bg-black/55 backdrop-blur-xs"
+          onClick={() => setIndicatorDrawerOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="İndikatör Panelleri"
+        >
+          <div
+            ref={indicatorDrawerRef}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-h-[84dvh] flex flex-col rounded-t-2xl border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0e1525] shadow-2xl pb-safe"
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-600 mx-auto mt-2.5 mb-1 shrink-0" />
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Rows2 className="w-4 h-4 text-sky-500 shrink-0" />
+                <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                  İndikatör Panelleri (24)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIndicatorDrawerOpen(false)}
+                aria-label="İndikatör paneli penceresini kapat"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 space-y-3">
+              {panelBody}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <aside
+        ref={indicatorDrawerRef}
+        aria-label="İndikatör Panelleri Yönetimi"
+        className={`w-80 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-[#0e1525] overflow-y-auto overscroll-contain p-3 space-y-3 ${
+          isFullscreen ? 'max-h-[calc(100dvh-96px)]' : 'max-h-[480px]'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <Rows2 className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+              İndikatör Panelleri (24)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIndicatorDrawerOpen(false)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 cursor-pointer shrink-0"
+          >
+            <span>Tamam</span>
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+        {panelBody}
+      </aside>
+    );
+  };
+
   return (
     <section
       ref={workspaceRef}
@@ -5710,10 +6391,32 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               <span className="hidden sm:inline">Kaydet</span>
             </button>
 
+            <div ref={fsIndicatorBoxRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setOverlayMenuOpen(false);
+                  setIndicatorDrawerOpen((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                  indicatorDrawerOpen
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+                title="24 Alt İndikatör Panelini Aç/Kapat ve Yönet"
+              >
+                <Rows2 className="w-3.5 h-3.5" />
+                <span>İndikatör</span>
+              </button>
+            </div>
+
             <div ref={fsOverlayBoxRef} className="relative">
               <button
                 type="button"
-                onClick={() => setOverlayMenuOpen((v) => !v)}
+                onClick={() => {
+                  setIndicatorDrawerOpen(false);
+                  setOverlayMenuOpen((v) => !v);
+                }}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
                   overlayMenuOpen
                     ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
@@ -6180,21 +6883,48 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 min-w-0 w-full sm:w-auto">
             {!isFullscreenLayout && (
-              <div ref={overlayBoxRef} className="relative shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOverlayMenuOpen((v) => !v)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10.5px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                    overlayMenuOpen
-                      ? 'border-sky-500 bg-sky-600 text-white'
-                      : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1626] text-slate-700 dark:text-slate-200 hover:border-sky-500'
-                  }`}
-                  title="Grafik Katmanlarını Aç/Kapat"
-                >
-                  <Layers className="w-3 h-3" />
-                  <span>Katmanlar ({activeLayerCount})</span>
-                </button>
-              </div>
+              <>
+                <div ref={overlayBoxRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIndicatorDrawerOpen(false);
+                      setOverlayMenuOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10.5px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                      overlayMenuOpen
+                        ? 'border-sky-500 bg-sky-600 text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1626] text-slate-700 dark:text-slate-200 hover:border-sky-500'
+                    }`}
+                    title="Grafik Katmanlarını Aç/Kapat"
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>Katmanlar ({activeLayerCount})</span>
+                  </button>
+                </div>
+                <div ref={indicatorBoxRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverlayMenuOpen(false);
+                      setIndicatorDrawerOpen((v) => !v);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10.5px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                      indicatorDrawerOpen
+                        ? 'border-sky-500 bg-sky-600 text-white'
+                        : subPanelsHiddenByClean
+                        ? 'border-amber-500/50 bg-amber-500/10 text-amber-600 dark:text-amber-300 hover:border-sky-500'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0f1626] text-slate-700 dark:text-slate-200 hover:border-sky-500'
+                    }`}
+                    title="24 Alt İndikatör Panelini Aç/Kapat ve Çift Panel Yönet"
+                  >
+                    <Rows2 className="w-3 h-3" />
+                    <span>
+                      İndikatör {subPanelsHiddenByClean ? '(Gizli)' : subPanel2 ? '(2)' : '(1)'}
+                    </span>
+                  </button>
+                </div>
+              </>
             )}
             <button
               type="button"
@@ -6358,8 +7088,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           onTouchCancelCapture={cancelLongPressTimer}
           className="relative w-full overflow-hidden rounded-b-none sm:rounded-b-xl"
         >
-          <div ref={mainContainerRef} className="w-full" />
-          {/* Right Price-Axis Interactive Zoom Hint & One-Tap Oto Reset */}
+          <div ref={mainContainerRef} className="w-full touch-none" />
+          {/* Right Price-Axis Interactive Zoom Hint & One-Tap Oto / Live-Edge Reset */}
           {!captureMode && (
           <div className="pointer-events-none absolute top-2 right-[70px] z-20 flex items-center gap-1.5">
             {symbolActiveAlerts.length > 0 && (
@@ -6371,11 +7101,45 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 <span>{symbolActiveAlerts.length}</span>
               </span>
             )}
+            {isScrolledBack && (
+              <button
+                type="button"
+                onClick={() => {
+                  const totalBars = safeCandles.length;
+                  if (totalBars === 0 || !mainChartRef.current) return;
+                  const curRange = mainChartRef.current.timeScale().getVisibleLogicalRange();
+                  const span = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 120;
+                  const targetRange = { from: Math.max(0, totalBars - span), to: totalBars + 6 } as unknown as LogicalRange;
+                  syncLockRef.current = true;
+                  lastRangeProgrammaticAtRef.current = Date.now();
+                  try {
+                    if (totalBars > span) {
+                      mainChartRef.current.timeScale().setVisibleLogicalRange(targetRange);
+                      sub1ChartRef.current?.timeScale().setVisibleLogicalRange(targetRange);
+                      sub2ChartRef.current?.timeScale().setVisibleLogicalRange(targetRange);
+                    } else {
+                      mainChartRef.current.timeScale().fitContent();
+                      sub1ChartRef.current?.timeScale().fitContent();
+                      sub2ChartRef.current?.timeScale().fitContent();
+                    }
+                  } finally {
+                    syncLockRef.current = false;
+                  }
+                  userScrolledHistoryRef.current = false;
+                  setIsScrolledBack(false);
+                }}
+                className="pointer-events-auto px-2 h-7 rounded-md bg-emerald-600/90 hover:bg-emerald-500 text-white font-mono text-[10px] font-bold shadow-sm cursor-pointer"
+                title="En güncel son muma git"
+              >
+                Son Mum →
+              </button>
+            )}
             {isYZoomed && (
               <button
                 type="button"
                 onClick={() => {
                   mainChartRef.current?.priceScale('right').applyOptions({ autoScale: true });
+                  manualYZoomRef.current = false;
                   setIsYZoomed(false);
                 }}
                 className="pointer-events-auto px-2 h-7 rounded-md bg-sky-600/90 hover:bg-sky-500 text-white font-mono text-[10px] font-bold shadow-sm cursor-pointer"
@@ -6818,8 +7582,37 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         })()}
         </div>
         {overlayMenuOpen && !captureMode && renderKatmanlarPanel(isFullscreenLayout)}
+        {indicatorDrawerOpen && !captureMode && renderIndicatorPanelDrawer(isFullscreenLayout)}
         </div>
       </div>
+
+      {subPanelsHiddenByClean && !captureMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b] px-3 py-2 text-[11px]">
+          <span className="font-mono text-slate-500 dark:text-slate-400">
+            İndikatör alt panelleri gizli (Temiz görünüm aktif)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSubPanelsHiddenByClean(false)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <Rows2 className="w-3 h-3" />
+              <span>İndikatör Panelini Geri Getir</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSubPanelsHiddenByClean(false);
+                setIndicatorDrawerOpen(true);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500 font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <span>24 Panel Seç</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Synchronized Sub-Panel 1 (Hidden when TEMİZLE active to leave pure candlestick + volume) */}
       <div
@@ -6912,15 +7705,41 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   )}
                 </span>
               )}
-              {!subPanel2 && isProView && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOverlayMenuOpen(false);
+                  setIndicatorDrawerOpen(true);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 font-semibold whitespace-nowrap cursor-pointer"
+                title="Tüm 24 indikatör panelini aç ve sırala"
+              >
+                <Rows2 className="w-3 h-3" />
+                <span className="hidden sm:inline">24 Panel</span>
+              </button>
+              {!subPanel2 && (
                 <button
                   type="button"
-                  onClick={() => onChangeSubPanel2('QQE_MOD')}
+                  onClick={() => {
+                    const nextBest =
+                      sortedSubPanelOptions.find((o) => o.key !== subPanel1)?.key ?? 'QQE_MOD';
+                    onChangeSubPanel2(nextBest);
+                  }}
                   className="inline-flex items-center gap-1 text-sky-500 hover:text-sky-400 font-semibold whitespace-nowrap cursor-pointer"
+                  title="Altına 2. indikatör paneli ekle"
                 >
-                  <Plus className="w-3 h-3" /> Panel Ekle (Pro)
+                  <Plus className="w-3 h-3" /> Panel Ekle
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setSubPanelsHiddenByClean(true)}
+                className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                title="İndikatör panelini gizle"
+                aria-label="İndikatör panelini gizle"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 
@@ -7170,6 +7989,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             )}
             {subPanel1 === 'MARKET_REGIME' && computedOverlays && computedOverlays.marketRegimeSub.length > 0 && (() => {
               const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+              const chopLabel =
+                lastMr.chop > 61.8
+                  ? 'Yatay / Sıkışma'
+                  : lastMr.chop <= 38.2 && lastMr.adx >= 25
+                  ? 'Güçlü Trend'
+                  : lastMr.chop <= 50 && lastMr.adx >= 25
+                  ? 'Trend'
+                  : lastMr.adx >= 25
+                  ? 'Yorulan Trend'
+                  : 'Karışık';
               return (
                 <>
                   <span className="font-bold text-slate-600 dark:text-slate-300">
@@ -7180,18 +8009,25 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                     <span className="text-rose-500">DI- {lastMr.diMinus.toFixed(1)}</span>
                   </span>
                   <span className={lastMr.chop > 61.8 ? 'text-amber-500 font-bold' : 'text-slate-500 dark:text-slate-400'}>
-                    CHOP {lastMr.chop.toFixed(1)} ({lastMr.chop > 61.8 ? 'Yatay' : lastMr.adx >= 25 ? 'Güçlü Trend' : 'Normal'})
+                    CHOP {lastMr.chop.toFixed(1)} ({chopLabel})
                   </span>
                 </>
               );
             })()}
             {subPanel1 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
               const rm = computedOverlays.nqSuite.reversalMatrix;
+              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
               const verdict =
-                rm.currentBottomScore >= 65
+                rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
                   ? { text: 'DİP BÖLGESİ → AL FIRSATI', cls: 'text-emerald-500' }
-                  : rm.currentTopScore >= 65
+                  : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
                   ? { text: 'TEPE BÖLGESİ → SAT RİSKİ', cls: 'text-rose-500' }
+                  : adxBear
+                  ? { text: 'SATIŞ BASKISI (SAT)', cls: 'text-rose-500' }
+                  : adxBull
+                  ? { text: 'YÜKSELİŞ TRENDİ (AL)', cls: 'text-emerald-500' }
                   : { text: 'NÖTR (BEKLE)', cls: 'text-slate-500 dark:text-slate-400' };
               return (
                 <>
@@ -7213,17 +8049,24 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             {subPanel1 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
               const fp = computedOverlays.nqSuite.flowPulse;
               const fs = fp.currentFlowScore ?? 0;
-              const verdict =
-                fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 3
-                  ? {
-                      text: `${fp.lastFlowSignal.type} SİNYALİ`,
-                      cls: fp.lastFlowSignal.type.includes('AL') ? 'text-emerald-500' : 'text-rose-500',
-                    }
-                  : fs >= 25
-                  ? { text: 'ALICI BASKIN (AL EĞİLİMİ)', cls: 'text-emerald-500' }
-                  : fs <= -25
-                  ? { text: 'SATICI BASKIN (SAT EĞİLİMİ)', cls: 'text-rose-500' }
-                  : { text: 'DENGELİ AKIŞ', cls: 'text-slate-500 dark:text-slate-400' };
+              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+              const validSig =
+                fp.lastFlowSignal &&
+                fp.lastFlowSignal.barsAgo <= 3 &&
+                !(fp.lastFlowSignal.type.includes('AL') && adxBear) &&
+                !(fp.lastFlowSignal.type.includes('SAT') && adxBull);
+              const verdict = validSig
+                ? {
+                    text: `${fp.lastFlowSignal!.type} SİNYALİ`,
+                    cls: fp.lastFlowSignal!.type.includes('AL') ? 'text-emerald-500' : 'text-rose-500',
+                  }
+                : fs >= 22
+                ? { text: 'ALICI BASKIN (AL)', cls: 'text-emerald-500' }
+                : fs <= -22
+                ? { text: 'SATICI BASKIN (SAT)', cls: 'text-rose-500' }
+                : { text: 'DENGELİ AKIŞ', cls: 'text-slate-500 dark:text-slate-400' };
               return (
                 <>
                   <span className="font-bold text-slate-600 dark:text-slate-300">
@@ -7248,16 +8091,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             {subPanel1 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
               const mv = computedOverlays.nqSuite.momentumVector;
               const mPct = mv.currentM * 100;
-              const verdict =
-                mPct <= -45
-                  ? { text: 'DİP BÖLGESİ (AL ARA)', cls: 'text-emerald-500' }
-                  : mPct >= 45
-                  ? { text: 'TEPE BÖLGESİ (SAT RİSKİ)', cls: 'text-rose-500' }
-                  : mPct >= 15
-                  ? { text: 'YUKARI MOMENTUM (AL)', cls: 'text-emerald-500' }
-                  : mPct <= -15
-                  ? { text: 'AŞAĞI MOMENTUM (SAT)', cls: 'text-rose-500' }
-                  : { text: 'NÖTR BÖLGE', cls: 'text-slate-500 dark:text-slate-400' };
+              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+              const dipTurn = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
+              const topTurn = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
+              const verdict = dipTurn
+                ? { text: 'DİP DÖNÜŞÜ (AL)', cls: 'text-emerald-500' }
+                : topTurn
+                ? { text: 'TEPE DÖNÜŞÜ (SAT)', cls: 'text-rose-500' }
+                : mPct >= 15 && (!adxBear || mv.currentVelocity > 0.05)
+                ? { text: 'YUKARI MOMENTUM (AL)', cls: 'text-emerald-500' }
+                : mPct <= -15
+                ? { text: 'AŞAĞI BASKI (SAT)', cls: 'text-rose-500' }
+                : { text: 'NÖTR BÖLGE', cls: 'text-slate-500 dark:text-slate-400' };
               return (
                 <>
                   <span className="font-bold text-slate-600 dark:text-slate-300">
@@ -7330,13 +8177,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             {subPanel1 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
               const ic = computedOverlays.nqSuite.impulseCompression;
               const score = Math.round(ic.currentComposite * 100);
+              const lastIc = ic.series[ic.series.length - 1];
+              const acc = lastIc?.acc ?? 0;
+              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+              const dipTurn = score <= -65 && acc > 0.3 && !adxBear;
+              const topTurn = score >= 65 && acc < -0.3 && !adxBull;
               const verdict =
                 ic.currentPhase === 'SIKIŞMA'
                   ? { text: 'SIKIŞMA (KIRILIM BEKLE)', cls: 'text-amber-500' }
-                  : score >= 65
-                  ? { text: 'TEPE İVMESİ (KÂR AL / DİKKAT)', cls: 'text-rose-500' }
-                  : score <= -65
-                  ? { text: 'DİP İVMESİ (DÖNÜŞ ARA)', cls: 'text-emerald-500' }
+                  : topTurn
+                  ? { text: 'TEPE İVMESİ (SAT)', cls: 'text-rose-500' }
+                  : dipTurn
+                  ? { text: 'DİP İVMESİ (AL)', cls: 'text-emerald-500' }
                   : score >= 25
                   ? { text: 'YUKARI PATLAMA (AL)', cls: 'text-emerald-500' }
                   : score <= -25
@@ -7580,20 +8434,44 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               )}
               {subPanel2 === 'MARKET_REGIME' && computedOverlays && computedOverlays.marketRegimeSub.length > 0 && (() => {
                 const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+                const chopLabel =
+                  lastMr.chop > 61.8
+                    ? 'Yatay'
+                    : lastMr.chop <= 38.2 && lastMr.adx >= 25
+                    ? 'Güçlü'
+                    : lastMr.adx >= 25
+                    ? 'Trend'
+                    : 'Karışık';
                 return (
                   <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
                     <span className="text-sky-500">ADX {lastMr.adx.toFixed(1)}</span>
                     {' · '}
-                    <span className="text-amber-500">CHOP {lastMr.chop.toFixed(1)}</span>
+                    <span className={lastMr.diMinus > lastMr.diPlus ? 'text-rose-500' : 'text-emerald-500'}>
+                      {lastMr.diMinus > lastMr.diPlus ? `DI- ${lastMr.diMinus.toFixed(1)}` : `DI+ ${lastMr.diPlus.toFixed(1)}`}
+                    </span>
+                    {' · '}
+                    <span className="text-amber-500">CHOP {lastMr.chop.toFixed(1)} ({chopLabel})</span>
                   </span>
                 );
               })()}
               {subPanel2 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
                 const rm = computedOverlays.nqSuite.reversalMatrix;
-                const hint = rm.currentBottomScore >= 65 ? 'DİP AL' : rm.currentTopScore >= 65 ? 'TEPE SAT' : 'NÖTR';
+                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+                const hint =
+                  rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
+                    ? 'DİP AL'
+                    : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
+                    ? 'TEPE SAT'
+                    : adxBear
+                    ? 'SAT'
+                    : adxBull
+                    ? 'AL'
+                    : 'NÖTR';
                 return (
                   <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={hint === 'DİP AL' ? 'text-emerald-500' : hint === 'TEPE SAT' ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
                     {' · '}
                     <span className="text-emerald-500">Dip {rm.currentBottomScore}</span>
                     {' · '}
@@ -7604,10 +8482,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               {subPanel2 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
                 const fp = computedOverlays.nqSuite.flowPulse;
                 const fs = fp.currentFlowScore ?? 0;
-                const hint = fs >= 25 ? 'ALICI BASKIN (AL)' : fs <= -25 ? 'SATICI BASKIN (SAT)' : 'DENGELİ';
+                const hint = fs >= 22 ? 'ALICI BASKIN (AL)' : fs <= -22 ? 'SATICI BASKIN (SAT)' : 'DENGELİ';
                 return (
                   <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={fs >= 25 ? 'text-emerald-500' : fs <= -25 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    <span className={fs >= 22 ? 'text-emerald-500' : fs <= -22 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
                     {' · '}
                     <span className={fs >= 0 ? 'text-emerald-500' : 'text-rose-500'}>Akış {fs >= 0 ? '+' : ''}{fs}</span>
                     {' · '}
@@ -7618,10 +8496,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               {subPanel2 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
                 const mv = computedOverlays.nqSuite.momentumVector;
                 const mPct = mv.currentM * 100;
-                const hint = mPct <= -45 ? 'DİP AL' : mPct >= 45 ? 'TEPE SAT' : mPct >= 15 ? 'AL' : mPct <= -15 ? 'SAT' : 'NÖTR';
+                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+                const dipTurn = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
+                const topTurn = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
+                const hint = dipTurn
+                  ? 'DİP AL'
+                  : topTurn
+                  ? 'TEPE SAT'
+                  : mPct >= 15 && (!adxBear || mv.currentVelocity > 0.05)
+                  ? 'AL'
+                  : mPct <= -15
+                  ? 'SAT'
+                  : 'NÖTR';
                 return (
                   <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={mPct >= 15 ? 'text-emerald-500' : mPct <= -15 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
+                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
                     {' · '}
                     <span className="text-sky-500">Güç {mPct >= 0 ? '+' : ''}{mPct.toFixed(0)}</span>
                   </span>
@@ -7644,10 +8535,28 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               {subPanel2 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
                 const ic = computedOverlays.nqSuite.impulseCompression;
                 const score = Math.round(ic.currentComposite * 100);
-                const hint = ic.currentPhase === 'SIKIŞMA' ? 'SIKIŞMA' : score >= 65 ? 'TEPE (DİKKAT)' : score <= -65 ? 'DİP (ARA)' : score >= 25 ? 'PATLAMA AL' : score <= -25 ? 'KIRILIM SAT' : 'NÖTR';
+                const lastIc = ic.series[ic.series.length - 1];
+                const acc = lastIc?.acc ?? 0;
+                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
+                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
+                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
+                const dipTurn = score <= -65 && acc > 0.3 && !adxBear;
+                const topTurn = score >= 65 && acc < -0.3 && !adxBull;
+                const hint =
+                  ic.currentPhase === 'SIKIŞMA'
+                    ? 'SIKIŞMA'
+                    : topTurn
+                    ? 'TEPE SAT'
+                    : dipTurn
+                    ? 'DİP AL'
+                    : score >= 25
+                    ? 'PATLAMA AL'
+                    : score <= -25
+                    ? 'KIRILIM SAT'
+                    : 'NÖTR';
                 return (
                   <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={score >= 25 ? 'text-emerald-500' : score <= -25 ? 'text-rose-500' : 'text-amber-500'}>{hint}</span>
+                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-amber-500'}>{hint}</span>
                     {' · '}
                     <span className="text-sky-500">{score >= 0 ? '+' : ''}{score}</span>
                   </span>

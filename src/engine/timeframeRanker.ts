@@ -363,14 +363,11 @@ export function computeTimeframeRankings(
   // Fast STC proxy (23/50 MACD normalized) for sub-panel accuracy
   const macdFast = calcMACD(arr.close, 23, 50, 10);
 
-  // Build UT+NW signal map if already computed so accuracy reflects live combo + confirmed NW signals
+  // Build UT+NW signal map if already computed so accuracy reflects live sniper combo + confirmed Dip/Top signals
   const utNwSigByBar = new Map<number, 1 | -1>();
   if (utNadarayaCombo?.signals?.length) {
     utNadarayaCombo.signals.forEach((s) => {
-      const isPlainTouch = (s.kind === 'NW_TOUCH_LOW' || s.kind === 'NW_TOUCH_HIGH') && s.label === 'NW';
-      if (!isPlainTouch) {
-        utNwSigByBar.set(s.barIndex, s.direction === 'AL' ? 1 : -1);
-      }
+      utNwSigByBar.set(s.barIndex, s.direction === 'AL' ? 1 : -1);
     });
   }
 

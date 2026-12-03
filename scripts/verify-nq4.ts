@@ -184,9 +184,11 @@ const shortMacro = analyzeMacroAsset('BTC', 'BTC', 'sub', '$', makeSyntheticCand
 assert.equal(shortMacro, null, 'analyzeMacroAsset returns null for <35 candles');
 
 const horizon = computeMarketHorizonDiagnosis(50, 'NÖTR', null, {}, null, {
+  btc4h: makeSyntheticCandles(12, 'trend'),
   btc1d: makeSyntheticCandles(12, 'trend'),
   btc1w: makeSyntheticCandles(12, 'trend'),
   btc1M: makeSyntheticCandles(12, 'trend'),
+  eth4h: null,
   eth1d: null,
   eth1w: null,
   updatedAt: Date.now(),

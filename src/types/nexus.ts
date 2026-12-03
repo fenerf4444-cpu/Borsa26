@@ -362,7 +362,7 @@ export interface MacroCorrelationSummary {
   summaryText: string;
 }
 
-export type HorizonTimeframeKey = '1d' | '1w' | '1M';
+export type HorizonTimeframeKey = '4h' | '1d' | '1w' | '1M';
 
 export type MarketHorizonDirection =
   | 'GÜÇLÜ YUKARI EĞİLİM'
@@ -379,7 +379,7 @@ export interface HorizonComparisonFactor {
 
 export interface MarketHorizonVerdict {
   horizon: HorizonTimeframeKey;
-  label: 'GÜNLÜK (1D)' | 'HAFTALIK (1W)' | 'AYLIK (1M)';
+  label: '4 SAATLİK (4H)' | 'GÜNLÜK (1D)' | 'HAFTALIK (1W)' | 'AYLIK (1M)';
   direction: MarketHorizonDirection;
   bias: 'AL' | 'SAT' | 'NÖTR';
   score: number; // 0..100 uncalibrated directional strength
@@ -399,6 +399,10 @@ export interface MarketHorizonVerdict {
     distanceAtr: number | null;
     isStale: boolean;
   };
+  closedBarOnly?: boolean;
+  barCloseUtc?: string | null;
+  provisionalNote?: string | null;
+  structureLabel?: string | null;
   livePriceVsBarNote?: string | null;
   weeklyBarPct?: number | null;
   autoFibLegText?: string | null;
@@ -409,6 +413,7 @@ export interface MarketHorizonVerdict {
 }
 
 export interface MarketHorizonDiagnosis {
+  fourHour?: MarketHorizonVerdict;
   daily: MarketHorizonVerdict;
   weekly: MarketHorizonVerdict;
   monthly: MarketHorizonVerdict;
@@ -1409,7 +1414,7 @@ export type TabKey =
   | 'ANALİZ'
   | 'AI'
   | 'KOMUTAN'
-  | 'VERİ_MERKEZİ'
+  | 'QUANT'
   | 'AYAR';
 
 export interface AiTemporalItem {
@@ -2636,5 +2641,380 @@ export interface AgentExecutionSafetyConfig {
   ladderEnabled: boolean;
   trailingEnabled: boolean;
 }
+
+// =============================================================================
+// QUANT INTELLIGENCE MASTER v2 — Deterministic Watch-Mode Engine Types
+// =============================================================================
+
+export type QuantProfile = 'scalp' | 'intraday' | 'swing';
+export type QuantMarketType = 'futures' | 'spot' | 'dex';
+export type QuantTimeframe =
+  | '1m'
+  | '3m'
+  | '5m'
+  | '15m'
+  | '30m'
+  | '1h'
+  | '2h'
+  | '4h'
+  | '6h'
+  | '12h'
+  | '1d'
+  | '1w';
+
+export type QuantDecisionEnum =
+  | 'STRONG BUY'
+  | 'BUY'
+  | 'WAIT'
+  | 'SELL'
+  | 'STRONG SELL'
+  | 'NO TRADE';
+
+export type QuantSignalState =
+  | 'CANDIDATE'
+  | 'CONFIRMED'
+  | 'ACTIVE'
+  | 'TARGET'
+  | 'STOP'
+  | 'EXPIRED'
+  | 'INVALIDATED';
+
+export type QuantRegime =
+  | 'TREND_UP'
+  | 'TREND_DOWN'
+  | 'RANGE'
+  | 'COMPRESSION'
+  | 'EXPANSION'
+  | 'UNCLEAR';
+
+export type QuantSetupKind =
+  | 'Trend pullback'
+  | 'Breakout ve retest'
+  | 'Sweep dönüşü'
+  | 'Range dönüşü';
+
+export type QuantSubViewKey =
+  | 'MARKET_DECISION'
+  | 'TEMPORAL_ANALYSIS'
+  | 'INDICATOR_INTELLIGENCE'
+  | 'BUY_SELL_ZONES'
+  | 'MARKET_STRUCTURE'
+  | 'HISTORICAL_REPLAY'
+  | 'DECISION_EVIDENCE'
+  | 'PREDICTION_CALIBRATION'
+  | 'DATA_HEALTH';
+
+export type QuantDataCatalogStatus = 'USED' | 'CONTEXT' | 'EXCLUDED';
+
+export interface QuantDataCatalogEntry {
+  family: string;
+  provider: string;
+  fields: string;
+  cadence: string;
+  historyDepth: string;
+  latencyInfo: string;
+  qualityScore: number; // 0..1
+  status: QuantDataCatalogStatus;
+  usageNote: string;
+  unavailableBehavior: string;
+  isStale: boolean;
+  availableAtUtc: string | null;
+}
+
+export interface QuantGateResult {
+  id:
+    | 'DATA'
+    | 'SPREAD'
+    | 'LIQUIDITY'
+    | 'REGIME'
+    | 'RISK_REWARD'
+    | 'FRESHNESS'
+    | 'VALIDATION'
+    | 'MANIPULATION'
+    | 'EVENT';
+  label: string;
+  status: 'PASS' | 'FAIL' | 'NOT_EVALUATED' | 'UNKNOWN';
+  reasonCode: string;
+  detail: string;
+  thresholdText: string;
+  observedText: string;
+}
+
+export interface QuantIndicatorMetric {
+  id: string;
+  name: string;
+  family: 'Trend' | 'Momentum' | 'Volatility' | 'Volume';
+  timeframe: QuantTimeframe;
+  formulaNote: string;
+  initAndWarmup: string;
+  warmupReady: boolean;
+  value: number | null;
+  prevValue: number | null;
+  delta: number | null;
+  rocPct: number | null;
+  acceleration: number | null;
+  atrNormalizedSlope: number | null;
+  percentile500: number | null;
+  direction: 'UP' | 'DOWN' | 'FLAT';
+  signalState: string;
+  signalAgeBars: number;
+  trail1_3_5_10_20: [number | null, number | null, number | null, number | null, number | null];
+}
+
+export interface QuantTemporalQuestionAnswer {
+  id: string;
+  question: string;
+  verdict: 'EVET' | 'HAYIR' | 'KISMİ' | 'VERİ YOK';
+  numericEvidence: string;
+  detail: string;
+}
+
+export interface QuantTemporalSessionStats {
+  dayOfWeekTr: string;
+  utcHourBucket: string;
+  sampleCount: number;
+  avgClosedReturnPct: number | null;
+  status: 'CONTEXT_ONLY';
+  note: string;
+}
+
+export interface QuantZone {
+  id: string;
+  kind: 'DEMAND' | 'SUPPLY' | 'SUPPORT' | 'RESISTANCE';
+  sourceType: 'VERIFIED_PIVOT_CLUSTER' | 'LIVE_POTENTIAL_REVERSAL';
+  low: number;
+  high: number;
+  mid: number;
+  touches: number;
+  volumeWeight: number;
+  htfSupported: boolean;
+  ageBars: number;
+  invalidationPrice: number;
+  confirmedTimeUtc: string;
+  note: string;
+}
+
+export interface QuantPivotPoint {
+  kind: 'HIGH' | 'LOW';
+  structureTag: 'HH' | 'HL' | 'LH' | 'LL' | 'EQH' | 'EQL';
+  price: number;
+  barIndex: number;
+  pivotTimeSec: number;
+  pivotTimeUtc: string;
+  confirmedIndex: number;
+  confirmedTimeSec: number;
+  confirmedTimeUtc: string;
+}
+
+export interface QuantStructureEvent {
+  type:
+    | 'BOS_UP'
+    | 'BOS_DOWN'
+    | 'CHOCH_UP'
+    | 'CHOCH_DOWN'
+    | 'LIQUIDITY_SWEEP_HIGH'
+    | 'LIQUIDITY_SWEEP_LOW'
+    | 'FAILED_BREAKOUT_UP'
+    | 'FAILED_BREAKOUT_DOWN'
+    | 'RETEST_HOLD'
+    | 'RANGE_EXPANSION'
+    | 'TREND_EXHAUSTION'
+    | 'ACCUMULATION_CANDIDATE'
+    | 'DISTRIBUTION_CANDIDATE'
+    | 'MEAN_REVERSION_CANDIDATE';
+  label: string;
+  levelPrice: number;
+  eventTimeSec: number;
+  eventTimeUtc: string;
+  confirmedTimeUtc: string;
+  barIndex: number;
+}
+
+export interface QuantTimeframeSnapshot {
+  timeframe: QuantTimeframe;
+  role: 'TREND' | 'SETUP' | 'TRIGGER';
+  weight: number;
+  closedBarsCount: number;
+  hasProvisionalOpenBar: boolean;
+  lastClosedTimeUtc: string | null;
+  isStale: boolean;
+  staleReason: string | null;
+  regime: QuantRegime;
+  bias: 'BUY' | 'SELL' | 'NEUTRAL';
+  score: number | null; // -100..+100
+  adx: number | null;
+  rsi14: number | null;
+  ema9_21State: string;
+  macdHist: number | null;
+  bbWidthPctRank: number | null;
+  rvol: number | null;
+}
+
+export interface QuantFamilyVote {
+  family: 'Structure' | 'Trend' | 'Momentum' | 'Volume/Flow' | 'Context';
+  weight: number; // 30, 25, 20, 20, 5
+  rawScore: number | null; // -1..+1
+  weightedContribution: number;
+  mandatory: boolean;
+  available: boolean;
+  detail: string;
+}
+
+export interface QuantDecisionSchema {
+  signal_id: string;
+  algo_version: string;
+  config_hash: string;
+  data_hash: string;
+  symbol: string;
+  exchange: string;
+  market_type: QuantMarketType;
+  profile: QuantProfile;
+  decision_time_utc: string;
+  decision: QuantDecisionEnum;
+  state: QuantSignalState;
+  reason_codes: string[];
+  score: number | null;
+  validated_probability: number | null;
+  setup: QuantSetupKind | null;
+  regime: QuantRegime;
+  entry_zone: [number, number] | null;
+  stop: number | null;
+  targets: number[] | null;
+  net_rr: number | null;
+  expires_at_utc: string | null;
+  timeframe_alignment: {
+    trend_bias: 'BUY' | 'SELL' | 'NEUTRAL';
+    setup_bias: 'BUY' | 'SELL' | 'NEUTRAL';
+    trigger_bias: 'BUY' | 'SELL' | 'NEUTRAL';
+    aligned: boolean;
+    countertrend: boolean;
+    matrix: QuantTimeframeSnapshot[];
+  };
+  evidence_for: string[];
+  evidence_against: string[];
+  contradictions: string[];
+  invalidation_conditions: string[];
+  what_would_change_decision: string[];
+  data_freshness: {
+    overall_ok: boolean;
+    stale_feeds: string[];
+    primary_tf: QuantTimeframe;
+    primary_last_closed_utc: string | null;
+    provisional_open_bar_present: boolean;
+    age_seconds: number | null;
+    cross_venue_divergence_bps: number | null;
+  };
+}
+
+export interface QuantWalkForwardBenchmark {
+  name: string;
+  trades: number;
+  netReturnPct: number;
+  expectancyR: number | null;
+  sharpe: number | null;
+  maxDrawdownPct: number;
+}
+
+export interface QuantSetupValidationRow {
+  setup: QuantSetupKind;
+  oosTrades: number;
+  precisionPct: number | null;
+  recallPct: number | null;
+  winRatePct: number | null;
+  profitFactor: number | null;
+  expectancyR: number | null;
+  bootstrap95LowerR: number | null;
+  maxDrawdownPct: number | null;
+  sharpe: number | null;
+  sortino: number | null;
+  deflatedSharpe: number | null;
+  avgR: number | null;
+  medianHoldBars: number | null;
+  falseReversalPct: number | null;
+  avgSignalLagBars: number | null;
+  netReturnAfterCostsPct: number | null;
+  avgMfeR: number | null;
+  avgMaeR: number | null;
+  positiveWindowsPct: number | null;
+  status: 'VALIDATED' | 'VALIDATION FAILED' | 'NOT ENOUGH VALIDATION DATA';
+  reason: string;
+}
+
+export interface QuantCalibrationReport {
+  status: 'CALIBRATED' | 'SHADOW_LOGGING' | 'NOT_ENOUGH_VALIDATION_DATA';
+  resolvedOosSamples: number;
+  requiredOosForValidation: number; // 100
+  requiredOosForProbability: number; // 300
+  brierScore: number | null;
+  baselineBrier: number | null;
+  reliabilityBins: {
+    rangeLabel: string;
+    count: number;
+    predictedPct: number;
+    empiricalWinPct: number;
+  }[];
+  benchmarks: QuantWalkForwardBenchmark[];
+  setupRows: QuantSetupValidationRow[];
+  survivorshipBiasNote: string;
+  holdoutNote: string;
+  shadowSignalCount: number;
+}
+
+export interface QuantReplayPoint {
+  barIndex: number;
+  decisionTimeSec: number;
+  decisionTimeUtc: string;
+  closePrice: number;
+  decision: QuantDecisionSchema;
+  forwardOutcome: {
+    status: 'TARGET_HIT' | 'STOP_HIT' | 'EXPIRED' | 'UNRESOLVED' | 'NOT_TRIGGERED';
+    entryFillPrice: number | null;
+    exitPrice: number | null;
+    grossR: number | null;
+    costR: number | null;
+    netR: number | null;
+    holdingBars: number | null;
+    mfeR: number | null;
+    maeR: number | null;
+    subTfResolutionNote: string;
+  };
+}
+
+export interface QuantWatchlistScanRow {
+  symbol: string;
+  marketType: QuantMarketType;
+  profile: QuantProfile;
+  decision: QuantDecisionEnum;
+  state: QuantSignalState;
+  score: number | null;
+  netRr: number | null;
+  setup: QuantSetupKind | null;
+  regime: QuantRegime;
+  correlationGroup: 'BTC_BETA' | 'ETH_ECO' | 'SOL_L1' | 'MEME_HIGH_BETA' | 'ALT_MAJOR';
+  validatedExpectancyR: number | null;
+  reasonCodes: string[];
+  decisionTimeUtc: string;
+  price: number;
+}
+
+export interface QuantAnalysisBundle {
+  schema: QuantDecisionSchema;
+  gates: QuantGateResult[];
+  families: QuantFamilyVote[];
+  dataCatalog: QuantDataCatalogEntry[];
+  indicators: QuantIndicatorMetric[];
+  temporalQuestions: QuantTemporalQuestionAnswer[];
+  sessionStats: QuantTemporalSessionStats[];
+  zones: QuantZone[];
+  pivots: QuantPivotPoint[];
+  structureEvents: QuantStructureEvent[];
+  calibration: QuantCalibrationReport;
+  closedBarsCount: number;
+  isProvisionalPresent: boolean;
+  provisionalClose: number | null;
+  provisionalNote: string | null;
+  computeDurationMs: number;
+}
+
 
 

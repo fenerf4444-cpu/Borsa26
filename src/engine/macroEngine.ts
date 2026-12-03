@@ -18,6 +18,7 @@ import type { MarketHorizonCandlesBundle } from '../services/marketData';
 import { computeBub3 } from './bub3';
 import { computeAutoChartGeometry } from './chartGeometry';
 import {
+  analyzeStructureAndSR,
   calcADX,
   calcAnchoredSwingVWAP,
   calcATR,
@@ -231,7 +232,12 @@ function evaluateSingleHorizon(
 ): MarketHorizonVerdict {
   const { macro, macroScore, macroTone, assets, scannerRows, onChain } = ctx;
 
-  if (!btcCandles || btcCandles.length < 20) {
+  const rawCandles = btcCandles ?? [];
+  const closedOnly = rawCandles.filter((c) => c.isClosed === true);
+  // Strictly anchor directional forecast on closed candles; if upstream provided historical array without open bar, closedOnly covers all closed bars
+  const workingCandles = closedOnly.length >= 20 ? closedOnly : [];
+
+  if (workingCandles.length < 20) {
     return {
       horizon,
       label,
@@ -241,8 +247,12 @@ function evaluateSingleHorizon(
       confidence: 0,
       directionScore: 50,
       isUncalibratedScore: true,
+      closedBarOnly: true,
+      barCloseUtc: undefined,
+      provisionalNote: null,
+      structureLabel: 'BELİRSİZ',
       stance: 'Veri Bekleniyor',
-      summary: `${label} mum verisi eksik — en az 20 kapanmış mum gereklidir.`,
+      summary: `${label} için en az 20 kapanmış mum gereklidir (mevcut: ${workingCandles.length}).`,
       keyLevels: { support: null, pivot: null, resistance: null },
       rsi: null,
       trendTag: 'VERİ YOK',
@@ -251,18 +261,17 @@ function evaluateSingleHorizon(
     };
   }
 
-  // Always include the latest live bar (prevents 1M/1W from showing stale prior-period close prices)
-  const workingCandles = btcCandles.map((c) => ({ ...c }));
-  const liveTickerPrice = macro?.btcTicker?.lastPrice;
-  if (liveTickerPrice && Number.isFinite(liveTickerPrice) && liveTickerPrice > 0) {
-    const tail = workingCandles[workingCandles.length - 1];
-    workingCandles[workingCandles.length - 1] = {
-      ...tail,
-      close: liveTickerPrice,
-      high: Math.max(tail.high, liveTickerPrice),
-      low: Math.min(tail.low, liveTickerPrice),
-    };
-  }
+  const intervalSec =
+    horizon === '1M' ? 2592000 : horizon === '1w' ? 604800 : horizon === '1d' ? 86400 : 14400;
+  const lastClosedBar = workingCandles[workingCandles.length - 1];
+  const barCloseUtc = new Date((lastClosedBar.time + intervalSec) * 1000).toISOString();
+
+  // Inspect open bar + live ticker ONLY for non-binding provisional divergence warning
+  const openBar = rawCandles.find((c) => !c.isClosed && c.time > lastClosedBar.time) ?? null;
+  const livePrice =
+    macro?.btcTicker?.lastPrice && Number.isFinite(macro.btcTicker.lastPrice) && macro.btcTicker.lastPrice > 0
+      ? macro.btcTicker.lastPrice
+      : openBar?.close ?? null;
 
   const arr = candlesToArrays(workingCandles);
   const n = arr.n;
@@ -285,10 +294,12 @@ function evaluateSingleHorizon(
   const comp = computeCompositeReversalOscillator(workingCandles, arr, (macroScore - 50) / 50);
   const stc = computeSchaffTrendCycle(workingCandles, arr);
   const qqe = computeQQEMod(workingCandles, arr);
+  const structure = analyzeStructureAndSR(arr.high, arr.low, arr.close, atr, 3);
 
   const lastClose = arr.close[evalIdx];
   const prevClose = arr.close[Math.max(0, evalIdx - 1)] || lastClose;
   const barChangePct = prevClose > 0 ? ((lastClose - prevClose) / prevClose) * 100 : 0;
+  const lastAtr = atr[evalIdx] || lastClose * 0.025;
 
   const stDir = st.direction[evalIdx] === 1 ? 1 : -1;
   const utDir = ut.direction[evalIdx] === 1 ? 1 : -1;
@@ -299,21 +310,28 @@ function evaluateSingleHorizon(
   const macdHist = macd.hist[evalIdx] || 0;
   const macdPrev = macd.hist[Math.max(0, evalIdx - 1)] || 0;
 
+  // EMA50 ATR-normalized slope (3-bar lookback)
+  const ema50SlopeLookback = Math.max(0, evalIdx - 3);
+  const ema50NormSlope =
+    lastAtr > 0 ? (ema50[evalIdx] - ema50[ema50SlopeLookback]) / lastAtr : 0;
+
   const factors: HorizonComparisonFactor[] = [];
   let score = 50;
 
-  // 1. Trend & Moving Averages + ADX/DI (max ±20)
+  // 1. Trend & Moving Averages + EMA50 Slope + ADX/DI (max ±19)
   let trendScore = 0;
-  trendScore += stDir * 6;
-  trendScore += utDir * 5;
-  trendScore += lastClose > ema21[evalIdx] ? 4 : -4;
+  trendScore += stDir * 5;
+  trendScore += utDir * 4;
+  trendScore += lastClose > ema21[evalIdx] ? 3 : -3;
   trendScore += ema21[evalIdx] > ema50[evalIdx] ? 3 : -3;
-  if (ema200) trendScore += lastClose > ema200[evalIdx] ? 3 : -3;
-  trendScore += lastClose > mcGinley[evalIdx] ? 2 : -2;
+  if (ema200) trendScore += lastClose > ema200[evalIdx] ? 2.5 : -2.5;
+  trendScore += lastClose > mcGinley[evalIdx] ? 1.5 : -1.5;
+  if (ema50NormSlope >= 0.12) trendScore += 2;
+  else if (ema50NormSlope <= -0.12) trendScore -= 2;
   if (adxVal >= 20) {
     trendScore += diPlus > diMinus ? 3 : -3;
   }
-  trendScore = Math.max(-20, Math.min(20, trendScore));
+  trendScore = Math.max(-19, Math.min(19, Math.round(trendScore)));
   score += trendScore;
   factors.push({
     label: 'Trend (ST·UT·EMA)',
@@ -321,29 +339,57 @@ function evaluateSingleHorizon(
     valueText: `ST:${stDir === 1 ? 'AL' : 'SAT'} · UT:${utDir === 1 ? 'AL' : 'SAT'} · ADX ${adxVal.toFixed(0)}`,
   });
 
-  // 2. Multi-Oscillator Momentum: STC + QQE Mod + MACD + RSI + Composite (max ±16)
+  // 2. Confirmed 3L/3R Market Structure (HH/HL vs LH/LL, BOS, CHoCH, Sweep) (max ±10)
+  let structScore = 0;
+  if (structure.structureLabel === 'BOĞA (HH/HL)') structScore += 5;
+  else if (structure.structureLabel === 'AYI (LH/LL)') structScore -= 5;
+  if (structure.bosBullish) structScore += 2.5;
+  if (structure.bosBearish) structScore -= 2.5;
+  if (structure.chochBullish) structScore += 3;
+  if (structure.chochBearish) structScore -= 3;
+  if (structure.sweepBullish && !structure.sweepBearish) structScore += 2;
+  if (structure.sweepBearish && !structure.sweepBullish) structScore -= 2;
+  structScore = Math.max(-10, Math.min(10, Math.round(structScore)));
+  score += structScore;
+  const structVoteTag =
+    structure.chochBullish
+      ? 'CHoCH↑'
+      : structure.chochBearish
+      ? 'CHoCH↓'
+      : structure.bosBullish
+      ? 'BOS↑'
+      : structure.bosBearish
+      ? 'BOS↓'
+      : structure.structureLabel;
+  factors.push({
+    label: 'Yapı (3L/3R Pivot)',
+    vote: structScore >= 3 ? 'AL' : structScore <= -3 ? 'SAT' : 'NÖTR',
+    valueText: `${structure.structureLabel} · ${structVoteTag}`,
+  });
+
+  // 3. Multi-Oscillator Momentum: STC + QQE Mod + MACD + RSI + Composite (max ±14)
   let momScore = 0;
-  if (macdHist > 0 && macdHist >= macdPrev) momScore += 4;
-  else if (macdHist < 0 && macdHist <= macdPrev) momScore -= 4;
+  if (macdHist > 0 && macdHist >= macdPrev) momScore += 3.5;
+  else if (macdHist < 0 && macdHist <= macdPrev) momScore -= 3.5;
   else if (macdHist > macdPrev) momScore += 1.5;
   else if (macdHist < macdPrev) momScore -= 1.5;
 
-  if (rsiVal >= 54 && rsiVal <= 74) momScore += 3;
-  else if (rsiVal <= 46 && rsiVal >= 26) momScore -= 3;
-  else if (rsiVal < 26) momScore -= 2; // Strong downtrend pressure unless reversal confirmed
+  if (rsiVal >= 54 && rsiVal <= 74) momScore += 2.5;
+  else if (rsiVal <= 46 && rsiVal >= 26) momScore -= 2.5;
+  else if (rsiVal < 26) momScore -= 1.5;
 
-  if (stc.currentStc >= 55 || stc.lastSignal?.type === 'STC AL') momScore += 3.5;
-  else if (stc.currentStc <= 45 || stc.lastSignal?.type === 'STC SAT') momScore -= 3.5;
+  if (stc.currentStc >= 55 || stc.lastSignal?.type === 'STC AL') momScore += 3;
+  else if (stc.currentStc <= 45 || stc.lastSignal?.type === 'STC SAT') momScore -= 3;
 
-  if (qqe.currentHist > 1.5) momScore += 3;
-  else if (qqe.currentHist < -1.5) momScore -= 3;
+  if (qqe.currentHist > 1.5) momScore += 2.5;
+  else if (qqe.currentHist < -1.5) momScore -= 2.5;
 
   const compVal = comp.currentComposite;
   const compSig = comp.lastSignal && comp.lastSignal.barsAgo <= 2 ? comp.lastSignal.type : null;
-  if (compSig === 'DİP AL' || compVal > comp.currentSignalLine + 4) momScore += 3;
-  else if (compSig === 'TEPE SAT' || compVal < comp.currentSignalLine - 4) momScore -= 3;
+  if (compSig === 'DİP AL' || compVal > comp.currentSignalLine + 4) momScore += 2.5;
+  else if (compSig === 'TEPE SAT' || compVal < comp.currentSignalLine - 4) momScore -= 2.5;
 
-  momScore = Math.max(-16, Math.min(16, Math.round(momScore)));
+  momScore = Math.max(-14, Math.min(14, Math.round(momScore)));
   score += momScore;
   factors.push({
     label: 'Momentum (STC·QQE)',
@@ -351,23 +397,23 @@ function evaluateSingleHorizon(
     valueText: `STC ${stc.currentStc.toFixed(0)} · QQE ${qqe.currentHist >= 0 ? '+' : ''}${qqe.currentHist.toFixed(1)} · RSI ${rsiVal.toFixed(0)}`,
   });
 
-  // 3. Volume, Institutional Cost (Oto Swing AVWAP) & Money Flow (CMF + OBV) (max ±11)
+  // 4. Volume, Institutional Cost (Oto Swing AVWAP) & Money Flow (CMF + OBV) (max ±10)
   let flowScore = 0;
   const aboveHighAvwap = avwap.currentHigh > 0 && lastClose > avwap.currentHigh;
   const belowLowAvwap = avwap.currentLow > 0 && lastClose < avwap.currentLow;
-  if (aboveHighAvwap) flowScore += 4;
-  else if (belowLowAvwap) flowScore -= 4;
+  if (aboveHighAvwap) flowScore += 3.5;
+  else if (belowLowAvwap) flowScore -= 3.5;
   else if (avwap.currentLow > 0 && lastClose > avwap.currentLow) flowScore += 1.5;
   else flowScore -= 1.5;
 
   const cmfVal = cmf[evalIdx] || 0;
-  if (cmfVal >= 0.06) flowScore += 4;
-  else if (cmfVal <= -0.06) flowScore -= 4;
+  if (cmfVal >= 0.06) flowScore += 3.5;
+  else if (cmfVal <= -0.06) flowScore -= 3.5;
 
   const obvUp = obv[evalIdx] > obvEma[evalIdx];
   flowScore += obvUp ? 3 : -3;
 
-  flowScore = Math.max(-11, Math.min(11, Math.round(flowScore)));
+  flowScore = Math.max(-10, Math.min(10, Math.round(flowScore)));
   score += flowScore;
   const avwapPos = aboveHighAvwap ? 'Tepe AVWAP Üstü' : belowLowAvwap ? 'Dip AVWAP Altı' : 'AVWAP Kanalı';
   factors.push({
@@ -376,38 +422,39 @@ function evaluateSingleHorizon(
     valueText: `${avwapPos} · CMF ${cmfVal >= 0 ? '+' : ''}${cmfVal.toFixed(2)}`,
   });
 
-  // 4. Cross-Asset Confirmation: ETH + Altcoin Basket (OTHERS.D) (max ±7)
+  // 5. Cross-Asset Confirmation: Closed ETH matching horizon + Altcoin Basket (OTHERS.D) (max ±6)
   let ethBasketScore = 0;
   let ethLabel = 'ETH Nötr';
-  if (ethCandles && ethCandles.length >= 25) {
-    const eArr = candlesToArrays(ethCandles);
+  const closedEth = (ethCandles ?? []).filter((c) => c.isClosed === true);
+  if (closedEth.length >= 25) {
+    const eArr = candlesToArrays(closedEth);
     const eIdx = eArr.n - 1;
     const eEma21 = calcEMA(eArr.close, 21);
     const eSt = calcSupertrend(eArr.high, eArr.low, eArr.close, 10, 3);
     const ethBull = eArr.close[eIdx] > eEma21[eIdx] && eSt.direction[eIdx] === 1;
     const ethBear = eArr.close[eIdx] < eEma21[eIdx] && eSt.direction[eIdx] === -1;
     if (ethBull) {
-      ethBasketScore += 5;
+      ethBasketScore += 4.5;
       ethLabel = 'ETH AL';
     } else if (ethBear) {
-      ethBasketScore -= 5;
+      ethBasketScore -= 4.5;
       ethLabel = 'ETH SAT';
     }
   } else if (macro?.ethTicker) {
     const ep = macro.ethTicker.priceChangePercent;
     if (ep >= 1.5) {
-      ethBasketScore += 3;
+      ethBasketScore += 2.5;
       ethLabel = `ETH +${ep.toFixed(1)}%`;
     } else if (ep <= -1.5) {
-      ethBasketScore -= 3;
+      ethBasketScore -= 2.5;
       ethLabel = `ETH ${ep.toFixed(1)}%`;
     }
   }
   const othersTrend = assets.OTHERSD?.trend;
-  if (othersTrend === 'YÜKSELİŞ') ethBasketScore += 2;
-  else if (othersTrend === 'DÜŞÜŞ') ethBasketScore -= 2;
+  if (othersTrend === 'YÜKSELİŞ') ethBasketScore += 1.5;
+  else if (othersTrend === 'DÜŞÜŞ') ethBasketScore -= 1.5;
 
-  ethBasketScore = Math.max(-7, Math.min(7, ethBasketScore));
+  ethBasketScore = Math.max(-6, Math.min(6, Math.round(ethBasketScore)));
   score += ethBasketScore;
   factors.push({
     label: 'ETH & Sepet',
@@ -415,44 +462,47 @@ function evaluateSingleHorizon(
     valueText: `${ethLabel}${othersTrend ? ` · OTHERS ${othersTrend === 'YÜKSELİŞ' ? '↑' : othersTrend === 'DÜŞÜŞ' ? '↓' : '→'}` : ''}`,
   });
 
-  // 5. Derivatives Pressure: Funding Rate, OI 24h Delta, Taker Ratio, L/S (max ±7)
+  // 6. Derivatives & Macro Liquidity Context: OI/Taker/Funding + USDT.D/DXY (max ±10 combined across 4h/1d/1w/1M)
   let derivScore = 0;
   const oiDelta = macro?.btcOpenInterestDeltaPct ?? null;
   const taker = macro?.btcTakerRatio ?? null;
   const funding = macro?.btcFunding ?? null;
   const lsRatio = macro?.btcLongShort ?? null;
 
-  if (taker !== null) {
-    if (taker >= 1.06) derivScore += 3;
-    else if (taker <= 0.94) derivScore -= 3;
+  if (horizon === '4h' || horizon === '1d') {
+    if (taker !== null) {
+      if (taker >= 1.06) derivScore += 2.5;
+      else if (taker <= 0.94) derivScore -= 2.5;
+    }
+    if (oiDelta !== null) {
+      if (oiDelta >= 1.5 && barChangePct > 0.3) derivScore += 2;
+      else if (oiDelta >= 1.5 && barChangePct < -0.3) derivScore -= 2;
+      else if (oiDelta <= -2.0 && barChangePct < 0) derivScore -= 1;
+    }
+    if (funding !== null) {
+      if (funding < -0.0001 && barChangePct < -1) derivScore -= 1;
+      else if (funding > 0.00035 && lsRatio !== null && lsRatio > 2.2) derivScore -= 1.5;
+    }
   }
-  if (oiDelta !== null) {
-    if (oiDelta >= 1.5 && barChangePct > 0.3) derivScore += 2.5;
-    else if (oiDelta >= 1.5 && barChangePct < -0.3) derivScore -= 2.5;
-    else if (oiDelta <= -2.0 && barChangePct < 0) derivScore -= 1.5;
-  }
-  if (funding !== null) {
-    if (funding < -0.0001 && barChangePct < -1) derivScore -= 1.5;
-    else if (funding > 0.00035 && lsRatio !== null && lsRatio > 2.2) derivScore -= 2; // Crowded longs
-  }
-  derivScore = Math.max(-7, Math.min(7, Math.round(derivScore)));
+  derivScore = Math.max(-5, Math.min(5, Math.round(derivScore)));
   score += derivScore;
-  factors.push({
-    label: 'Türev (OI·Taker)',
-    vote: derivScore >= 2 ? 'AL' : derivScore <= -2 ? 'SAT' : 'NÖTR',
-    valueText: `OI ${oiDelta !== null ? `${oiDelta >= 0 ? '+' : ''}${oiDelta.toFixed(1)}%` : '—'} · Taker ${taker !== null ? taker.toFixed(2) : '—'}`,
-  });
+  if (horizon === '4h' || horizon === '1d') {
+    factors.push({
+      label: 'Türev (OI·Taker)',
+      vote: derivScore >= 2 ? 'AL' : derivScore <= -2 ? 'SAT' : 'NÖTR',
+      valueText: `OI ${oiDelta !== null ? `${oiDelta >= 0 ? '+' : ''}${oiDelta.toFixed(1)}%` : '—'} · Taker ${taker !== null ? taker.toFixed(2) : '—'}`,
+    });
+  }
 
-  // 6. Macro Liquidity & Sentiment: USDT.D, DXY, BTC.D, Fear & Greed (max ±8)
   let liqScore = 0;
   const usdtTrend = assets.USDTD?.trend;
   const dxyTrend = assets.DXY?.trend;
-  if (usdtTrend === 'DÜŞÜŞ') liqScore += 3.5;
-  else if (usdtTrend === 'YÜKSELİŞ') liqScore -= 3.5;
-  if (dxyTrend === 'DÜŞÜŞ') liqScore += 2.5;
-  else if (dxyTrend === 'YÜKSELİŞ') liqScore -= 2.5;
-  liqScore += Math.max(-3, Math.min(3, Math.round((macroScore - 50) * 0.08)));
-  liqScore = Math.max(-8, Math.min(8, Math.round(liqScore)));
+  if (usdtTrend === 'DÜŞÜŞ') liqScore += 3;
+  else if (usdtTrend === 'YÜKSELİŞ') liqScore -= 3;
+  if (dxyTrend === 'DÜŞÜŞ') liqScore += 2;
+  else if (dxyTrend === 'YÜKSELİŞ') liqScore -= 2;
+  liqScore += Math.max(-2, Math.min(2, Math.round((macroScore - 50) * 0.06)));
+  liqScore = Math.max(-7, Math.min(7, Math.round(liqScore)));
   score += liqScore;
   factors.push({
     label: 'Likidite (USDT.D·DXY)',
@@ -460,7 +510,7 @@ function evaluateSingleHorizon(
     valueText: `Makro ${macroScore}/100${macro?.fearGreedValue !== null && macro?.fearGreedValue !== undefined ? ` · F&G ${macro.fearGreedValue}` : ''}`,
   });
 
-  // 7. Scanner Breadth (1D/1W) + On-Chain / Whale Cycle Layer (1D/1W/1M) (max ±9)
+  // 7. Scanner Breadth (4H/1D/1W) + On-Chain / Whale Cycle Layer (max ±7)
   let chainBreadthScore = 0;
   let breadthNote = '';
   const factorParts: string[] = [];
@@ -471,13 +521,13 @@ function evaluateSingleHorizon(
     const htfBull = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore >= 56).length;
     const htfBear = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore <= 44).length;
     const netPct = ((buys - sells) / scannerRows.length) * 100;
-    if (netPct >= 14) chainBreadthScore += 4.5;
-    else if (netPct <= -14) chainBreadthScore -= 4.5;
-    else if (netPct >= 6) chainBreadthScore += 2;
-    else if (netPct <= -6) chainBreadthScore -= 2;
+    if (netPct >= 14) chainBreadthScore += 3.5;
+    else if (netPct <= -14) chainBreadthScore -= 3.5;
+    else if (netPct >= 6) chainBreadthScore += 1.5;
+    else if (netPct <= -6) chainBreadthScore -= 1.5;
 
-    if (htfBull > htfBear + 8) chainBreadthScore += 1.5;
-    else if (htfBear > htfBull + 8) chainBreadthScore -= 1.5;
+    if (htfBull > htfBear + 8) chainBreadthScore += 1;
+    else if (htfBear > htfBull + 8) chainBreadthScore -= 1;
 
     breadthNote = ` · Tarayıcı: ${buys} AL / ${sells} SAT`;
     factorParts.push(`${buys}A/${sells}S`);
@@ -486,23 +536,23 @@ function evaluateSingleHorizon(
   if (onChain) {
     if (onChain.realizedPrice && onChain.realizedPrice > 0) {
       if (lastClose > onChain.realizedPrice * 1.03) {
-        chainBreadthScore += horizon === '1M' ? 3.5 : 1.5;
+        chainBreadthScore += horizon === '1M' ? 3 : 1.5;
         factorParts.push('RP Üstü');
       } else if (lastClose < onChain.realizedPrice * 0.98) {
-        chainBreadthScore -= horizon === '1M' ? 3.5 : 1.5;
+        chainBreadthScore -= horizon === '1M' ? 3 : 1.5;
         factorParts.push('RP Altı');
       }
     }
     if (onChain.sopr !== undefined) {
-      if (onChain.sopr >= 1.02) chainBreadthScore += 1.5;
-      else if (onChain.sopr <= 0.98) chainBreadthScore -= 2;
+      if (onChain.sopr >= 1.02) chainBreadthScore += 1;
+      else if (onChain.sopr <= 0.98) chainBreadthScore -= 1.5;
       factorParts.push(`SOPR ${onChain.sopr.toFixed(2)}`);
     }
     if (onChain.whaleNetflowBias === 'BİRİKİM') {
-      chainBreadthScore += 2;
+      chainBreadthScore += 1.5;
       factorParts.push('Balina +');
     } else if (onChain.whaleNetflowBias === 'DAĞITIM') {
-      chainBreadthScore -= 2;
+      chainBreadthScore -= 1.5;
       factorParts.push('Balina -');
     }
   }
@@ -512,7 +562,7 @@ function evaluateSingleHorizon(
     factorParts.push(`F&G 30g ${macro.fearGreed30dTrend >= 0 ? '+' : ''}${macro.fearGreed30dTrend}`);
   }
 
-  chainBreadthScore = Math.max(-9, Math.min(9, Math.round(chainBreadthScore)));
+  chainBreadthScore = Math.max(-7, Math.min(7, Math.round(chainBreadthScore)));
   score += chainBreadthScore;
   factors.push({
     label: horizon === '1M' ? 'On-Chain & Döngü' : 'Tarayıcı & On-Chain',
@@ -522,7 +572,7 @@ function evaluateSingleHorizon(
 
   score = Math.round(Math.max(4, Math.min(96, score)));
 
-  // Key S/R + AutoFib geometry levels
+  // Key S/R + AutoFib geometry levels computed strictly on closed candles
   const geo = computeAutoChartGeometry(
     workingCandles,
     horizon === '1M' ? '1w' : horizon,
@@ -530,8 +580,8 @@ function evaluateSingleHorizon(
   );
   const supportZone = geo?.srZones.find((z) => z.kind === 'SUPPORT');
   const resZone = geo?.srZones.find((z) => z.kind === 'RESISTANCE');
-  const support = supportZone?.mid ?? geo?.s1Price ?? Math.round(lastClose - (atr[evalIdx] || lastClose * 0.03) * 1.5);
-  const resistance = resZone?.mid ?? geo?.r1Price ?? Math.round(lastClose + (atr[evalIdx] || lastClose * 0.03) * 1.5);
+  const support = supportZone?.mid ?? structure.supports[0] ?? geo?.s1Price ?? Math.round(lastClose - lastAtr * 1.5);
+  const resistance = resZone?.mid ?? structure.resistances[0] ?? geo?.r1Price ?? Math.round(lastClose + lastAtr * 1.5);
   const pivot = geo?.pivotPrice ?? Math.round((support + resistance) * 0.5);
 
   const direction: MarketHorizonDirection =
@@ -547,6 +597,23 @@ function evaluateSingleHorizon(
 
   const bias: MarketHorizonVerdict['bias'] =
     score >= 57 ? 'AL' : score <= 43 ? 'SAT' : 'NÖTR';
+
+  // Non-binding provisional warning if the currently open candle drifts meaningfully vs closed anchor
+  let provisionalNote: string | null = null;
+  if (livePrice !== null && Number.isFinite(livePrice) && lastClose > 0 && lastAtr > 0) {
+    const liveDeltaPct = ((livePrice - lastClose) / lastClose) * 100;
+    const liveAtrDrift = Math.abs(livePrice - lastClose) / lastAtr;
+    const crossesEma21 =
+      (lastClose > ema21[evalIdx] && livePrice < ema21[evalIdx]) ||
+      (lastClose < ema21[evalIdx] && livePrice > ema21[evalIdx]);
+    if (liveAtrDrift >= 0.75 || crossesEma21) {
+      provisionalNote = `GEÇİCİ (Açık Mum): Canlı $${Math.round(livePrice).toLocaleString('en-US')} (${
+        liveDeltaPct >= 0 ? '+' : ''
+      }${liveDeltaPct.toFixed(1)}% · ${liveAtrDrift.toFixed(1)} ATR)${
+        crossesEma21 ? ' — EMA21 test ediliyor, kapanış bekleniyor' : ''
+      }`;
+    }
+  }
 
   const bullFactors = factors.filter((f) => f.vote === 'AL').length;
   const bearFactors = factors.filter((f) => f.vote === 'SAT').length;
@@ -576,7 +643,7 @@ function evaluateSingleHorizon(
       ? 'Satış Baskısı · Tepki Short'
       : 'Kararsız Bant · Seçici İşlem';
 
-  const trendTag = `ST:${stDir === 1 ? 'AL' : 'SAT'} · STC:${stc.currentStc.toFixed(0)} · ${macroTone}`;
+  const trendTag = `ST:${stDir === 1 ? 'AL' : 'SAT'} · ${structure.structureLabel} · STC:${stc.currentStc.toFixed(0)}`;
   const inGolden = Boolean(
     geo?.fib && lastClose >= geo.fib.goldenZoneBottom * 0.996 && lastClose <= geo.fib.goldenZoneTop * 1.004
   );
@@ -585,11 +652,11 @@ function evaluateSingleHorizon(
         inGolden ? 'Altın Bölge' : geo.fib.direction === 'RETRACE_DOWN' ? 'Boğa Bacağı' : 'Ayı Bacağı'
       })`
     : '';
-  const summary = `${label} yapıda BTC $${Math.round(lastClose).toLocaleString('en-US')} (${
+  const summary = `${label} kapanmış mum $${Math.round(lastClose).toLocaleString('en-US')} (${
     barChangePct >= 0 ? '+' : ''
-  }${barChangePct.toFixed(1)}%) · EMA21 ${lastClose > ema21[evalIdx] ? 'üstünde' : 'altında'} · ${avwapPos} · STC ${stc.currentStc.toFixed(
-    0
-  )}${fibPart}${breadthNote}.`;
+  }${barChangePct.toFixed(1)}%) · ${structure.structureLabel} · EMA21 ${
+    lastClose > ema21[evalIdx] ? 'üstünde' : 'altında'
+  } · ${avwapPos} · STC ${stc.currentStc.toFixed(0)}${fibPart}${breadthNote}.`;
 
   return {
     horizon,
@@ -600,6 +667,10 @@ function evaluateSingleHorizon(
     confidence,
     directionScore: score,
     isUncalibratedScore: true,
+    closedBarOnly: true,
+    barCloseUtc,
+    provisionalNote,
+    structureLabel: structure.structureLabel,
     stance,
     summary,
     keyLevels: {
@@ -633,10 +704,17 @@ export function computeMarketHorizonDiagnosis(
     onChain,
   };
 
+  const fourHour = evaluateSingleHorizon(
+    '4h',
+    '4 SAATLİK (4H)',
+    horizonCandles?.btc4h ?? series?.btc?.candles,
+    horizonCandles?.eth4h,
+    ctx
+  );
   const daily = evaluateSingleHorizon(
     '1d',
     'GÜNLÜK (1D)',
-    horizonCandles?.btc1d ?? series?.btc?.candles,
+    horizonCandles?.btc1d,
     horizonCandles?.eth1d,
     ctx
   );
@@ -650,26 +728,35 @@ export function computeMarketHorizonDiagnosis(
   const monthly = evaluateSingleHorizon(
     '1M',
     'AYLIK (1M)',
-    horizonCandles?.btc1M ?? horizonCandles?.btc1w,
+    horizonCandles?.btc1M,
     null,
     ctx
   );
 
-  const bulls = [daily, weekly, monthly].filter((v) => v.bias === 'AL').length;
-  const bears = [daily, weekly, monthly].filter((v) => v.bias === 'SAT').length;
+  const horizons = [fourHour, daily, weekly, monthly];
+  const bulls = horizons.filter((v) => v.bias === 'AL').length;
+  const bears = horizons.filter((v) => v.bias === 'SAT').length;
 
   let alignmentTitle = 'Çoklu Zaman Karışık (Seçici Piyasa)';
   let actionDirective =
-    'Günlük, haftalık ve aylık yapılar farklı fazda — yalnızca yüksek onaylı (≥82%) ve AutoFib destek/direnç hizalı kurulumlara odaklanın.';
+    '4 saatlik, günlük, haftalık ve aylık yapılar farklı fazda — yalnızca yüksek onaylı (≥82%) ve AutoFib destek/direnç hizalı kurulumlara odaklanın.';
 
-  if (bulls === 3) {
-    alignmentTitle = 'Tam Boğa Konsensüsü (1D · 1W · 1M YUKARI)';
+  if (bulls === 4) {
+    alignmentTitle = '4/4 Tam Boğa Konsensüsü (4H · 1D · 1W · 1M YUKARI)';
     actionDirective =
-      'Günlük, haftalık ve aylık trendler aynı anda AL yönünde hizalı — geri çekilmelerde LONG ağırlığı artırılabilir, SHORT işlemler sınırlandırılmalı.';
-  } else if (bears === 3) {
-    alignmentTitle = 'Tam Ayı Konsensüsü (1D · 1W · 1M AŞAĞI)';
+      '4 saatlikten aylığa tüm kapanmış mum trendleri aynı anda AL yönünde hizalı — geri çekilmelerde LONG ağırlığı artırılabilir, SHORT işlemler sınırlandırılmalı.';
+  } else if (bears === 4) {
+    alignmentTitle = '4/4 Tam Ayı Konsensüsü (4H · 1D · 1W · 1M AŞAĞI)';
     actionDirective =
-      'Tüm ana zaman dilimlerinde düşüş yapısı hakim — sermaye koruması ve direnç/AutoFib tepkilerinde SHORT kurulumları öncelikli.';
+      '4 saatlikten aylığa tüm zaman dilimlerinde düşüş yapısı hakim — sermaye koruması ve direnç/AutoFib tepkilerinde SHORT kurulumları öncelikli.';
+  } else if (daily.bias === 'AL' && weekly.bias === 'AL' && monthly.bias === 'AL' && fourHour.bias !== 'AL') {
+    alignmentTitle = 'Ana Boğa İçinde 4H Geri Çekilme (1D/1W/1M↑ · 4H↓/→)';
+    actionDirective =
+      'Günlük, haftalık ve aylık yön yukarı; 4 saatlikte kısa vadeli soğuma var — 4H destek ve AutoFib altın bölgesinde dip dönüş teyidi beklenmeli.';
+  } else if (daily.bias === 'SAT' && weekly.bias === 'SAT' && monthly.bias === 'SAT' && fourHour.bias === 'AL') {
+    alignmentTitle = 'Ana Ayı İçinde 4H Tepki Yükselişi (1D/1W/1M↓ · 4H↑)';
+    actionDirective =
+      '4H kısa vadeli tepki verse de günlük, haftalık ve aylık ana trend aşağı — direnç bölgelerinde kâr realizasyonu ve yeni satış teyidi izlenmeli.';
   } else if (weekly.bias === 'AL' && monthly.bias === 'AL' && daily.bias === 'SAT') {
     alignmentTitle = 'Ana Boğa İçinde Günlük Düzeltme (1W/1M↑ · 1D↓)';
     actionDirective =
@@ -678,23 +765,24 @@ export function computeMarketHorizonDiagnosis(
     alignmentTitle = 'Ana Ayı İçinde Günlük Tepki (1W/1M↓ · 1D↑)';
     actionDirective =
       'Günlük tepki yükselişi haftalık/aylık ana düşüşe karşı çalışıyor — direnç bölgelerinde kâr realizasyonu ve TEPE SAT sinyali takip edilmeli.';
-  } else if (daily.bias === 'AL' && (weekly.bias === 'AL' || monthly.bias === 'AL')) {
-    alignmentTitle = 'Pozitif Çoklu Zaman Uyumu (1D + HTF AL)';
+  } else if (bulls >= 3) {
+    alignmentTitle = `${bulls}/4 Pozitif Çoklu Zaman Uyumu`;
     actionDirective =
-      'Günlük momentum üst zaman dilimiyle uyumlu — kırılım ve geri çekilme AL sinyalleri makro destekle önceliklendirilir.';
-  } else if (daily.bias === 'SAT' && (weekly.bias === 'SAT' || monthly.bias === 'SAT')) {
-    alignmentTitle = 'Negatif Çoklu Zaman Baskısı (1D + HTF SAT)';
+      'Üst zaman dilimleri ağırlıklı olarak yukarı hizalı — kırılım ve 4H geri çekilme AL sinyalleri önceliklendirilir.';
+  } else if (bears >= 3) {
+    alignmentTitle = `${bears}/4 Negatif Çoklu Zaman Baskısı`;
     actionDirective =
-      'Günlük ve üst zaman dilimi satış baskısında — kaldıraç düşürülmeli, yalnızca güçlü tepki SAT sinyalleri izlenmeli.';
+      'Zaman dilimlerinin çoğu satış baskısında — kaldıraç düşürülmeli, yalnızca güçlü direnç tepki SAT sinyalleri izlenmeli.';
   }
 
   return {
+    fourHour,
     daily,
     weekly,
     monthly,
     alignmentTitle,
     actionDirective,
-    dataSourcesCount: 7,
+    dataSourcesCount: 8,
     updatedAt: Date.now(),
   };
 }

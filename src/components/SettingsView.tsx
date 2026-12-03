@@ -1,6 +1,15 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { BookOpen, Cloud, Download, Layers, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Upload } from 'lucide-react';
-import { AggressivenessProfile, AppSettings, OverlayConfig } from '../types/nexus';
+import { BookOpen, Cloud, Database, Download, Layers, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Sliders, Upload } from 'lucide-react';
+import {
+  AggressivenessProfile,
+  AppSettings,
+  Candle,
+  MacroData,
+  OverlayConfig,
+  SignalAssessment,
+  Timeframe,
+} from '../types/nexus';
+import { DataHubView } from './DataHubView';
 import {
   DEFAULT_SETTINGS,
   exportAllLocalData,
@@ -8,10 +17,22 @@ import {
   resetAllLocalData,
 } from '../utils/storage';
 
+export interface SettingsDataHubProps {
+  symbol: string;
+  timeframe: Timeframe;
+  theme: 'dark' | 'light';
+  candles: Candle[];
+  assessment: SignalAssessment | null;
+  macro?: MacroData | null;
+  onOpenChartTab?: () => void;
+  onApplyDatasetCandles?: (candles: Candle[], label: string) => void;
+}
+
 interface SettingsViewProps {
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
   onAfterReset: () => void;
+  dataHubProps?: SettingsDataHubProps;
   cloudUser?: { uid: string; email: string | null; displayName: string | null } | null;
   cloudSyncing?: boolean;
   cloudLastSyncedAt?: number | null;
@@ -255,6 +276,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
   onAfterReset,
+  dataHubProps,
   cloudUser,
   cloudSyncing,
   cloudLastSyncedAt,
@@ -263,6 +285,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onGoogleSignOut,
   onManualCloudSync,
 }) => {
+  const [subTab, setSubTab] = useState<'GENERAL' | 'DATA_HUB'>('GENERAL');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [guideCat, setGuideCat] = useState<GuideCategory>('TÜMÜ');
   const [guideQuery, setGuideQuery] = useState('');
@@ -376,11 +399,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="w-full space-y-4">
-      {statusMsg && (
-        <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs font-medium text-sky-500">
-          {statusMsg}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] px-3.5 py-2.5">
+        <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-[#090d16] p-1 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setSubTab('GENERAL')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              subTab === 'GENERAL'
+                ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>Ayarlar &amp; Rehber</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('DATA_HUB')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              subTab === 'DATA_HUB'
+                ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span>Veri Merkezi &amp; Bağlantı</span>
+          </button>
         </div>
-      )}
+        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+          {subTab === 'DATA_HUB'
+            ? 'Sağlayıcı sağlığı, çapraz borsa & dataset laboratuvarı'
+            : 'Sinyal profili, bulut senkronizasyonu & grafik katmanları'}
+        </span>
+      </div>
+
+      {subTab === 'DATA_HUB' ? (
+        dataHubProps ? (
+          <DataHubView {...dataHubProps} />
+        ) : (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            Veri Merkezi bağlamı henüz hazır değil.
+          </div>
+        )
+      ) : (
+        <>
+          {statusMsg && (
+            <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs font-medium text-sky-500">
+              {statusMsg}
+            </div>
+          )}
 
       {/* Firebase Bulut Veritabanı & Hesap Senkronizasyonu */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -940,6 +1007,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </table>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

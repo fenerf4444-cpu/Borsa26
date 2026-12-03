@@ -1464,44 +1464,62 @@ export const MacroView: React.FC<MacroViewProps> = ({
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#0b101b] overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 text-[11px]">
               <span className="font-bold tracking-wide text-slate-900 dark:text-white">
-                GÜNLÜK · HAFTALIK · AYLIK PİYASA YÖNÜ TEŞHİSİ
+                4 SAATLİK · GÜNLÜK · HAFTALIK · AYLIK PİYASA YÖNÜ TEŞHİSİ
               </span>
               <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
                 {intelligence.horizonDiagnosis.alignmentTitle}
               </span>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
               {[
+                intelligence.horizonDiagnosis.fourHour,
                 intelligence.horizonDiagnosis.daily,
                 intelligence.horizonDiagnosis.weekly,
                 intelligence.horizonDiagnosis.monthly,
-              ].map((hv) => {
-                const dirColor =
-                  hv.bias === 'AL'
-                    ? 'text-emerald-500'
-                    : hv.bias === 'SAT'
-                    ? 'text-rose-500'
-                    : 'text-amber-500';
-                return (
-                  <div key={hv.horizon} className="p-3 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-mono font-bold text-slate-500">{hv.label}</span>
-                      <span className={`text-xs font-mono font-bold tabular-nums ${dirColor}`}>
-                        {hv.direction} · {hv.isUncalibratedScore ? `Skor ${hv.score}/100` : `%${hv.confidence}`}
-                      </span>
+              ]
+                .filter((hv): hv is NonNullable<typeof hv> => Boolean(hv))
+                .map((hv) => {
+                  const dirColor =
+                    hv.bias === 'AL'
+                      ? 'text-emerald-500'
+                      : hv.bias === 'SAT'
+                      ? 'text-rose-500'
+                      : 'text-amber-500';
+                  return (
+                    <div key={hv.horizon} className="p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono font-bold text-slate-500">
+                          {hv.label}
+                          {hv.closedBarOnly ? ' · KAPANIŞ' : ''}
+                        </span>
+                        <span className={`text-xs font-mono font-bold tabular-nums ${dirColor}`}>
+                          {hv.direction} · {hv.isUncalibratedScore ? `Skor ${hv.score}/100` : `%${hv.confidence}`}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-900 dark:text-white">{hv.stance}</span>
+                        {hv.structureLabel && (
+                          <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                            {hv.structureLabel}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">{hv.summary}</p>
+                      {hv.provisionalNote && (
+                        <div className="text-[10px] font-mono text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1 leading-snug">
+                          {hv.provisionalNote}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 pt-0.5">
+                        <span>{hv.rsi !== null ? `RSI ${hv.rsi}` : 'RSI VERİ YOK'}</span>
+                        <span>
+                          D:{hv.keyLevels.support ? `$${formatPrice(hv.keyLevels.support)}` : '—'} · R:
+                          {hv.keyLevels.resistance ? `$${formatPrice(hv.keyLevels.resistance)}` : '—'}
+                        </span>
+                      </div>
                     </div>
-                    <div className="text-xs font-semibold text-slate-900 dark:text-white">{hv.stance}</div>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">{hv.summary}</p>
-                    <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 pt-0.5">
-                      <span>{hv.rsi !== null ? `RSI ${hv.rsi}` : 'RSI VERİ YOK'}</span>
-                      <span>
-                        D:{hv.keyLevels.support ? `$${formatPrice(hv.keyLevels.support)}` : '—'} · R:
-                        {hv.keyLevels.resistance ? `$${formatPrice(hv.keyLevels.resistance)}` : '—'}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
             <div className="px-3.5 py-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
               <strong className="font-mono text-slate-900 dark:text-white mr-1.5">Ana Karar:</strong>

@@ -6,6 +6,7 @@ import {
 } from '../types/nexus';
 import {
   SeriesArrays,
+  calcADX,
   calcATR,
   calcCVD,
   calcConnorsRSI,
@@ -67,6 +68,7 @@ export function computeEarlyPulse(
   const ema21 = calcEMA(arr.close, 21);
   const ema50 = calcEMA(arr.close, 50);
   const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
   const parkinson = calcParkinsonVolatility(arr.high, arr.low, 20);
   const { dynamicAtr, parkinsonRatio } = computeDynamicAtrSeries(arr, atr, parkinson);
 
@@ -141,8 +143,10 @@ export function computeEarlyPulse(
       const zeroCrossDown = prevComp >= -4 && comp < -6 && comp < sig;
       const obvBull = obv[i] > obvEma12[i] && (cvdDelta[i] > 0 || obv[i] > obv[Math.max(0, i - 1)]);
       const obvBear = obv[i] < obvEma12[i] && (cvdDelta[i] < 0 || obv[i] < obv[Math.max(0, i - 1)]);
-      const bearTrend = st.direction[i] === -1 && ema21[i] < ema50[i];
-      const bullTrend = st.direction[i] === 1 && ema21[i] > ema50[i];
+      const adxBear = (adxRes.adx[i] ?? 18) >= 24 && (adxRes.diMinus[i] ?? 20) > (adxRes.diPlus[i] ?? 20) * 1.25 && arr.close[i] < ema21[i];
+      const adxBull = (adxRes.adx[i] ?? 18) >= 24 && (adxRes.diPlus[i] ?? 20) > (adxRes.diMinus[i] ?? 20) * 1.25 && arr.close[i] > ema21[i];
+      const bearTrend = (st.direction[i] === -1 && ema21[i] < ema50[i]) || adxBear;
+      const bullTrend = (st.direction[i] === 1 && ema21[i] > ema50[i]) || adxBull;
       const barRange = Math.max(arr.high[i] - arr.low[i], atr[i] * 0.15, 1e-9);
       const closePos = (arr.close[i] - arr.low[i]) / barRange;
       const bullCandle = arr.close[i] > arr.open[i] && arr.close[i] > ema21[i] && closePos >= 0.52;
@@ -242,21 +246,28 @@ export function computeEarlyPulse(
     lastSignal.barsAgo = series.length - 1 - series.findIndex((p) => p.time === lastSignal!.time);
   }
 
+  const adxLast = adxRes.adx[n - 1] ?? 18;
+  const bearLast = adxLast >= 24 && (adxRes.diMinus[n - 1] ?? 20) > (adxRes.diPlus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] < ema21[n - 1];
+  const bullLast = adxLast >= 24 && (adxRes.diPlus[n - 1] ?? 20) > (adxRes.diMinus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] > ema21[n - 1];
+
   let phase: EarlyPulsePhase = 'DENGE';
   let forecastText = 'Fiyat dengede — belirgin erken kırılım ivmesi yok.';
 
-  if (last.composite <= -32 && last.leadImpulse >= 3) {
+  if (last.composite <= -32 && last.leadImpulse >= 3 && (!bearLast || obv[n - 1] > obvEma12[n - 1])) {
     phase = 'DİP BİRİKİM';
     forecastText = 'Dipte birikim ve dönüş ivmesi güçleniyor — yukarı tepki öncüsü.';
-  } else if (last.composite >= 32 && last.leadImpulse <= -3) {
+  } else if (last.composite >= 32 && last.leadImpulse <= -3 && (!bullLast || obv[n - 1] < obvEma12[n - 1])) {
     phase = 'TEPE DAĞITIM';
     forecastText = 'Tepede momentum yorulması ve dağıtım — geri çekilme öncüsü.';
-  } else if (last.composite > last.signalLine && last.leadImpulse >= 4) {
+  } else if (last.composite > last.signalLine && last.leadImpulse >= 4 && !bearLast) {
     phase = 'YÜKSELİŞ ÖNCÜSÜ';
     forecastText = 'ATR·MACD·StochRSI·OBV uyumlu şekilde yukarı ivmeleniyor.';
   } else if (last.composite < last.signalLine && last.leadImpulse <= -4) {
     phase = 'DÜŞÜŞ ÖNCÜSÜ';
     forecastText = 'Bağlamlı momentum aşağı dönüyor — satış baskısı artabilir.';
+  } else if (bearLast && last.composite < -10) {
+    phase = 'DÜŞÜŞ ÖNCÜSÜ';
+    forecastText = 'ADX düşüş trendi baskın — erken dip alımı için dönüş teyidi bekleniyor.';
   }
 
   return {

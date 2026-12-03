@@ -539,25 +539,28 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             <div className="border-y border-slate-200 dark:border-slate-800 py-2 grid grid-cols-1 md:grid-cols-[1fr_auto] gap-2 items-center text-[11px]">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
                 {[
+                  macro.intelligence.horizonDiagnosis.fourHour,
                   macro.intelligence.horizonDiagnosis.daily,
                   macro.intelligence.horizonDiagnosis.weekly,
                   macro.intelligence.horizonDiagnosis.monthly,
-                ].map((hv) => (
-                  <span key={hv.horizon} className="inline-flex items-center gap-1">
-                    <span className="text-slate-500">{hv.horizon.toUpperCase()}:</span>
-                    <strong
-                      className={
-                        hv.bias === 'AL'
-                          ? 'text-emerald-500'
-                          : hv.bias === 'SAT'
-                          ? 'text-rose-500'
-                          : 'text-amber-500'
-                      }
-                    >
-                      {hv.direction} (%{hv.confidence})
-                    </strong>
-                  </span>
-                ))}
+                ]
+                  .filter((hv): hv is NonNullable<typeof hv> => Boolean(hv))
+                  .map((hv) => (
+                    <span key={hv.horizon} className="inline-flex items-center gap-1">
+                      <span className="text-slate-500">{hv.horizon.toUpperCase()}:</span>
+                      <strong
+                        className={
+                          hv.bias === 'AL'
+                            ? 'text-emerald-500'
+                            : hv.bias === 'SAT'
+                            ? 'text-rose-500'
+                            : 'text-amber-500'
+                        }
+                      >
+                        {hv.direction} ({hv.score}/100)
+                      </strong>
+                    </span>
+                  ))}
               </div>
               <div className="font-mono text-slate-600 dark:text-slate-300 truncate">
                 {macro.intelligence.horizonDiagnosis.alignmentTitle}

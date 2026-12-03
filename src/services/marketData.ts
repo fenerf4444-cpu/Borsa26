@@ -18,6 +18,9 @@ import {
   OrderBookHeatmapLevel,
   OrderBookWall,
   PitObservation,
+  QuantMarketType,
+  QuantProfile,
+  QuantTimeframe,
   Ticker24h,
   Timeframe,
 } from '../types/nexus';
@@ -1478,16 +1481,19 @@ export async function fetchMacroMarketSeries(macro?: MacroData | null): Promise<
 }
 
 export interface MarketHorizonCandlesBundle {
+  btc4h: Candle[] | null;
   btc1d: Candle[] | null;
   btc1w: Candle[] | null;
   btc1M: Candle[] | null;
+  eth4h: Candle[] | null;
   eth1d: Candle[] | null;
   eth1w: Candle[] | null;
   updatedAt: number;
 }
 
 function normalizeHorizonCandles(rawCandles: Candle[], tf: HorizonTimeframeKey): Candle[] {
-  const intervalSec = tf === '1M' ? 2592000 : tf === '1w' ? 604800 : 86400;
+  const intervalSec =
+    tf === '1M' ? 2592000 : tf === '1w' ? 604800 : tf === '1d' ? 86400 : 14400;
   const nowSec = Math.floor(Date.now() / 1000);
   const map = new Map<number, Candle>();
   for (const c of rawCandles) {
@@ -1592,18 +1598,22 @@ export async function fetchHorizonKlines(
 }
 
 export async function fetchMarketHorizonCandles(): Promise<MarketHorizonCandlesBundle> {
-  const [btc1d, btc1w, btc1M, eth1d, eth1w] = await Promise.allSettled([
-    fetchHorizonKlines('BTCUSDT', '1d', 220),
+  const [btc4h, btc1d, btc1w, btc1M, eth4h, eth1d, eth1w] = await Promise.allSettled([
+    fetchHorizonKlines('BTCUSDT', '4h', 260),
+    fetchHorizonKlines('BTCUSDT', '1d', 240),
     fetchHorizonKlines('BTCUSDT', '1w', 160),
     fetchHorizonKlines('BTCUSDT', '1M', 100),
+    fetchHorizonKlines('ETHUSDT', '4h', 220),
     fetchHorizonKlines('ETHUSDT', '1d', 160),
     fetchHorizonKlines('ETHUSDT', '1w', 120),
   ]);
 
   return {
+    btc4h: btc4h.status === 'fulfilled' ? btc4h.value : null,
     btc1d: btc1d.status === 'fulfilled' ? btc1d.value : null,
     btc1w: btc1w.status === 'fulfilled' ? btc1w.value : null,
     btc1M: btc1M.status === 'fulfilled' ? btc1M.value : null,
+    eth4h: eth4h.status === 'fulfilled' ? eth4h.value : null,
     eth1d: eth1d.status === 'fulfilled' ? eth1d.value : null,
     eth1w: eth1w.status === 'fulfilled' ? eth1w.value : null,
     updatedAt: Date.now(),
@@ -2005,4 +2015,388 @@ export async function analyzeChartScreenshotClient(payload: {
 }): Promise<ChartVisionResult> {
   return postJsonApi('/api/v1/vision/chart-read', payload, 28_000);
 }
+
+// =============================================================================
+// QUANT INTELLIGENCE — Multi-Timeframe Spot / Futures Real Data Loaders
+// =============================================================================
+
+export const QUANT_PROFILE_TIMEFRAMES: Record<
+  QuantProfile,
+  { trend: QuantTimeframe[]; setup: QuantTimeframe[]; trigger: QuantTimeframe[]; all: QuantTimeframe[] }
+> = {
+  scalp: {
+    trend: ['1h', '30m'],
+    setup: ['5m', '3m'],
+    trigger: ['1m'],
+    all: ['1h', '30m', '5m', '3m', '1m'],
+  },
+  intraday: {
+    trend: ['4h', '2h', '1h'],
+    setup: ['30m', '15m'],
+    trigger: ['5m'],
+    all: ['4h', '2h', '1h', '30m', '15m', '5m'],
+  },
+  swing: {
+    trend: ['1w', '1d', '12h'],
+    setup: ['6h', '4h'],
+    trigger: ['2h', '1h'],
+    all: ['1w', '1d', '12h', '6h', '4h', '2h', '1h'],
+  },
+};
+
+export function getQuantIntervalSeconds(tf: QuantTimeframe): number {
+  switch (tf) {
+    case '1m':
+      return 60;
+    case '3m':
+      return 180;
+    case '5m':
+      return 300;
+    case '15m':
+      return 900;
+    case '30m':
+      return 1800;
+    case '1h':
+      return 3600;
+    case '2h':
+      return 7200;
+    case '4h':
+      return 14400;
+    case '6h':
+      return 21600;
+    case '12h':
+      return 43200;
+    case '1d':
+      return 86400;
+    case '1w':
+      return 604800;
+  }
+}
+
+export function validateAndNormalizeQuantCandles(rawCandles: Candle[], tf: QuantTimeframe): Candle[] {
+  const intervalSec = getQuantIntervalSeconds(tf);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const map = new Map<number, Candle>();
+
+  for (const c of rawCandles) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      !Number.isFinite(c.volume) ||
+      c.open <= 0 ||
+      c.close <= 0 ||
+      c.high < Math.max(c.open, c.close) ||
+      c.low > Math.min(c.open, c.close) ||
+      c.volume < 0
+    ) {
+      continue;
+    }
+    map.set(c.time, { ...c, isClosed: c.time + intervalSec <= nowSec });
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+function mapQuantTfToBybit(tf: QuantTimeframe): string {
+  switch (tf) {
+    case '1m':
+      return '1';
+    case '3m':
+      return '3';
+    case '5m':
+      return '5';
+    case '15m':
+      return '15';
+    case '30m':
+      return '30';
+    case '1h':
+      return '60';
+    case '2h':
+      return '120';
+    case '4h':
+      return '240';
+    case '6h':
+      return '360';
+    case '12h':
+      return '720';
+    case '1d':
+      return 'D';
+    case '1w':
+      return 'W';
+  }
+}
+
+function mapQuantTfToOkx(tf: QuantTimeframe): string {
+  switch (tf) {
+    case '1m':
+      return '1m';
+    case '3m':
+      return '3m';
+    case '5m':
+      return '5m';
+    case '15m':
+      return '15m';
+    case '30m':
+      return '30m';
+    case '1h':
+      return '1H';
+    case '2h':
+      return '2H';
+    case '4h':
+      return '4H';
+    case '6h':
+      return '6H';
+    case '12h':
+      return '12H';
+    case '1d':
+      return '1D';
+    case '1w':
+      return '1W';
+  }
+}
+
+export interface QuantTfFetchResult {
+  timeframe: QuantTimeframe;
+  candles: Candle[];
+  source: string;
+  exchange: string;
+  fetchedAtMs: number;
+  latencyMs: number;
+  error?: string;
+  referenceClose?: number | null;
+  referenceExchange?: string | null;
+}
+
+export async function fetchQuantKlines(
+  symbol: string,
+  tf: QuantTimeframe,
+  marketType: QuantMarketType,
+  limit = 650
+): Promise<QuantTfFetchResult> {
+  const t0 = performance.now();
+  const cleanSym = symbol.toUpperCase().trim();
+
+  if (marketType === 'dex') {
+    return {
+      timeframe: tf,
+      candles: [],
+      source: 'DEX Provider Unavailable',
+      exchange: 'UNKNOWN',
+      fetchedAtMs: Date.now(),
+      latencyMs: Math.round(performance.now() - t0),
+      error: 'DEX havuz, holder ve kontrat güvenlik akışı yapılandırılmamış (NO TRADE).',
+    };
+  }
+
+  const isSpot = marketType === 'spot';
+  const binanceHosts = isSpot
+    ? ['api.binance.com', 'api1.binance.com', 'api2.binance.com', 'api3.binance.com']
+    : ['fapi.binance.com', 'fapi1.binance.com', 'fapi2.binance.com', 'fapi3.binance.com'];
+  const klinePath = isSpot ? '/api/v3/klines' : '/fapi/v1/klines';
+  const clampedLimit = Math.max(50, Math.min(1000, limit));
+
+  let primaryCandles: Candle[] = [];
+  let primarySource = '';
+  let primaryExchange = 'Binance';
+  let lastError = 'DATA UNAVAILABLE';
+
+  for (let i = 0; i < binanceHosts.length; i++) {
+    const host = binanceHosts[i];
+    try {
+      const url = `https://${host}${klinePath}?symbol=${encodeURIComponent(
+        cleanSym
+      )}&interval=${tf}&limit=${clampedLimit}`;
+      const { data } = await resilientFetchJson(
+        url,
+        tf === '1m' ? 3500 : tf === '3m' || tf === '5m' ? 6000 : 12000,
+        isSpot ? 'Binance Spot' : 'Binance Futures'
+      );
+      if (Array.isArray(data) && data.length > 0) {
+        const parsed: Candle[] = data.map((row: unknown[]) => {
+          const takerBuy = Number(row[9]);
+          return {
+            time: Math.floor(Number(row[0]) / 1000),
+            open: Number(row[1]),
+            high: Number(row[2]),
+            low: Number(row[3]),
+            close: Number(row[4]),
+            volume: Number(row[5]),
+            quoteVolume: Number(row[7]),
+            takerBuyBaseVolume: Number.isFinite(takerBuy) ? takerBuy : undefined,
+            hasRealTakerFlow: Number.isFinite(takerBuy),
+            isClosed: true,
+          };
+        });
+        primaryCandles = validateAndNormalizeQuantCandles(parsed, tf);
+        primarySource = isSpot ? `Binance Spot (${host})` : `Binance Futures (${host})`;
+        primaryExchange = isSpot ? 'Binance Spot' : 'Binance Futures';
+        break;
+      }
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : 'Binance API hatası';
+    }
+  }
+
+  // Fallback to Bybit if Binance failed
+  if (primaryCandles.length === 0) {
+    try {
+      const cat = isSpot ? 'spot' : 'linear';
+      const bybitTf = mapQuantTfToBybit(tf);
+      const url = `https://api.bybit.com/v5/market/kline?category=${cat}&symbol=${encodeURIComponent(
+        cleanSym
+      )}&interval=${bybitTf}&limit=${Math.min(clampedLimit, 1000)}`;
+      const { data } = await resilientFetchJson(url, 8000, `Bybit ${isSpot ? 'Spot' : 'Linear'}`);
+      const list = (data as { result?: { list?: string[][] } })?.result?.list;
+      if (Array.isArray(list) && list.length > 0) {
+        const parsed: Candle[] = list.map((row) => ({
+          time: Math.floor(Number(row[0]) / 1000),
+          open: Number(row[1]),
+          high: Number(row[2]),
+          low: Number(row[3]),
+          close: Number(row[4]),
+          volume: Number(row[5]),
+          quoteVolume: Number(row[6]),
+          hasRealTakerFlow: false,
+          isClosed: true,
+        }));
+        primaryCandles = validateAndNormalizeQuantCandles(parsed, tf);
+        primarySource = isSpot ? 'Bybit Spot v5' : 'Bybit Linear v5';
+        primaryExchange = isSpot ? 'Bybit Spot' : 'Bybit Linear';
+      }
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : lastError;
+    }
+  }
+
+  // Fallback to OKX if still empty
+  if (primaryCandles.length === 0) {
+    try {
+      const base = cleanSym.replace(/USDT$/, '');
+      const instId = isSpot ? `${base}-USDT` : `${base}-USDT-SWAP`;
+      const okxBar = mapQuantTfToOkx(tf);
+      const url = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(
+        instId
+      )}&bar=${okxBar}&limit=${Math.min(clampedLimit, 300)}`;
+      const { data } = await resilientFetchJson(url, 8000, `OKX ${isSpot ? 'Spot' : 'Swap'}`);
+      const list = (data as { data?: string[][] })?.data;
+      if (Array.isArray(list) && list.length > 0) {
+        const parsed: Candle[] = list.map((row) => ({
+          time: Math.floor(Number(row[0]) / 1000),
+          open: Number(row[1]),
+          high: Number(row[2]),
+          low: Number(row[3]),
+          close: Number(row[4]),
+          volume: Number(row[5]),
+          hasRealTakerFlow: false,
+          isClosed: true,
+        }));
+        primaryCandles = validateAndNormalizeQuantCandles(parsed, tf);
+        primarySource = isSpot ? 'OKX Spot v5' : 'OKX Swap v5';
+        primaryExchange = isSpot ? 'OKX Spot' : 'OKX Swap';
+      }
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : lastError;
+    }
+  }
+
+  if (primaryCandles.length === 0) {
+    return {
+      timeframe: tf,
+      candles: [],
+      source: 'DATA UNAVAILABLE',
+      exchange: 'UNKNOWN',
+      fetchedAtMs: Date.now(),
+      latencyMs: Math.round(performance.now() - t0),
+      error: `DATA UNAVAILABLE (${lastError})`,
+    };
+  }
+
+  return {
+    timeframe: tf,
+    candles: primaryCandles,
+    source: primarySource,
+    exchange: primaryExchange,
+    fetchedAtMs: Date.now(),
+    latencyMs: Math.round(performance.now() - t0),
+  };
+}
+
+export async function fetchCrossVenueReferenceClose(
+  symbol: string,
+  tf: QuantTimeframe,
+  marketType: QuantMarketType
+): Promise<{ close: number | null; exchange: string | null }> {
+  if (marketType === 'dex') return { close: null, exchange: null };
+  const cleanSym = symbol.toUpperCase().trim();
+  const isSpot = marketType === 'spot';
+  try {
+    const cat = isSpot ? 'spot' : 'linear';
+    const bybitTf = mapQuantTfToBybit(tf);
+    const url = `https://api.bybit.com/v5/market/kline?category=${cat}&symbol=${encodeURIComponent(
+      cleanSym
+    )}&interval=${bybitTf}&limit=4`;
+    const { data } = await resilientFetchJson(url, 8000, 'Bybit Ref');
+    const list = (data as { result?: { list?: string[][] } })?.result?.list;
+    if (Array.isArray(list) && list.length >= 2) {
+      const parsed: Candle[] = list.map((row) => ({
+        time: Math.floor(Number(row[0]) / 1000),
+        open: Number(row[1]),
+        high: Number(row[2]),
+        low: Number(row[3]),
+        close: Number(row[4]),
+        volume: Number(row[5]),
+        isClosed: true,
+      }));
+      const norm = validateAndNormalizeQuantCandles(parsed, tf).filter((c) => c.isClosed);
+      const last = norm[norm.length - 1];
+      return {
+        close: last ? last.close : null,
+        exchange: isSpot ? 'Bybit Spot' : 'Bybit Linear',
+      };
+    }
+  } catch {
+    // ignore optional ref failure
+  }
+  return { close: null, exchange: null };
+}
+
+export async function fetchQuantProfileBundle(
+  symbol: string,
+  profile: QuantProfile,
+  marketType: QuantMarketType
+): Promise<{
+  frames: Partial<Record<QuantTimeframe, QuantTfFetchResult>>;
+  referenceClose: number | null;
+  referenceExchange: string | null;
+}> {
+  const spec = QUANT_PROFILE_TIMEFRAMES[profile];
+  const triggerPrimary = spec.trigger[0];
+  const setupPrimary = spec.setup[0];
+
+  const [tfResults, refResult] = await Promise.all([
+    Promise.all(
+      spec.all.map((tf) => {
+        const limit =
+          tf === triggerPrimary || tf === setupPrimary || spec.setup.includes(tf) ? 900 : 420;
+        return fetchQuantKlines(symbol, tf, marketType, limit);
+      })
+    ),
+    fetchCrossVenueReferenceClose(symbol, setupPrimary, marketType),
+  ]);
+
+  const frames: Partial<Record<QuantTimeframe, QuantTfFetchResult>> = {};
+  for (const res of tfResults) {
+    frames[res.timeframe] = res;
+  }
+
+  return {
+    frames,
+    referenceClose: refResult.close,
+    referenceExchange: refResult.exchange,
+  };
+}
+
 

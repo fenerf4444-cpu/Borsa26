@@ -1,6 +1,7 @@
 import { Bub3Point, Bub3Summary, Candle } from '../types/nexus';
 import {
   SeriesArrays,
+  calcADX,
   calcATR,
   calcCMF,
   calcCVD,
@@ -46,6 +47,7 @@ export function computeBub3(
   const ema21 = calcEMA(arr.close, 21);
   const ema50 = calcEMA(arr.close, 50);
   const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
   const obv = calcOBV(arr.close, arr.volume);
   const obvEma = calcEMA(obv, 10);
   const { delta: cvdDelta } = calcCVD(arr.volume, arr.takerBuy);
@@ -89,8 +91,10 @@ export function computeBub3(
     const macdSlopeUp = i > 0 ? macdHist > macd.hist[i - 1] : false;
     const macdSlopeDown = i > 0 ? macdHist < macd.hist[i - 1] : false;
 
-    const bearTrend = st.direction[i] === -1 && ema21[i] < ema50[i] && arr.close[i] < ema50[i];
-    const bullTrend = st.direction[i] === 1 && ema21[i] > ema50[i] && arr.close[i] > ema50[i];
+    const adxBear = (adxRes.adx[i] ?? 18) >= 24 && (adxRes.diMinus[i] ?? 20) > (adxRes.diPlus[i] ?? 20) * 1.25 && arr.close[i] < ema21[i];
+    const adxBull = (adxRes.adx[i] ?? 18) >= 24 && (adxRes.diPlus[i] ?? 20) > (adxRes.diMinus[i] ?? 20) * 1.25 && arr.close[i] > ema21[i];
+    const bearTrend = (st.direction[i] === -1 && ema21[i] < ema50[i] && arr.close[i] < ema50[i]) || adxBear;
+    const bullTrend = (st.direction[i] === 1 && ema21[i] > ema50[i] && arr.close[i] > ema50[i]) || adxBull;
     const range = Math.max(arr.high[i] - arr.low[i], 1e-9);
     const closePos = (arr.close[i] - arr.low[i]) / range;
 

@@ -5,7 +5,7 @@ import {
   CandlestickChart,
   Cloud,
   CloudOff,
-  Database,
+  Cpu,
   Globe,
   LayoutDashboard,
   Moon,
@@ -45,8 +45,8 @@ const TABS: {
   { key: 'ANALİZ', label: 'ANALİZ', shortLabel: 'Analiz', pageTitle: 'Derin Analiz', icon: Activity },
   { key: 'AI', label: 'AI ANALİZ', shortLabel: 'AI', pageTitle: 'AI İndikatör Analizi', icon: Sparkles },
   { key: 'KOMUTAN', label: 'AI KOMUTAN', shortLabel: 'Komutan', pageTitle: 'NEXUS AI Komutan', icon: Bot },
-  { key: 'VERİ_MERKEZİ', label: 'VERİ MERKEZİ', shortLabel: 'Veri', pageTitle: 'Veri Merkezi', icon: Database },
-  { key: 'AYAR', label: 'AYAR', shortLabel: 'Ayar', pageTitle: 'Ayarlar', icon: Settings },
+  { key: 'QUANT', label: 'QUANT', shortLabel: 'Quant', pageTitle: 'Quant Intelligence', icon: Cpu },
+  { key: 'AYAR', label: 'AYAR', shortLabel: 'Ayar', pageTitle: 'Ayarlar & Veri', icon: Settings },
 ];
 
 export const TopNav: React.FC<TopNavProps> = ({

@@ -260,10 +260,11 @@ export function calculateMacroImpactMultiplier(
     }
 
     const hd = intel.horizonDiagnosis;
-    if (hd && (hd.daily || hd.weekly)) {
+    if (hd && (hd.fourHour || hd.daily || hd.weekly)) {
+      const h4Score = hd.fourHour?.score ?? hd.daily?.score ?? 50;
       const dScore = hd.daily?.score ?? 50;
       const wScore = hd.weekly?.score ?? 50;
-      const hScoreNorm = ((dScore - 50) * 0.65 + (wScore - 50) * 0.35) / 25;
+      const hScoreNorm = ((h4Score - 50) * 0.25 + (dScore - 50) * 0.45 + (wScore - 50) * 0.30) / 25;
       if (hScoreNorm * dirSign >= 0.45) triadBias += 2;
       else if (hScoreNorm * dirSign <= -0.45) triadBias -= 2;
     }
@@ -584,8 +585,9 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
         -1,
         Math.min(
           1,
-          (((macroIntel.horizonDiagnosis.daily?.score ?? 50) - 50) * 0.65 +
-            ((macroIntel.horizonDiagnosis.weekly?.score ?? 50) - 50) * 0.35) /
+          (((macroIntel.horizonDiagnosis.fourHour?.score ?? macroIntel.horizonDiagnosis.daily?.score ?? 50) - 50) * 0.25 +
+            ((macroIntel.horizonDiagnosis.daily?.score ?? 50) - 50) * 0.45 +
+            ((macroIntel.horizonDiagnosis.weekly?.score ?? 50) - 50) * 0.3) /
             24
         )
       )
@@ -1232,25 +1234,39 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const crsiVal = connorsRsi[evalIdx];
   const crsiPrev = connorsRsi[Math.max(0, evalIdx - 1)];
   const crsiCurl = crsiVal - crsiPrev;
+  const adxBearDomEval =
+    adxVal >= 24 &&
+    adxRes.diMinus[evalIdx] > adxRes.diPlus[evalIdx] * 1.25 &&
+    arr.close[evalIdx] < ema21[evalIdx];
+  const adxBullDomEval =
+    adxVal >= 24 &&
+    adxRes.diPlus[evalIdx] > adxRes.diMinus[evalIdx] * 1.25 &&
+    arr.close[evalIdx] > ema21[evalIdx];
 
   let connorsParkinsonRaw = 0;
   if (crsiVal <= 22) {
-    const depth = (25 - crsiVal) / 25;
-    const curlBonus = crsiCurl > 0 ? 0.35 : 0;
-    const parkinsonScale = parkinsonRatioVal >= 1.05 ? 1.18 : 0.92;
-    connorsParkinsonRaw = Math.min(1, (depth * 0.75 + curlBonus) * parkinsonScale);
+    if (crsiCurl > 0 && (!adxBearDomEval || arr.close[evalIdx] > arr.open[evalIdx])) {
+      const depth = (25 - crsiVal) / 25;
+      const parkinsonScale = parkinsonRatioVal >= 1.05 ? 1.18 : 0.92;
+      connorsParkinsonRaw = Math.min(1, (depth * 0.65 + 0.35) * parkinsonScale);
+    } else if (adxBearDomEval) {
+      connorsParkinsonRaw = -0.26;
+    }
   } else if (crsiVal >= 78) {
-    const depth = (crsiVal - 75) / 25;
-    const curlBonus = crsiCurl < 0 ? 0.35 : 0;
-    const parkinsonScale = parkinsonRatioVal >= 1.05 ? 1.18 : 0.92;
-    connorsParkinsonRaw = -Math.min(1, (depth * 0.75 + curlBonus) * parkinsonScale);
-  } else if (crsiVal <= 35 && crsiCurl >= 4) {
+    if (crsiCurl < 0 && (!adxBullDomEval || arr.close[evalIdx] < arr.open[evalIdx])) {
+      const depth = (crsiVal - 75) / 25;
+      const parkinsonScale = parkinsonRatioVal >= 1.05 ? 1.18 : 0.92;
+      connorsParkinsonRaw = -Math.min(1, (depth * 0.65 + 0.35) * parkinsonScale);
+    } else if (adxBullDomEval) {
+      connorsParkinsonRaw = 0.26;
+    }
+  } else if (crsiVal <= 35 && crsiCurl >= 4 && !adxBearDomEval) {
     connorsParkinsonRaw = 0.38;
-  } else if (crsiVal >= 65 && crsiCurl <= -4) {
+  } else if (crsiVal >= 65 && crsiCurl <= -4 && !adxBullDomEval) {
     connorsParkinsonRaw = -0.38;
-  } else if (crsiVal > 52 && crsiCurl > 2) {
+  } else if (crsiVal > 52 && crsiCurl > 2 && !adxBearDomEval) {
     connorsParkinsonRaw = 0.28;
-  } else if (crsiVal < 48 && crsiCurl < -2) {
+  } else if (crsiVal < 48 && crsiCurl < -2 && !adxBullDomEval) {
     connorsParkinsonRaw = -0.28;
   }
 
@@ -1355,19 +1371,37 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     flowStrength
   );
 
+  const evalBullCandle = arr.close[evalIdx] > arr.open[evalIdx] && closePosEval >= 0.52;
+  const evalBearCandle = arr.close[evalIdx] < arr.open[evalIdx] && closePosEval <= 0.48;
+
   const nwVote: TrendDirection =
-    arr.close[evalIdx] <= nw.lower[evalIdx] ? 'AL' : arr.close[evalIdx] >= nw.upper[evalIdx] ? 'SAT' : 'NÖTR';
+    arr.close[evalIdx] <= nw.lower[evalIdx] && evalBullCandle && (!adxBearDomEval || cmfValEval > 0)
+      ? 'AL'
+      : arr.close[evalIdx] >= nw.upper[evalIdx] && evalBearCandle && (!adxBullDomEval || cmfValEval < 0)
+      ? 'SAT'
+      : 'NÖTR';
   const bub3Cur = bub3.series[evalIdx]?.bub3 ?? 0;
-  const bub3Vote: TrendDirection = bub3Cur <= -30 ? 'AL' : bub3Cur >= 30 ? 'SAT' : 'NÖTR';
+  const bub3Prev = bub3.series[Math.max(0, evalIdx - 1)]?.bub3 ?? bub3Cur;
+  const bub3Sig = bub3.series[evalIdx]?.signal ?? null;
+  const bub3Vote: TrendDirection =
+    bub3Sig === 'DİP' ||
+    (bub3Cur <= -30 && bub3Cur > bub3Prev + 1.2 && evalBullCandle && (!adxBearDomEval || cmfValEval > 0))
+      ? 'AL'
+      : bub3Sig === 'TEPE' ||
+        (bub3Cur >= 30 && bub3Cur < bub3Prev - 1.2 && evalBearCandle && (!adxBullDomEval || cmfValEval < 0))
+      ? 'SAT'
+      : 'NÖTR';
 
   const compRev = calibratedConfluence.series.compositeReversal;
   const compVal = compRev.currentComposite;
   const compSl = compRev.currentSignalLine;
   const compSigRecent = compRev.lastSignal && compRev.lastSignal.barsAgo <= 4 ? compRev.lastSignal.type : null;
   const compVote: TrendDirection =
-    compSigRecent === 'DİP AL' || (compVal > compSl + 2 && compVal <= 48 && rsiVal <= 65)
+    (compSigRecent === 'DİP AL' && (!adxBearDomEval || evalBullCandle)) ||
+    (compVal > compSl + 2 && compVal <= 48 && rsiVal <= 65 && !adxBearDomEval)
       ? 'AL'
-      : compSigRecent === 'TEPE SAT' || (compVal < compSl - 2 && compVal >= -48 && rsiVal >= 35)
+      : (compSigRecent === 'TEPE SAT' && (!adxBullDomEval || evalBearCandle)) ||
+        (compVal < compSl - 2 && compVal >= -48 && rsiVal >= 35 && !adxBullDomEval)
       ? 'SAT'
       : 'NÖTR';
   const compStrength =
@@ -1633,20 +1667,65 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       ? 'SAT'
       : 'NÖTR';
 
-  // Early Radar (AL or SAT)
+  // Early Radar (AL or SAT) — requires genuine turn/candle confirmation, never falling oversold catches
+  const rsiPrevEval = rsi[Math.max(0, evalIdx - 1)] ?? rsiVal;
+  const sd = stoch.d[evalIdx] ?? sk;
+  const wtPrevEval = wt.wt1[Math.max(0, evalIdx - 1)] ?? wtVal;
   const bullChecklist: EarlyRadarChecklistItem[] = [
-    { label: 'BUB3 / TDI dip bölgesi dönüşü', met: bub3Cur <= -25 || bub3.series[evalIdx]?.signal === 'DİP' || Boolean(recentTdiDip) },
-    { label: 'Alt NW veya BB bant teması', met: arr.close[evalIdx] <= nw.lower[evalIdx] * 1.003 || arr.close[evalIdx] <= bb.lower[evalIdx] * 1.003 },
-    { label: 'RSI/TDI/WT aşırı satım dönüşü', met: rsiVal < 40 || sk < 30 || wtVal < -40 || tdiPlVal <= (tdiPoint?.vbLow ?? 35) + 2 },
+    {
+      label: 'BUB3 / TDI dip bölgesi dönüşü',
+      met:
+        bub3.series[evalIdx]?.signal === 'DİP' ||
+        (bub3Cur <= -25 && bub3Cur > bub3Prev + 1.2) ||
+        Boolean(recentTdiDip),
+    },
+    {
+      label: 'Alt NW veya BB bant teması',
+      met:
+        (arr.close[evalIdx] <= nw.lower[evalIdx] * 1.003 || arr.close[evalIdx] <= bb.lower[evalIdx] * 1.003) &&
+        (evalBullCandle || closePosEval >= 0.45),
+    },
+    {
+      label: 'RSI/TDI/WT aşırı satım dönüşü',
+      met:
+        (rsiVal < 40 && rsiVal > rsiPrevEval) ||
+        (sk < 30 && sk > sd) ||
+        (wtVal < -40 && wtVal > wtPrevEval) ||
+        (tdiPlVal <= (tdiPoint?.vbLow ?? 35) + 2 && tdiPlVal > tdiTslVal),
+    },
     { label: 'OBV veya CVD pozitif teyit', met: obvSlopeDir === 'UP' || cvdDeltaRecent > 0 },
-    { label: 'Akıllı Boğa Diverjansı (TDI/RSI)', met: divRsi.bullish || divMacd.bullish || Boolean(recentTdiBullDiv) || struct.sweepBullish },
+    {
+      label: 'Akıllı Boğa Diverjansı (TDI/RSI)',
+      met: divRsi.bullish || divMacd.bullish || Boolean(recentTdiBullDiv) || struct.sweepBullish,
+    },
   ];
   const bearChecklist: EarlyRadarChecklistItem[] = [
-    { label: 'BUB3 / TDI tepe bölgesi dönüşü', met: bub3Cur >= 25 || bub3.series[evalIdx]?.signal === 'TEPE' || Boolean(recentTdiTepe) },
-    { label: 'Üst NW veya BB bant teması', met: arr.close[evalIdx] >= nw.upper[evalIdx] * 0.997 || arr.close[evalIdx] >= bb.upper[evalIdx] * 0.997 },
-    { label: 'RSI/TDI/WT aşırı alım dönüşü', met: rsiVal > 60 || sk > 70 || wtVal > 40 || tdiPlVal >= (tdiPoint?.vbHigh ?? 65) - 2 },
+    {
+      label: 'BUB3 / TDI tepe bölgesi dönüşü',
+      met:
+        bub3.series[evalIdx]?.signal === 'TEPE' ||
+        (bub3Cur >= 25 && bub3Cur < bub3Prev - 1.2) ||
+        Boolean(recentTdiTepe),
+    },
+    {
+      label: 'Üst NW veya BB bant teması',
+      met:
+        (arr.close[evalIdx] >= nw.upper[evalIdx] * 0.997 || arr.close[evalIdx] >= bb.upper[evalIdx] * 0.997) &&
+        (evalBearCandle || closePosEval <= 0.55),
+    },
+    {
+      label: 'RSI/TDI/WT aşırı alım dönüşü',
+      met:
+        (rsiVal > 60 && rsiVal < rsiPrevEval) ||
+        (sk > 70 && sk < sd) ||
+        (wtVal > 40 && wtVal < wtPrevEval) ||
+        (tdiPlVal >= (tdiPoint?.vbHigh ?? 65) - 2 && tdiPlVal < tdiTslVal),
+    },
     { label: 'OBV veya CVD negatif teyit', met: obvSlopeDir === 'DOWN' || cvdDeltaRecent < 0 },
-    { label: 'Akıllı Ayı Diverjansı (TDI/RSI)', met: divRsi.bearish || divMacd.bearish || Boolean(recentTdiBearDiv) || struct.sweepBearish },
+    {
+      label: 'Akıllı Ayı Diverjansı (TDI/RSI)',
+      met: divRsi.bearish || divMacd.bearish || Boolean(recentTdiBearDiv) || struct.sweepBearish,
+    },
   ];
 
   const bullMet = bullChecklist.filter((i) => i.met).length;
@@ -1654,12 +1733,14 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   let radarLabel: 'ERKEN AL' | 'ERKEN SAT' | 'YOK' = 'YOK';
   let radarChecklist: EarlyRadarChecklistItem[] = bullChecklist;
   let radarStatusText = 'Belirgin erken dönüş koşulu yok';
+  const hasBullDivProof = divRsi.bullish || divMacd.bullish || Boolean(recentTdiBullDiv);
+  const hasBearDivProof = divRsi.bearish || divMacd.bearish || Boolean(recentTdiBearDiv);
 
-  if (bullMet >= 3 && bullMet > bearMet) {
+  if (bullMet >= 3 && bullMet > bearMet && (!adxBearDomEval || (evalBullCandle && (bullMet >= 4 || hasBullDivProof)))) {
     radarLabel = 'ERKEN AL';
     radarChecklist = bullChecklist;
     radarStatusText = bullMet >= 4 ? 'Dip birikimi güçleniyor — hacim/yapı teyidi bekleniyor' : 'Birikim teyidi bekleniyor';
-  } else if (bearMet >= 3 && bearMet > bullMet) {
+  } else if (bearMet >= 3 && bearMet > bullMet && (!adxBullDomEval || (evalBearCandle && (bearMet >= 4 || hasBearDivProof)))) {
     radarLabel = 'ERKEN SAT';
     radarChecklist = bearChecklist;
     radarStatusText = bearMet >= 4 ? 'Tepe dağıtımı güçleniyor — kırılım teyidi bekleniyor' : 'Dağıtım teyidi bekleniyor';
@@ -1679,8 +1760,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
 
   // Raw desired direction before gates
   let rawDir: TrendDirection = unifiedScore >= 58 ? 'AL' : unifiedScore <= 42 ? 'SAT' : 'NÖTR';
-  if (rawDir === 'NÖTR' && radarLabel === 'ERKEN AL') rawDir = 'AL';
-  if (rawDir === 'NÖTR' && radarLabel === 'ERKEN SAT') rawDir = 'SAT';
+  if (rawDir === 'NÖTR' && radarLabel === 'ERKEN AL' && (!adxBearDomEval || hasBullDivProof)) rawDir = 'AL';
+  if (rawDir === 'NÖTR' && radarLabel === 'ERKEN SAT' && (!adxBullDomEval || hasBearDivProof)) rawDir = 'SAT';
 
   // Hard Veto Gates (Section 5.3)
   const gates: GateStatus[] = [];

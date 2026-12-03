@@ -933,7 +933,10 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
 
       const hd = macro?.intelligence?.horizonDiagnosis;
       const horizonSummary = hd
-        ? [hd.daily, hd.weekly, hd.monthly].map((h) => `${h.label}: ${h.direction} (${h.score}/100)`).join(' | ')
+        ? [hd.fourHour, hd.daily, hd.weekly, hd.monthly]
+            .filter((h): h is NonNullable<typeof h> => Boolean(h))
+            .map((h) => `${h.label}: ${h.direction} (${h.score}/100)`)
+            .join(' | ')
         : undefined;
 
       setLoadingStage('Yapay zeka derin analiz raporu hazırlanıyor...');

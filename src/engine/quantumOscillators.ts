@@ -102,6 +102,8 @@ export function computeSmartFlowOscillator(
   const { delta } = calcCVD(arr.volume, arr.takerBuy);
   const volSma = calcSMA(arr.volume, 20);
   const rvol = calcRVOL(arr.volume, 20);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
+  const ema21 = calcEMA(arr.close, 21);
 
   const rawFlow = new Float64Array(n);
   const cvdPulseArr = new Float64Array(n);
@@ -129,6 +131,11 @@ export function computeSmartFlowOscillator(
     const flow = flowSmooth[i];
     const prevFlow = i > 0 ? flowSmooth[i - 1] : flow;
     const prevCmf = i > 0 ? cmf[i - 1] : cmf[i];
+    const adxVal = adxRes.adx[i] ?? 18;
+    const diP = adxRes.diPlus[i] ?? 20;
+    const diM = adxRes.diMinus[i] ?? 20;
+    const strongBear = adxVal >= 24 && diM > diP * 1.25 && arr.close[i] < ema21[i];
+    const strongBull = adxVal >= 24 && diP > diM * 1.25 && arr.close[i] > ema21[i];
 
     let sig: 'BİRİKİM' | 'DAĞITIM' | null = null;
     let str = 0;
@@ -136,18 +143,22 @@ export function computeSmartFlowOscillator(
     if (isClosed && i >= 24 && i - lastSigIdx >= 16) {
       const flowSlope2 = i >= 2 ? flow - flowSmooth[i - 2] : flow - prevFlow;
       const volOk = (rvol[i] || 1) >= 0.85;
+      const bullCandleConfirm = arr.close[i] > arr.open[i] && cmf[i] > 0.02;
+      const bearCandleConfirm = arr.close[i] < arr.open[i] && cmf[i] < -0.02;
       const bullHook =
         volOk &&
         flow > prevFlow + 3.8 &&
         flowSlope2 > 4.2 &&
         ((prevFlow <= -22 && cmf[i] > prevCmf) || (cmf[i] >= 0.045 && prevCmf < 0.045 && mfi[i] <= 62)) &&
-        cvdPulseArr[i] > 0;
+        cvdPulseArr[i] > 0 &&
+        (!strongBear || bullCandleConfirm);
       const bearHook =
         volOk &&
         flow < prevFlow - 3.8 &&
         flowSlope2 < -4.2 &&
         ((prevFlow >= 22 && cmf[i] < prevCmf) || (cmf[i] <= -0.045 && prevCmf > -0.045 && mfi[i] >= 38)) &&
-        cvdPulseArr[i] < 0;
+        cvdPulseArr[i] < 0 &&
+        (!strongBull || bearCandleConfirm);
 
       if (bullHook && (lastSigType !== 'BİRİKİM' || i - lastSigIdx >= 22)) {
         sig = 'BİRİKİM';
@@ -233,6 +244,9 @@ export function computeQuantumTrendOscillator(
   const vix = calcVixFix(arr.low, arr.close, 22);
   const ifr = calcInverseFisherRSI(arr.close, 5, 9);
   const rvol = calcRVOL(arr.volume, 20);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
+  const ema21 = calcEMA(arr.close, 21);
+  const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
 
   // Normalize squeeze histogram proportionally to recent amplitude so it overlays cleanly on -100..+100 WaveTrend scale
   let maxSqz = 1e-9;
@@ -254,6 +268,13 @@ export function computeQuantumTrendOscillator(
     const vixSpike = vix[i] >= 12;
     const twoBarPriorSqueeze =
       i >= 2 && sqz.squeezeOn[i - 1] === 1 && sqz.squeezeOn[i - 2] === 1;
+    const adxVal = adxRes.adx[i] ?? 18;
+    const diP = adxRes.diPlus[i] ?? 20;
+    const diM = adxRes.diMinus[i] ?? 20;
+    const strongBear = adxVal >= 24 && diM > diP * 1.25 && arr.close[i] < ema21[i];
+    const strongBull = adxVal >= 24 && diP > diM * 1.25 && arr.close[i] > ema21[i];
+    const isBullCandle = arr.close[i] > arr.open[i];
+    const isBearCandle = arr.close[i] < arr.open[i];
 
     let sig: QuantumTrendPoint['signal'] = null;
     if (isClosed && i >= 26 && i - lastSigIdx >= 15) {
@@ -262,16 +283,18 @@ export function computeQuantumTrendOscillator(
       const volOk = (rvol[i] || 1) >= 0.85;
       const sqzExpandingUp = sqz.momentum[i] > 0 && sqz.momentum[i] > sqz.momentum[Math.max(0, i - 1)];
       const sqzExpandingDown = sqz.momentum[i] < 0 && sqz.momentum[i] < sqz.momentum[Math.max(0, i - 1)];
+      const dipAllowed = isBullCandle && (!strongBear || (cmf[i] > 0 && arr.close[i] > ema21[i]));
+      const topAllowed = isBearCandle && (!strongBull || (cmf[i] < 0 && arr.close[i] < ema21[i]));
 
-      if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingUp && wt1 >= wt2 - 2) {
+      if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingUp && wt1 >= wt2 - 2 && (!strongBear || isBullCandle)) {
         sig = 'PATLAMA ↑';
-      } else if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingDown && wt1 <= wt2 + 2) {
+      } else if (twoBarPriorSqueeze && !squeezeOn && volOk && sqzExpandingDown && wt1 <= wt2 + 2 && (!strongBull || isBearCandle)) {
         sig = 'PATLAMA ↓';
-      } else if (vixSpike && wtCrossUp && wt1 <= -28 && (ifr[i] <= -0.35 || wt1 <= -45)) {
+      } else if (vixSpike && wtCrossUp && wt1 <= -28 && (ifr[i] <= -0.35 || wt1 <= -45) && dipAllowed) {
         sig = 'VİX DİP';
-      } else if (wtCrossUp && wt1 <= -48 && ifr[i] <= -0.35) {
+      } else if (wtCrossUp && wt1 <= -48 && ifr[i] <= -0.35 && dipAllowed) {
         sig = 'VİX DİP';
-      } else if (wtCrossDown && wt1 >= 55 && sqzExpandingDown && volOk) {
+      } else if (wtCrossDown && wt1 >= 55 && sqzExpandingDown && volOk && topAllowed) {
         sig = 'PATLAMA ↓';
       }
     }
@@ -385,6 +408,8 @@ export function computeCompositeReversalOscillator(
   const vix = calcVixFix(arr.low, arr.close, 22);
   const ema12 = calcEMA(arr.close, 12);
   const ema26 = calcEMA(arr.close, 26);
+  const ema21 = calcEMA(arr.close, 21);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
   const macdLine = new Float64Array(n);
   for (let i = 0; i < n; i++) macdLine[i] = ema12[i] - ema26[i];
   const macdSig = calcEMA(macdLine, 9);
@@ -453,14 +478,27 @@ export function computeCompositeReversalOscillator(
       const bullHook = crossUp || (comp > prevComp + 4.5 && minRecent <= -42);
       const bearHook = crossDown || (comp < prevComp - 4.5 && maxRecent >= 42);
 
-      const flowNotCrashing = cmf[i] > -0.14 || delta[i] > 0;
-      const flowNotSurging = cmf[i] < 0.14 || delta[i] < 0;
+      const adxVal = adxRes.adx[i] ?? 18;
+      const diP = adxRes.diPlus[i] ?? 20;
+      const diM = adxRes.diMinus[i] ?? 20;
+      const strongBear = adxVal >= 24 && diM > diP * 1.25 && arr.close[i] < ema21[i];
+      const strongBull = adxVal >= 24 && diP > diM * 1.25 && arr.close[i] > ema21[i];
+      const isBullCandle = arr.close[i] > arr.open[i];
+      const isBearCandle = arr.close[i] < arr.open[i];
+
+      const flowNotCrashing = strongBear
+        ? cmf[i] > 0.02 && delta[i] > 0 && isBullCandle
+        : cmf[i] > -0.10 || (delta[i] > 0 && cmf[i] > -0.16);
+      const flowNotSurging = strongBull
+        ? cmf[i] < -0.02 && delta[i] < 0 && isBearCandle
+        : cmf[i] < 0.10 || (delta[i] < 0 && cmf[i] < 0.16);
 
       if (
         bullHook &&
         minRecent <= -28 &&
         comp <= 15 &&
         rsi[i] <= 58 &&
+        isBullCandle &&
         flowNotCrashing &&
         (lastSigDir !== 'DİP AL' || i - lastSigIdx >= 12)
       ) {
@@ -473,6 +511,7 @@ export function computeCompositeReversalOscillator(
         maxRecent >= 28 &&
         comp >= -15 &&
         rsi[i] >= 42 &&
+        isBearCandle &&
         flowNotSurging &&
         (lastSigDir !== 'TEPE SAT' || i - lastSigIdx >= 12)
       ) {
@@ -501,14 +540,20 @@ export function computeCompositeReversalOscillator(
   }
 
   const last = series[n - 1];
+  const prevCompLast = series[Math.max(0, n - 2)]?.composite ?? last.composite;
+  const turningUpLast = last.composite > prevCompLast + 1.0 && last.composite > last.signalLine - 2;
+  const turningDnLast = last.composite < prevCompLast - 1.0 && last.composite < last.signalLine + 2;
+  const adxEnd = adxRes.adx[n - 1] ?? 18;
+  const bearEnd = adxEnd >= 24 && (adxRes.diMinus[n - 1] ?? 20) > (adxRes.diPlus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] < ema21[n - 1];
+  const bullEnd = adxEnd >= 24 && (adxRes.diPlus[n - 1] ?? 20) > (adxRes.diMinus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] > ema21[n - 1];
   const zone: CompositeReversalSummary['zone'] =
-    last.composite <= -42
+    last.composite <= -42 && turningUpLast && !bearEnd
       ? 'DİP ALIM BÖLGESİ'
-      : last.composite >= 42
+      : last.composite >= 42 && turningDnLast && !bullEnd
       ? 'TEPE SATIM BÖLGESİ'
-      : last.composite > last.signalLine + 2
+      : last.composite > last.signalLine + 2 && !bearEnd
       ? 'POZİTİF MOMENTUM'
-      : last.composite < last.signalLine - 2
+      : last.composite < last.signalLine - 2 || (last.composite <= -42 && !turningUpLast)
       ? 'NEGATİF MOMENTUM'
       : 'DENGE';
 
@@ -781,6 +826,9 @@ export function computeSchaffTrendCycle(
 
   const emaFast = calcEMA(arr.close, fastLen);
   const emaSlow = calcEMA(arr.close, slowLen);
+  const ema21 = calcEMA(arr.close, 21);
+  const adxRes = calcADX(arr.high, arr.low, arr.close, 14);
+  const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
   const macd = new Float64Array(n);
   for (let i = 0; i < n; i++) macd[i] = emaFast[i] - emaSlow[i];
 
@@ -825,6 +873,11 @@ export function computeSchaffTrendCycle(
     const macdCur = macd[i];
     const macdPrev = i > 0 ? macd[i - 1] : macdCur;
     const isClosed = candles[i]?.isClosed ?? true;
+    const adxVal = adxRes.adx[i] ?? 18;
+    const diP = adxRes.diPlus[i] ?? 20;
+    const diM = adxRes.diMinus[i] ?? 20;
+    const strongBear = adxVal >= 24 && diM > diP * 1.25 && arr.close[i] < ema21[i];
+    const strongBull = adxVal >= 24 && diP > diM * 1.25 && arr.close[i] > ema21[i];
     let signal: SchaffTrendCyclePoint['signal'] = null;
     let strength = 0;
 
@@ -832,11 +885,13 @@ export function computeSchaffTrendCycle(
       const turnSpeed = Math.abs(cur - prev);
       const macdSlopeBonus = Math.abs(macdCur - macdPrev) > Math.abs(macdCur) * 0.08 ? 6 : 2;
       const distBonus = Math.min(10, Math.abs(cur - 50) * 0.25);
+      const bullConfirm = !strongBear || (arr.close[i] > ema21[i] && cmf[i] > 0 && arr.close[i] > arr.open[i]);
+      const bearConfirm = !strongBull || (arr.close[i] < ema21[i] && cmf[i] < 0 && arr.close[i] < arr.open[i]);
 
-      if (prev <= 25 && cur > 25 && cur > prev && macdCur >= macdPrev && lastSigType !== 'STC AL') {
+      if (prev <= 25 && cur > 25 && cur > prev && macdCur >= macdPrev && bullConfirm && lastSigType !== 'STC AL') {
         signal = 'STC AL';
         strength = Math.round(clamp(58 + Math.min(20, turnSpeed * 0.85) + macdSlopeBonus + distBonus, 58, 95));
-      } else if (prev >= 75 && cur < 75 && cur < prev && macdCur <= macdPrev && lastSigType !== 'STC SAT') {
+      } else if (prev >= 75 && cur < 75 && cur < prev && macdCur <= macdPrev && bearConfirm && lastSigType !== 'STC SAT') {
         signal = 'STC SAT';
         strength = Math.round(clamp(58 + Math.min(20, turnSpeed * 0.85) + macdSlopeBonus + distBonus, 58, 95));
       }
@@ -859,14 +914,21 @@ export function computeSchaffTrendCycle(
 
   const lastStc = series[n - 1]?.stc ?? 50;
   const prevStc = series[Math.max(0, n - 2)]?.stc ?? lastStc;
+  const adxLast = adxRes.adx[n - 1] ?? 18;
+  const bearLast = adxLast >= 24 && (adxRes.diMinus[n - 1] ?? 20) > (adxRes.diPlus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] < ema21[n - 1];
+  const bullLast = adxLast >= 24 && (adxRes.diPlus[n - 1] ?? 20) > (adxRes.diMinus[n - 1] ?? 20) * 1.25 && arr.close[n - 1] > ema21[n - 1];
   const zone: SchaffTrendCycleSummary['zone'] =
-    lastStc <= 25
+    lastStc <= 25 && lastStc > prevStc + 0.8 && !bearLast
       ? 'AŞIRI SATIM DİP'
-      : lastStc >= 75
+      : lastStc <= 25
+      ? 'DÜŞÜŞ DÖNGÜSÜ'
+      : lastStc >= 75 && lastStc < prevStc - 0.8 && !bullLast
       ? 'AŞIRI ALIM DÖNÜŞ'
-      : lastStc > 50 || (lastStc > 25 && lastStc > prevStc + 1.5)
+      : lastStc >= 75
       ? 'YÜKSELİŞ DÖNGÜSÜ'
-      : lastStc < 50 || (lastStc < 75 && lastStc < prevStc - 1.5)
+      : lastStc > 50 || (lastStc > 25 && lastStc > prevStc + 1.5 && !bearLast)
+      ? 'YÜKSELİŞ DÖNGÜSÜ'
+      : lastStc < 50 || (lastStc < 75 && lastStc < prevStc - 1.5 && !bullLast)
       ? 'DÜŞÜŞ DÖNGÜSÜ'
       : 'NÖTR / GEÇİŞ';
 
@@ -917,14 +979,21 @@ export function computeSubPanelConfluence(params: {
     tags.push({ name, vote, detail });
   };
 
+  // 0. Regime (ADX / Chop) context first so counter-trend noise doesn't flip tags during ADX crashes
+  const regPt = marketRegimeSub[evalIdx];
+  const regAdx = regPt?.adx ?? 18;
+  const regChop = regPt?.chop ?? 50;
+  const adxBearDom = Boolean(regPt && regAdx >= 24 && regPt.diMinus > regPt.diPlus * 1.25);
+  const adxBullDom = Boolean(regPt && regAdx >= 24 && regPt.diPlus > regPt.diMinus * 1.25);
+
   // 1. Composite Reversal
   const compPt = compositeReversal.series[evalIdx];
   const compVal = compPt?.composite ?? compositeReversal.currentComposite;
   const compSl = compPt?.signalLine ?? compositeReversal.currentSignalLine;
   const compVote: 'AL' | 'SAT' | 'NÖTR' =
-    compPt?.signal === 'DİP AL' || (compVal > compSl + 2.5 && compVal <= 50)
+    compPt?.signal === 'DİP AL' || (compVal > compSl + 2.5 && compVal <= 50 && !adxBearDom)
       ? 'AL'
-      : compPt?.signal === 'TEPE SAT' || (compVal < compSl - 2.5 && compVal >= -50)
+      : compPt?.signal === 'TEPE SAT' || (compVal < compSl - 2.5 && compVal >= -50 && !adxBullDom) || (compVal <= -38 && adxBearDom)
       ? 'SAT'
       : 'NÖTR';
   pushTag('Bileşik', compVote, `${compVal >= 0 ? '+' : ''}${Math.round(compVal)}`);
@@ -932,9 +1001,9 @@ export function computeSubPanelConfluence(params: {
   // 2. Quantum Trend (WaveTrend + Squeeze)
   const qtPt = quantumTrend.series[evalIdx];
   const qtVote: 'AL' | 'SAT' | 'NÖTR' =
-    qtPt?.signal === 'PATLAMA ↑' || qtPt?.signal === 'VİX DİP' || (qtPt && qtPt.wt1 > qtPt.wt2 + 1.5 && qtPt.sqzHist > 4)
+    qtPt?.signal === 'PATLAMA ↑' || qtPt?.signal === 'VİX DİP' || (qtPt && qtPt.wt1 > qtPt.wt2 + 1.5 && qtPt.sqzHist > 4 && !adxBearDom)
       ? 'AL'
-      : qtPt?.signal === 'PATLAMA ↓' || (qtPt && qtPt.wt1 < qtPt.wt2 - 1.5 && qtPt.sqzHist < -4)
+      : qtPt?.signal === 'PATLAMA ↓' || (qtPt && qtPt.wt1 < qtPt.wt2 - 1.5 && qtPt.sqzHist < -4 && !adxBullDom)
       ? 'SAT'
       : 'NÖTR';
   pushTag(
@@ -968,19 +1037,16 @@ export function computeSubPanelConfluence(params: {
   const stcPrev = evalIdx > 0 ? stcSummary.series[evalIdx - 1] : stcPt;
   const stcVal = stcPt?.stc ?? stcSummary.currentStc;
   const stcVote: 'AL' | 'SAT' | 'NÖTR' =
-    stcPt?.signal === 'STC AL' || (stcPt && stcPrev && stcVal > stcPrev.stc + 1.5 && stcVal < 78) || stcVal >= 62
+    stcPt?.signal === 'STC AL' || (stcPt && stcPrev && stcVal > stcPrev.stc + 1.5 && stcVal < 78 && !adxBearDom) || (stcVal >= 62 && !adxBearDom)
       ? 'AL'
-      : stcPt?.signal === 'STC SAT' || (stcPt && stcPrev && stcVal < stcPrev.stc - 1.5 && stcVal > 22) || stcVal <= 38
+      : stcPt?.signal === 'STC SAT' || (stcPt && stcPrev && stcVal < stcPrev.stc - 1.5 && stcVal > 22 && !adxBullDom) || stcVal <= 38
       ? 'SAT'
       : 'NÖTR';
   pushTag('STC', stcVote, `${Math.round(stcVal)}`);
 
   // 6. Regime (ADX / Chop)
-  const regPt = marketRegimeSub[evalIdx];
-  const regAdx = regPt?.adx ?? 18;
-  const regChop = regPt?.chop ?? 50;
   const regVote: 'AL' | 'SAT' | 'NÖTR' =
-    regPt && regAdx >= 18.5 && regChop < 58
+    regPt && regAdx >= 18.5 && (regChop < 58 || regAdx >= 25)
       ? regPt.diPlus >= regPt.diMinus
         ? 'AL'
         : 'SAT'

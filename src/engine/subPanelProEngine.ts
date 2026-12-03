@@ -149,6 +149,35 @@ export function computeClassicComboSuite(
     const isBullCandle = arr.close[i] >= arr.open[i];
     const takerRatio = arr.volume[i] > 1e-12 ? arr.takerBuy[i] / arr.volume[i] : 0.5;
     const trendBull = ema21[i] >= ema50[i];
+    const closePos = (arr.close[i] - arr.low[i]) / span;
+    const adxVal = adxRes.adx[i];
+    const diPlus = adxRes.diPlus[i];
+    const diMinus = adxRes.diMinus[i];
+    const chopVal = chop[i];
+    const strongBearRegime =
+      adxVal >= 22 &&
+      diMinus > diPlus * 1.18 &&
+      arr.close[i] < ema21[i] &&
+      (ema21[i] <= ema50[i] || diMinus > diPlus * 1.38);
+    const strongBullRegime =
+      adxVal >= 22 &&
+      diPlus > diMinus * 1.18 &&
+      arr.close[i] > ema21[i] &&
+      (ema21[i] >= ema50[i] || diPlus > diMinus * 1.38);
+    const diBullConverging =
+      diPlus > adxRes.diPlus[i - 1] &&
+      diMinus < adxRes.diMinus[i - 1] &&
+      diPlus >= adxRes.diPlus[Math.max(0, i - 2)];
+    const diBearConverging =
+      diMinus > adxRes.diMinus[i - 1] &&
+      diPlus < adxRes.diPlus[i - 1] &&
+      diMinus >= adxRes.diMinus[Math.max(0, i - 2)];
+    const flowBullConfirm =
+      (cmf[i] > -0.01 && cvdDelta[i] > 0) ||
+      (cmf[i] >= 0.03 && mfi[i] > mfi[i - 1]);
+    const flowBearConfirm =
+      (cmf[i] < 0.01 && cvdDelta[i] < 0) ||
+      (cmf[i] <= -0.03 && mfi[i] < mfi[i - 1]);
     const macdRising = macd.hist[i] > macd.hist[i - 1];
     const macdFalling = macd.hist[i] < macd.hist[i - 1];
     const stochBullTurn = stoch.k[i] > stoch.k[i - 1] && (stoch.k[i] >= stoch.d[i] || stoch.k[i] <= 30);
@@ -209,7 +238,18 @@ export function computeClassicComboSuite(
       const crossUp50 = rsi[i - 1] <= 50 && rsi[i] > 50;
       const crossDn50 = rsi[i - 1] >= 50 && rsi[i] < 50;
 
-      if ((bullDiv || (crossUpEma && (rsi[i] <= 38 || bbOversold))) && (macdRising || stochBullTurn || rvol[i] >= 1.05 || lowerWickRatio >= 0.35)) {
+      const allowDipBuy =
+        !strongBearRegime ||
+        (isBullCandle &&
+          closePos >= 0.56 &&
+          (bullDiv || arr.close[i] > ema21[i] || (flowBullConfirm && macdRising && rsi[i] > rsi[i - 1])));
+      const allowTopSell =
+        !strongBullRegime ||
+        (!isBullCandle &&
+          closePos <= 0.44 &&
+          (bearDiv || arr.close[i] < ema21[i] || (flowBearConfirm && macdFalling && rsi[i] < rsi[i - 1])));
+
+      if (allowDipBuy && (bullDiv || (crossUpEma && (rsi[i] <= 38 || bbOversold))) && (macdRising || stochBullTurn || rvol[i] >= 1.05 || lowerWickRatio >= 0.35)) {
         const score =
           58 +
           (bullDiv ? 12 : 0) +
@@ -231,7 +271,7 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastRsiSig = i;
-      } else if ((bearDiv || (crossDnEma && (rsi[i] >= 62 || bbOverbought))) && (macdFalling || stochBearTurn || rvol[i] >= 1.05 || upperWickRatio >= 0.35)) {
+      } else if (allowTopSell && (bearDiv || (crossDnEma && (rsi[i] >= 62 || bbOverbought))) && (macdFalling || stochBearTurn || rvol[i] >= 1.05 || upperWickRatio >= 0.35)) {
         const score =
           58 +
           (bearDiv ? 12 : 0) +
@@ -289,7 +329,14 @@ export function computeClassicComboSuite(
       const kCrossUp = stoch.k[i - 1] <= stoch.d[i - 1] && stoch.k[i] > stoch.d[i];
       const kCrossDn = stoch.k[i - 1] >= stoch.d[i - 1] && stoch.k[i] < stoch.d[i];
 
-      if (kCrossUp && stoch.k[i - 1] <= 24 && rsi[i] <= 48 && (macdRising || isBullCandle || lowerWickRatio >= 0.35)) {
+      const allowStochDip =
+        !strongBearRegime ||
+        (isBullCandle && closePos >= 0.58 && flowBullConfirm && macdRising);
+      const allowStochTop =
+        !strongBullRegime ||
+        (!isBullCandle && closePos <= 0.42 && flowBearConfirm && macdFalling);
+
+      if (allowStochDip && kCrossUp && stoch.k[i - 1] <= 24 && rsi[i] <= 48 && (macdRising || (isBullCandle && closePos >= 0.56) || lowerWickRatio >= 0.4)) {
         const strengthPct = clampPct(64 + (stoch.k[i - 1] <= 12 ? 9 : 4) + (rsi[i] <= 35 ? 8 : 3) + (macdRising ? 6 : 0) + (cmf[i] > 0 ? 5 : 0));
         stochMarkers.push({
           time: c.time,
@@ -302,7 +349,7 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastStochSig = i;
-      } else if (kCrossDn && stoch.k[i - 1] >= 76 && rsi[i] >= 52 && (macdFalling || !isBullCandle || upperWickRatio >= 0.35)) {
+      } else if (allowStochTop && kCrossDn && stoch.k[i - 1] >= 76 && rsi[i] >= 52 && (macdFalling || (!isBullCandle && closePos <= 0.44) || upperWickRatio >= 0.4)) {
         const strengthPct = clampPct(64 + (stoch.k[i - 1] >= 88 ? 9 : 4) + (rsi[i] >= 65 ? 8 : 3) + (macdFalling ? 6 : 0) + (cmf[i] < 0 ? 5 : 0));
         stochMarkers.push({
           time: c.time,
@@ -353,7 +400,14 @@ export function computeClassicComboSuite(
       const zCrossUp = macd.macd[i - 1] <= 0 && macd.macd[i] > 0;
       const zCrossDn = macd.macd[i - 1] >= 0 && macd.macd[i] < 0;
 
-      if (mCrossUp && macd.macd[i] < 0 && rsi[i] <= 48 && (cmf[i] > -0.12 || takerRatio >= 0.51)) {
+      const allowMacdDip =
+        !strongBearRegime ||
+        (isBullCandle && closePos >= 0.56 && flowBullConfirm && (arr.close[i] > ema21[i] || bullDiv));
+      const allowMacdTop =
+        !strongBullRegime ||
+        (!isBullCandle && closePos <= 0.44 && flowBearConfirm && (arr.close[i] < ema21[i] || bearDiv));
+
+      if (allowMacdDip && mCrossUp && macd.macd[i] < 0 && rsi[i] <= 48 && (cmf[i] > -0.05 || takerRatio >= 0.52) && isBullCandle) {
         const strengthPct = clampPct(65 + (rsi[i] <= 36 ? 9 : 4) + (cmf[i] > 0.04 ? 7 : 0) + (rvol[i] >= 1.15 ? 6 : 0) + (wt.wt1[i] <= -30 ? 5 : 0));
         macdMarkers.push({
           time: c.time,
@@ -366,7 +420,7 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastMacdSig = i;
-      } else if (mCrossDn && macd.macd[i] > 0 && rsi[i] >= 52 && (cmf[i] < 0.12 || takerRatio <= 0.49)) {
+      } else if (allowMacdTop && mCrossDn && macd.macd[i] > 0 && rsi[i] >= 52 && (cmf[i] < 0.05 || takerRatio <= 0.48) && !isBullCandle) {
         const strengthPct = clampPct(65 + (rsi[i] >= 64 ? 9 : 4) + (cmf[i] < -0.04 ? 7 : 0) + (rvol[i] >= 1.15 ? 6 : 0) + (wt.wt1[i] >= 30 ? 5 : 0));
         macdMarkers.push({
           time: c.time,
@@ -417,15 +471,19 @@ export function computeClassicComboSuite(
       const bullAbsorb =
         cvdDelta[i] > 0 &&
         rvol[i] >= 1.25 &&
+        closePos >= 0.54 &&
         (lowerWickRatio >= 0.42 || takerRatio >= 0.58) &&
         rsi[i] <= 42 &&
-        mfi[i] <= 44;
+        mfi[i] <= 44 &&
+        (!strongBearRegime || (isBullCandle && cmf[i] >= -0.01 && macdRising));
       const bearAbsorb =
         cvdDelta[i] < 0 &&
         rvol[i] >= 1.25 &&
+        closePos <= 0.46 &&
         (upperWickRatio >= 0.42 || takerRatio <= 0.42) &&
         rsi[i] >= 58 &&
-        mfi[i] >= 56;
+        mfi[i] >= 56 &&
+        (!strongBullRegime || (!isBullCandle && cmf[i] <= 0.01 && macdFalling));
 
       if (bullAbsorb) {
         const strengthPct = clampPct(68 + (rvol[i] >= 1.6 ? 9 : 4) + (cmf[i] > 0 ? 6 : 2) + (rsi[i] <= 34 ? 7 : 3));
@@ -489,7 +547,14 @@ export function computeClassicComboSuite(
       const wtUp = wt.wt1[i - 1] <= wt.wt2[i - 1] && wt.wt1[i] > wt.wt2[i];
       const wtDn = wt.wt1[i - 1] >= wt.wt2[i - 1] && wt.wt1[i] < wt.wt2[i];
 
-      if (wtUp && wt.wt1[i] <= -46 && (mfi[i] <= 46 || rsi[i] <= 42 || macdRising)) {
+      const allowWtDip =
+        !strongBearRegime ||
+        (isBullCandle && closePos >= 0.58 && flowBullConfirm && (macdRising || bullDiv));
+      const allowWtTop =
+        !strongBullRegime ||
+        (!isBullCandle && closePos <= 0.42 && flowBearConfirm && (macdFalling || bearDiv));
+
+      if (allowWtDip && wtUp && wt.wt1[i] <= -46 && (mfi[i] <= 46 || rsi[i] <= 42) && macdRising && isBullCandle) {
         const strengthPct = clampPct(68 + (wt.wt1[i] <= -60 ? 10 : 4) + (rsi[i] <= 34 ? 7 : 2) + (mfi[i] <= 32 ? 6 : 0));
         wtMarkers.push({
           time: c.time,
@@ -502,7 +567,7 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastWtSig = i;
-      } else if (wtDn && wt.wt1[i] >= 46 && (mfi[i] >= 54 || rsi[i] >= 58 || macdFalling)) {
+      } else if (allowWtTop && wtDn && wt.wt1[i] >= 46 && (mfi[i] >= 54 || rsi[i] >= 58) && macdFalling && !isBullCandle) {
         const strengthPct = clampPct(68 + (wt.wt1[i] >= 60 ? 10 : 4) + (rsi[i] >= 66 ? 7 : 2) + (mfi[i] >= 68 ? 6 : 0));
         wtMarkers.push({
           time: c.time,
@@ -576,8 +641,16 @@ export function computeClassicComboSuite(
           lastSqzSig = i;
         }
       } else if (i - lastSqzSig >= 8 && sqz.squeezeOn[i] === 0) {
-        // Exhaustion turn after momentum climax
-        if (mom < 0 && prevMom < prev2Mom && mom > prevMom && rsi[i] <= 37 && isBullCandle) {
+        // Exhaustion turn after momentum climax — gated against active ADX/DI waterfall trends
+        if (
+          mom < 0 &&
+          prevMom < prev2Mom &&
+          mom > prevMom &&
+          rsi[i] <= 37 &&
+          isBullCandle &&
+          closePos >= 0.56 &&
+          (!strongBearRegime || (flowBullConfirm && arr.close[i] > ema21[i]))
+        ) {
           const strengthPct = clampPct(64 + (rsi[i] <= 30 ? 9 : 4) + (rvol[i] >= 1.15 ? 6 : 0) + (cmf[i] > 0 ? 5 : 0));
           sqzMarkers.push({
             time: c.time,
@@ -590,7 +663,15 @@ export function computeClassicComboSuite(
             barIndex: i,
           });
           lastSqzSig = i;
-        } else if (mom > 0 && prevMom > prev2Mom && mom < prevMom && rsi[i] >= 63 && !isBullCandle) {
+        } else if (
+          mom > 0 &&
+          prevMom > prev2Mom &&
+          mom < prevMom &&
+          rsi[i] >= 63 &&
+          !isBullCandle &&
+          closePos <= 0.44 &&
+          (!strongBullRegime || (flowBearConfirm && arr.close[i] < ema21[i]))
+        ) {
           const strengthPct = clampPct(64 + (rsi[i] >= 70 ? 9 : 4) + (rvol[i] >= 1.15 ? 6 : 0) + (cmf[i] < 0 ? 5 : 0));
           sqzMarkers.push({
             time: c.time,
@@ -611,7 +692,13 @@ export function computeClassicComboSuite(
     // 7. VOLUME + RVOL COMBO: RVOL Climax + Taker Ratio + Wick + RSI Context
     // =========================================================================
     if (i - lastVolSig >= 6 && volSma20[i] > 0) {
-      if (rvol[i] >= 1.75 && lowerWickRatio >= 0.42 && rsi[i] <= 42) {
+      if (
+        rvol[i] >= 1.75 &&
+        lowerWickRatio >= 0.44 &&
+        closePos >= 0.56 &&
+        rsi[i] <= 42 &&
+        (!strongBearRegime || (isBullCandle && takerRatio >= 0.53 && flowBullConfirm))
+      ) {
         const strengthPct = clampPct(69 + (rvol[i] >= 2.3 ? 10 : 5) + (takerRatio >= 0.52 ? 6 : 2) + (rsi[i] <= 32 ? 6 : 2));
         volMarkers.push({
           time: c.time,
@@ -624,7 +711,13 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastVolSig = i;
-      } else if (rvol[i] >= 1.75 && upperWickRatio >= 0.42 && rsi[i] >= 58) {
+      } else if (
+        rvol[i] >= 1.75 &&
+        upperWickRatio >= 0.44 &&
+        closePos <= 0.44 &&
+        rsi[i] >= 58 &&
+        (!strongBullRegime || (!isBullCandle && takerRatio <= 0.47 && flowBearConfirm))
+      ) {
         const strengthPct = clampPct(69 + (rvol[i] >= 2.3 ? 10 : 5) + (takerRatio <= 0.48 ? 6 : 2) + (rsi[i] >= 68 ? 6 : 2));
         volMarkers.push({
           time: c.time,
@@ -667,15 +760,22 @@ export function computeClassicComboSuite(
     }
 
     // =========================================================================
-    // 8. MARKET REGIME COMBO: ADX + DI+/DI- + CHOP + EMA21 + RSI
+    // 8. MARKET REGIME COMBO: ADX + DI+/DI- + CHOP + EMA21 + RSI + Flow
+    //    Strict Wilder alignment: ADX deceleration while DI- still dominates DI+
+    //    is NOT a DİP AL unless DI+/DI- converge, price reclaims structure,
+    //    and momentum + flow confirm!
     // =========================================================================
     if (i - lastMrSig >= 7) {
       const diCrossUp = adxRes.diPlus[i - 1] <= adxRes.diMinus[i - 1] && adxRes.diPlus[i] > adxRes.diMinus[i];
       const diCrossDn = adxRes.diPlus[i - 1] >= adxRes.diMinus[i - 1] && adxRes.diPlus[i] < adxRes.diMinus[i];
-      const trending = adxRes.adx[i] >= 18 && chop[i] < 57;
+      const trending = adxVal >= 19 && chopVal < 58;
+      const adx2BarRollover =
+        adxVal >= 34 &&
+        adxVal < adxRes.adx[i - 1] &&
+        adxRes.adx[i - 1] < adxRes.adx[Math.max(0, i - 2)];
 
-      if (trending && diCrossUp && arr.close[i] >= ema21[i] && rsi[i] >= 47) {
-        const strengthPct = clampPct(64 + (adxRes.adx[i] >= 25 ? 10 : 4) + (chop[i] < 48 ? 7 : 2) + (rvol[i] >= 1.1 ? 5 : 0));
+      if (trending && diCrossUp && arr.close[i] > ema21[i] && rsi[i] >= 48 && macdRising) {
+        const strengthPct = clampPct(65 + (adxVal >= 25 ? 10 : 4) + (chopVal < 48 ? 7 : 2) + (rvol[i] >= 1.1 ? 5 : 0));
         mrMarkers.push({
           time: c.time,
           position: 'belowBar',
@@ -687,8 +787,8 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastMrSig = i;
-      } else if (trending && diCrossDn && arr.close[i] <= ema21[i] && rsi[i] <= 53) {
-        const strengthPct = clampPct(64 + (adxRes.adx[i] >= 25 ? 10 : 4) + (chop[i] < 48 ? 7 : 2) + (rvol[i] >= 1.1 ? 5 : 0));
+      } else if (trending && diCrossDn && arr.close[i] < ema21[i] && rsi[i] <= 52 && macdFalling) {
+        const strengthPct = clampPct(65 + (adxVal >= 25 ? 10 : 4) + (chopVal < 48 ? 7 : 2) + (rvol[i] >= 1.1 ? 5 : 0));
         mrMarkers.push({
           time: c.time,
           position: 'aboveBar',
@@ -700,8 +800,17 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastMrSig = i;
-      } else if (adxRes.adx[i] >= 36 && adxRes.adx[i] < adxRes.adx[i - 1] && adxRes.diMinus[i] > adxRes.diPlus[i] && rsi[i] <= 32 && isBullCandle) {
-        const strengthPct = clampPct(66 + (rsi[i] <= 26 ? 9 : 4) + (rvol[i] >= 1.2 ? 6 : 0));
+      } else if (
+        adx2BarRollover &&
+        diMinus > diPlus &&
+        diBullConverging &&
+        rsi[i] <= 38 &&
+        rsi[i] > rsi[i - 1] &&
+        macdRising &&
+        flowBullConfirm &&
+        (arr.close[i] > ema21[i] || (isBullCandle && closePos >= 0.66 && arr.close[i] > arr.high[i - 1]))
+      ) {
+        const strengthPct = clampPct(68 + (rsi[i] <= 28 ? 8 : 4) + (rvol[i] >= 1.2 ? 6 : 0) + (arr.close[i] > ema21[i] ? 5 : 0));
         mrMarkers.push({
           time: c.time,
           position: 'belowBar',
@@ -713,8 +822,17 @@ export function computeClassicComboSuite(
           barIndex: i,
         });
         lastMrSig = i;
-      } else if (adxRes.adx[i] >= 36 && adxRes.adx[i] < adxRes.adx[i - 1] && adxRes.diPlus[i] > adxRes.diMinus[i] && rsi[i] >= 68 && !isBullCandle) {
-        const strengthPct = clampPct(66 + (rsi[i] >= 74 ? 9 : 4) + (rvol[i] >= 1.2 ? 6 : 0));
+      } else if (
+        adx2BarRollover &&
+        diPlus > diMinus &&
+        diBearConverging &&
+        rsi[i] >= 62 &&
+        rsi[i] < rsi[i - 1] &&
+        macdFalling &&
+        flowBearConfirm &&
+        (arr.close[i] < ema21[i] || (!isBullCandle && closePos <= 0.34 && arr.close[i] < arr.low[i - 1]))
+      ) {
+        const strengthPct = clampPct(68 + (rsi[i] >= 72 ? 8 : 4) + (rvol[i] >= 1.2 ? 6 : 0) + (arr.close[i] < ema21[i] ? 5 : 0));
         mrMarkers.push({
           time: c.time,
           position: 'aboveBar',
@@ -731,6 +849,21 @@ export function computeClassicComboSuite(
   }
 
   const lastIdx = n - 1;
+  const adxNow = adxRes.adx[lastIdx];
+  const diPNow = adxRes.diPlus[lastIdx];
+  const diMNow = adxRes.diMinus[lastIdx];
+  const chopNow = chop[lastIdx];
+  const strongBearNow =
+    adxNow >= 22 &&
+    diMNow > diPNow * 1.18 &&
+    arr.close[lastIdx] < ema21[lastIdx] &&
+    (ema21[lastIdx] <= ema50[lastIdx] || diMNow > diPNow * 1.38);
+  const strongBullNow =
+    adxNow >= 22 &&
+    diPNow > diMNow * 1.18 &&
+    arr.close[lastIdx] > ema21[lastIdx] &&
+    (ema21[lastIdx] >= ema50[lastIdx] || diPNow > diMNow * 1.38);
+
   const finalize = (
     markers: SubPanelComboMarker[],
     fallbackVerdict: { action: string; tone: 'BULL' | 'BEAR' | 'WARN' | 'NEUTRAL'; strengthPct: number; detail: string },
@@ -738,45 +871,61 @@ export function computeClassicComboSuite(
   ): ClassicComboResult => {
     const lastSig = markers.length > 0 ? markers[markers.length - 1] : null;
     const barsAgo = lastSig ? lastIdx - lastSig.barIndex : null;
-    const isRecent = lastSig && barsAgo !== null && barsAgo <= 5;
+    const sigTone: 'BULL' | 'BEAR' | 'WARN' = lastSig
+      ? lastSig.action.includes('AL') || lastSig.action === 'PATLAMA AL'
+        ? 'BULL'
+        : lastSig.action.includes('SAT') || lastSig.action === 'KIRILIM SAT'
+        ? 'BEAR'
+        : 'WARN'
+      : 'WARN';
+    const contradictsLive =
+      lastSig !== null &&
+      ((sigTone === 'BULL' && (fallbackVerdict.tone === 'BEAR' || strongBearNow)) ||
+        (sigTone === 'BEAR' && (fallbackVerdict.tone === 'BULL' || strongBullNow)));
+    const isRecent = Boolean(lastSig && barsAgo !== null && barsAgo <= 4 && !contradictsLive);
     return {
       markers,
-      latestAction: isRecent ? lastSig.action : fallbackVerdict.action,
-      latestTone: isRecent
-        ? lastSig.action.includes('AL') || lastSig.action === 'PATLAMA AL'
-          ? 'BULL'
-          : lastSig.action.includes('SAT') || lastSig.action === 'KIRILIM SAT'
-          ? 'BEAR'
-          : 'WARN'
-        : fallbackVerdict.tone,
-      latestStrengthPct: isRecent ? lastSig.strengthPct : fallbackVerdict.strengthPct,
+      latestAction: isRecent && lastSig ? lastSig.action : fallbackVerdict.action,
+      latestTone: isRecent ? sigTone : fallbackVerdict.tone,
+      latestStrengthPct: isRecent && lastSig ? lastSig.strengthPct : fallbackVerdict.strengthPct,
       latestDetail: fallbackVerdict.detail,
       barsAgo,
       ...extra,
     };
   };
 
-  // Fallback live directional biases when no marker occurred in the last 5 closed bars
+  // Fallback live directional biases — never claim DİP AL / TEPE SAT while falling/rising unhooked in an ADX trend
   const rNow = rsi[lastIdx];
+  const rPrev = rsi[Math.max(0, lastIdx - 1)];
   const rEmaNow = rsiEma[lastIdx];
   const rsiFallback = (() => {
-    if (rNow <= 32) {
+    if (
+      rNow <= 34 &&
+      rNow > rPrev &&
+      (rNow > rEmaNow || macd.hist[lastIdx] > macd.hist[Math.max(0, lastIdx - 1)]) &&
+      (!strongBearNow || arr.close[lastIdx] > ema21[lastIdx] || cmf[lastIdx] > 0.02)
+    ) {
       return {
         action: 'DİP AL',
         tone: 'BULL' as const,
-        strengthPct: clampPct(68 + (32 - rNow) * 1.4 + (macd.hist[lastIdx] > macd.hist[lastIdx - 1] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)} · BB Alt ${rsiBb.lower[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
+        strengthPct: clampPct(66 + (34 - rNow) * 1.2 + (macd.hist[lastIdx] > macd.hist[lastIdx - 1] ? 6 : 0)),
+        detail: `RSI ${rNow.toFixed(1)}↑ · BB Alt ${rsiBb.lower[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
       };
     }
-    if (rNow >= 68) {
+    if (
+      rNow >= 66 &&
+      rNow < rPrev &&
+      (rNow < rEmaNow || macd.hist[lastIdx] < macd.hist[Math.max(0, lastIdx - 1)]) &&
+      (!strongBullNow || arr.close[lastIdx] < ema21[lastIdx] || cmf[lastIdx] < -0.02)
+    ) {
       return {
         action: 'TEPE SAT',
         tone: 'BEAR' as const,
-        strengthPct: clampPct(68 + (rNow - 68) * 1.4 + (macd.hist[lastIdx] < macd.hist[lastIdx - 1] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)} · BB Üst ${rsiBb.upper[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
+        strengthPct: clampPct(66 + (rNow - 66) * 1.2 + (macd.hist[lastIdx] < macd.hist[lastIdx - 1] ? 6 : 0)),
+        detail: `RSI ${rNow.toFixed(1)}↓ · BB Üst ${rsiBb.upper[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
       };
     }
-    if (rNow > rEmaNow && rNow >= 52 && macd.hist[lastIdx] >= 0) {
+    if (rNow > rEmaNow && rNow >= 51 && macd.hist[lastIdx] >= 0 && !strongBearNow) {
       return {
         action: 'AL',
         tone: 'BULL' as const,
@@ -784,12 +933,12 @@ export function computeClassicComboSuite(
         detail: `RSI ${rNow.toFixed(1)} > EMA9 ${rEmaNow.toFixed(1)} · MACD+`,
       };
     }
-    if (rNow < rEmaNow && rNow <= 48 && macd.hist[lastIdx] <= 0) {
+    if ((rNow < rEmaNow && rNow <= 49 && macd.hist[lastIdx] <= 0) || (strongBearNow && rNow <= 45)) {
       return {
         action: 'SAT',
         tone: 'BEAR' as const,
         strengthPct: clampPct(58 + (50 - rNow) * 0.9 + (stoch.k[lastIdx] < stoch.d[lastIdx] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)} < EMA9 ${rEmaNow.toFixed(1)} · MACD-`,
+        detail: `RSI ${rNow.toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)} · ${rNow <= 32 ? 'Aşırı Satım Baskısı' : 'MACD-'}`,
       };
     }
     return {
@@ -801,25 +950,36 @@ export function computeClassicComboSuite(
   })();
 
   const kNow = stoch.k[lastIdx];
+  const kPrevNow = stoch.k[Math.max(0, lastIdx - 1)];
   const dNow = stoch.d[lastIdx];
   const stochFallback = (() => {
-    if (kNow <= 22 && kNow >= dNow) {
+    if (
+      kNow <= 24 &&
+      kNow > dNow &&
+      kNow > kPrevNow &&
+      (!strongBearNow || (rNow > rPrev && cmf[lastIdx] > 0 && arr.close[lastIdx] > arr.open[lastIdx]))
+    ) {
       return {
         action: 'DİP AL',
         tone: 'BULL' as const,
-        strengthPct: clampPct(68 + (25 - kNow) * 0.8 + (rNow <= 42 ? 7 : 0)),
-        detail: `K ${kNow.toFixed(1)} · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        strengthPct: clampPct(66 + (25 - kNow) * 0.8 + (rNow <= 42 ? 7 : 0)),
+        detail: `K ${kNow.toFixed(1)}↑ · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
       };
     }
-    if (kNow >= 78 && kNow <= dNow) {
+    if (
+      kNow >= 76 &&
+      kNow < dNow &&
+      kNow < kPrevNow &&
+      (!strongBullNow || (rNow < rPrev && cmf[lastIdx] < 0 && arr.close[lastIdx] < arr.open[lastIdx]))
+    ) {
       return {
         action: 'TEPE SAT',
         tone: 'BEAR' as const,
-        strengthPct: clampPct(68 + (kNow - 75) * 0.8 + (rNow >= 58 ? 7 : 0)),
-        detail: `K ${kNow.toFixed(1)} · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        strengthPct: clampPct(66 + (kNow - 75) * 0.8 + (rNow >= 58 ? 7 : 0)),
+        detail: `K ${kNow.toFixed(1)}↓ · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
       };
     }
-    if (kNow > dNow + 3 && rNow >= 50) {
+    if (kNow > dNow + 3 && rNow >= 50 && !strongBearNow) {
       return {
         action: 'AL',
         tone: 'BULL' as const,
@@ -827,12 +987,12 @@ export function computeClassicComboSuite(
         detail: `K ${kNow.toFixed(1)} > D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
       };
     }
-    if (dNow > kNow + 3 && rNow <= 50) {
+    if ((dNow > kNow + 3 && rNow <= 50) || (strongBearNow && rNow <= 45)) {
       return {
         action: 'SAT',
         tone: 'BEAR' as const,
-        strengthPct: clampPct(58 + Math.min(18, (dNow - kNow) * 0.6) + (macd.hist[lastIdx] < 0 ? 5 : 0)),
-        detail: `K ${kNow.toFixed(1)} < D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        strengthPct: clampPct(58 + Math.min(18, Math.abs(dNow - kNow) * 0.6) + (macd.hist[lastIdx] < 0 ? 5 : 0)),
+        detail: `K ${kNow.toFixed(1)} · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
       };
     }
     return {
@@ -848,8 +1008,8 @@ export function computeClassicComboSuite(
   const mhNow = macd.hist[lastIdx];
   const mhPrev = macd.hist[lastIdx - 1];
   const macdFallback = (() => {
-    if (mNow > msNow && mhNow >= mhPrev) {
-      const isDip = mNow < 0 && rNow <= 46;
+    if (mNow > msNow && mhNow > mhPrev && (!strongBearNow || (arr.close[lastIdx] > ema21[lastIdx] && cmf[lastIdx] > 0))) {
+      const isDip = mNow < 0 && rNow <= 46 && cmf[lastIdx] >= -0.01;
       return {
         action: isDip ? 'DİP AL' : 'AL',
         tone: 'BULL' as const,
@@ -857,8 +1017,8 @@ export function computeClassicComboSuite(
         detail: `MACD ${mNow.toFixed(2)} · Sig ${msNow.toFixed(2)} · Hist ${mhNow >= 0 ? '+' : ''}${mhNow.toFixed(2)}`,
       };
     }
-    if (mNow < msNow && mhNow <= mhPrev) {
-      const isTepe = mNow > 0 && rNow >= 54;
+    if ((mNow < msNow && mhNow <= mhPrev) || (strongBearNow && mNow < 0 && mhNow <= 0)) {
+      const isTepe = mNow > 0 && rNow >= 54 && !strongBullNow;
       return {
         action: isTepe ? 'TEPE SAT' : 'SAT',
         tone: 'BEAR' as const,
@@ -902,25 +1062,36 @@ export function computeClassicComboSuite(
   })();
 
   const wt1Now = wt.wt1[lastIdx];
+  const wt1Prev = wt.wt1[Math.max(0, lastIdx - 1)];
   const wt2Now = wt.wt2[lastIdx];
   const wtFallback = (() => {
-    if (wt1Now <= -48) {
+    if (
+      wt1Now <= -44 &&
+      wt1Now > wt1Prev &&
+      (wt1Now >= wt2Now || macd.hist[lastIdx] > macd.hist[Math.max(0, lastIdx - 1)]) &&
+      (!strongBearNow || cmf[lastIdx] > 0.01 || arr.close[lastIdx] > ema21[lastIdx])
+    ) {
       return {
         action: 'DİP AL',
         tone: 'BULL' as const,
-        strengthPct: clampPct(68 + Math.min(18, (-wt1Now - 45) * 0.6) + (wt1Now >= wt2Now ? 7 : 0)),
-        detail: `WT1 ${wt1Now.toFixed(1)} · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        strengthPct: clampPct(66 + Math.min(18, (-wt1Now - 40) * 0.5) + (wt1Now >= wt2Now ? 7 : 0)),
+        detail: `WT1 ${wt1Now.toFixed(1)}↑ · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
       };
     }
-    if (wt1Now >= 48) {
+    if (
+      wt1Now >= 44 &&
+      wt1Now < wt1Prev &&
+      (wt1Now <= wt2Now || macd.hist[lastIdx] < macd.hist[Math.max(0, lastIdx - 1)]) &&
+      (!strongBullNow || cmf[lastIdx] < -0.01 || arr.close[lastIdx] < ema21[lastIdx])
+    ) {
       return {
         action: 'TEPE SAT',
         tone: 'BEAR' as const,
-        strengthPct: clampPct(68 + Math.min(18, (wt1Now - 45) * 0.6) + (wt1Now <= wt2Now ? 7 : 0)),
-        detail: `WT1 ${wt1Now.toFixed(1)} · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        strengthPct: clampPct(66 + Math.min(18, (wt1Now - 40) * 0.5) + (wt1Now <= wt2Now ? 7 : 0)),
+        detail: `WT1 ${wt1Now.toFixed(1)}↓ · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
       };
     }
-    if (wt1Now > wt2Now + 2 && macd.hist[lastIdx] > 0) {
+    if (wt1Now > wt2Now + 2 && macd.hist[lastIdx] > 0 && !strongBearNow) {
       return {
         action: 'AL',
         tone: 'BULL' as const,
@@ -928,11 +1099,11 @@ export function computeClassicComboSuite(
         detail: `WT1 ${wt1Now.toFixed(1)} > WT2 ${wt2Now.toFixed(1)}`,
       };
     }
-    if (wt2Now > wt1Now + 2 && macd.hist[lastIdx] < 0) {
+    if ((wt2Now > wt1Now + 2 && macd.hist[lastIdx] < 0) || (strongBearNow && wt1Now < wt2Now + 4)) {
       return {
         action: 'SAT',
         tone: 'BEAR' as const,
-        strengthPct: clampPct(58 + Math.min(16, (wt2Now - wt1Now) * 0.8)),
+        strengthPct: clampPct(58 + Math.min(16, Math.abs(wt2Now - wt1Now) * 0.8)),
         detail: `WT1 ${wt1Now.toFixed(1)} < WT2 ${wt2Now.toFixed(1)}`,
       };
     }
@@ -1009,12 +1180,8 @@ export function computeClassicComboSuite(
     };
   })();
 
-  const adxNow = adxRes.adx[lastIdx];
-  const diPNow = adxRes.diPlus[lastIdx];
-  const diMNow = adxRes.diMinus[lastIdx];
-  const chopNow = chop[lastIdx];
   const mrFallback = (() => {
-    if (chopNow > 61.8) {
+    if (chopNow > 61.8 && adxNow < 26) {
       return {
         action: 'YATAY',
         tone: 'WARN' as const,
@@ -1070,19 +1237,42 @@ export function resolveSubPanelLiveVerdict(
   panel: SubPanelType | null,
   classic: ClassicComboSuite | null,
   overlays: {
-    stcSummary: { currentStc: number; zone: string; lastSignal: { type: string; strength: number; barsAgo: number } | null };
+    stcSummary: {
+      currentStc: number;
+      zone: string;
+      lastSignal: { type: string; strength: number; barsAgo: number } | null;
+      series?: { stc: number }[];
+    };
     qqeMod: { currentQqeLine: number; currentHist: number; zone: string; lastSignal: { type: string; strength: number; barsAgo: number } | null };
-    compositeReversal: { currentComposite: number; currentSignalLine: number; zone: string; lastSignal: { type: string; strength: number; barsAgo: number } | null };
+    compositeReversal: {
+      currentComposite: number;
+      currentSignalLine: number;
+      zone: string;
+      lastSignal: { type: string; strength: number; barsAgo: number } | null;
+      series?: { composite: number; signalLine: number }[];
+    };
     smartFlow: { currentFlow: number; currentCmf: number; currentMfi: number; phase: string; lastSignal: { type: string; strength: number; barsAgo: number } | null };
-    quantumTrend: { currentWt1: number; currentWt2: number; squeezeActive: boolean; phase: string; lastSignal: { type: string; barsAgo: number; strength?: number } | null };
+    quantumTrend: {
+      currentWt1: number;
+      currentWt2: number;
+      squeezeActive: boolean;
+      phase: string;
+      lastSignal: { type: string; barsAgo: number; strength?: number } | null;
+      series?: { wt1: number; wt2: number }[];
+    };
     marketRegimeSub: { adx: number; diPlus: number; diMinus: number; chop: number }[];
     nqSuite: {
       reversalMatrix: { currentBottomScore: number; currentTopScore: number; lastCandidate: { type: string; time: number; score: number; price: number } | null };
       flowPulse: { currentFlowScore?: number; currentRvol: number; lastFlowSignal?: { type: string; barsAgo: number } | null };
-      momentumVector: { currentM: number; currentVelocity: number; lastAction?: { type: string; barsAgo: number } | null };
+      momentumVector: { currentM: number; currentVelocity: number; currentAccel?: number; lastAction?: { type: string; barsAgo: number } | null };
       divergenceGraph: { lastEvent: { kind: string; lagBars: number; strength: number } | null };
       pressureRadar: { oiPriceRegime: string; fundingRatePct: number | null; takerBuySellRatio: number | null; completenessPct: number };
-      impulseCompression: { currentComposite: number; currentPhase: string; lastSignal?: { type: string; barsAgo: number } | null };
+      impulseCompression: {
+        currentComposite: number;
+        currentPhase: string;
+        lastSignal?: { type: string; barsAgo: number } | null;
+        series?: { acc: number; impulse: number }[];
+      };
       probabilityCompass: { isInsufficientSample: boolean; currentPNetWin: number | null; similarSamples: number };
     };
   } | null,
@@ -1114,16 +1304,30 @@ export function resolveSubPanelLiveVerdict(
 
   if (!overlays) return null;
 
+  const mrArr = overlays.marketRegimeSub ?? [];
+  const lastMr = mrArr.length > 0 ? mrArr[mrArr.length - 1] : null;
+  const adxBearTrend = Boolean(lastMr && lastMr.adx >= 24 && lastMr.diMinus > lastMr.diPlus * 1.25);
+  const adxBullTrend = Boolean(lastMr && lastMr.adx >= 24 && lastMr.diPlus > lastMr.diMinus * 1.25);
+
   switch (panel) {
     case 'STC': {
       const s = overlays.stcSummary;
       const sig = s.lastSignal;
-      const isRecent = sig && sig.barsAgo <= 5;
-      const bull = isRecent ? sig.type.includes('AL') : s.zone.includes('DİP') || s.zone.includes('YÜKSELİŞ');
-      const bear = isRecent ? sig.type.includes('SAT') : s.zone.includes('ALIM') || s.zone.includes('DÜŞÜŞ');
-      const pct = isRecent ? clampPct(sig.strength) : s.currentStc <= 25 ? clampPct(66 + (25 - s.currentStc)) : s.currentStc >= 75 ? clampPct(66 + (s.currentStc - 75)) : clampPct(54 + Math.abs(s.currentStc - 50) * 0.4);
+      const stcSeries = s.series ?? [];
+      const curStc = stcSeries.length > 0 ? stcSeries[stcSeries.length - 1].stc : s.currentStc;
+      const prevStc = stcSeries.length > 1 ? stcSeries[stcSeries.length - 2].stc : curStc;
+      const turningUp = curStc > prevStc + 0.8;
+      const turningDn = curStc < prevStc - 0.8;
+      const isRecent = sig && sig.barsAgo <= 4 && !(sig.type === 'STC AL' && adxBearTrend && !turningUp) && !(sig.type === 'STC SAT' && adxBullTrend && !turningDn);
+      const dipTurn = curStc <= 25 && turningUp && !adxBearTrend;
+      const topTurn = curStc >= 75 && turningDn && !adxBullTrend;
+      const bull = isRecent ? sig!.type.includes('AL') : dipTurn || (curStc > 50 && !turningDn && !adxBearTrend) || (curStc > 25 && turningUp && !adxBearTrend);
+      const bear = isRecent ? sig!.type.includes('SAT') : topTurn || (curStc < 50 && !turningUp && !adxBullTrend) || (curStc < 75 && turningDn) || (curStc <= 25 && !turningUp);
+      const pct = isRecent
+        ? clampPct(sig!.strength)
+        : clampPct(55 + Math.abs(curStc - 50) * 0.55 + (adxBearTrend && bear ? 6 : adxBullTrend && bull ? 6 : 0));
       return {
-        verdict: s.currentStc <= 25 && bull ? 'DİP AL' : s.currentStc >= 75 && bear ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: dipTurn || (isRecent && sig?.type === 'STC AL' && curStc <= 35) ? 'DİP AL' : topTurn || (isRecent && sig?.type === 'STC SAT' && curStc >= 65) ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
         detail: `STC ${s.currentStc}`,
@@ -1147,11 +1351,18 @@ export function resolveSubPanelLiveVerdict(
     case 'COMPOSITE_REVERSAL': {
       const c = overlays.compositeReversal;
       const sig = c.lastSignal;
-      const isRecent = sig && sig.barsAgo <= 5;
-      const bull = isRecent ? sig.type.includes('AL') : c.zone.includes('DİP') || c.zone.includes('POZİTİF');
-      const bear = isRecent ? sig.type.includes('SAT') : c.zone.includes('TEPE') || c.zone.includes('NEGATİF');
-      const pct = isRecent ? clampPct(sig.strength) : clampPct(55 + Math.min(36, Math.abs(c.currentComposite) * 0.48));
-      const verdict = c.zone.includes('DİP') || (isRecent && sig?.type === 'DİP AL') ? 'DİP AL' : c.zone.includes('TEPE') || (isRecent && sig?.type === 'TEPE SAT') ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
+      const cSeries = c.series ?? [];
+      const curC = cSeries.length > 0 ? cSeries[cSeries.length - 1].composite : c.currentComposite;
+      const prevC = cSeries.length > 1 ? cSeries[cSeries.length - 2].composite : curC;
+      const turningUp = curC > prevC + 1.5;
+      const turningDn = curC < prevC - 1.5;
+      const isRecent = sig && sig.barsAgo <= 4 && !(sig.type === 'DİP AL' && adxBearTrend && !turningUp) && !(sig.type === 'TEPE SAT' && adxBullTrend && !turningDn);
+      const bullDip = (curC <= -38 && turningUp && !adxBearTrend) || (isRecent && sig?.type === 'DİP AL');
+      const bearTop = (curC >= 38 && turningDn && !adxBullTrend) || (isRecent && sig?.type === 'TEPE SAT');
+      const bull = bullDip || (c.currentComposite > c.currentSignalLine + 2 && !adxBearTrend);
+      const bear = bearTop || c.currentComposite < c.currentSignalLine - 2 || (curC <= -38 && !turningUp && adxBearTrend);
+      const pct = isRecent ? clampPct(sig!.strength) : clampPct(55 + Math.min(36, Math.abs(c.currentComposite) * 0.48));
+      const verdict = bullDip ? 'DİP AL' : bearTop ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
       return {
         verdict,
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
@@ -1163,11 +1374,18 @@ export function resolveSubPanelLiveVerdict(
     case 'TDI_PRO': {
       const t = assessment?.tdiPro;
       if (!t) return null;
-      const bull = t.stateLabel.includes('DİP') || t.stateLabel.includes('AL') || t.currentPl > t.currentTsl + 2;
-      const bear = t.stateLabel.includes('TEPE') || t.stateLabel.includes('SAT') || t.currentTsl > t.currentPl + 2;
+      const tSeries = t.series ?? [];
+      const curPl = tSeries.length > 0 ? tSeries[tSeries.length - 1].rsiPl : t.currentPl;
+      const prevPl = tSeries.length > 1 ? tSeries[tSeries.length - 2].rsiPl : curPl;
+      const turningUp = curPl > prevPl + 0.6;
+      const turningDn = curPl < prevPl - 0.6;
+      const bull = (t.currentPl > t.currentTsl + 1.8 && (!adxBearTrend || t.currentPl > t.currentMbl)) || (t.currentPl <= 34 && turningUp && t.currentPl >= t.currentTsl && !adxBearTrend);
+      const bear = t.currentTsl > t.currentPl + 1.8 || (t.currentPl <= 35 && !turningUp && adxBearTrend) || (t.currentPl >= 66 && turningDn && !adxBullTrend);
+      const dipAllowed = t.currentPl <= 34 && turningUp && t.currentPl > t.currentTsl && !adxBearTrend;
+      const topAllowed = t.currentPl >= 66 && turningDn && t.currentPl < t.currentTsl && !adxBullTrend;
       const pct = clampPct(58 + Math.min(24, Math.abs(t.currentPl - t.currentTsl) * 2.5) + (t.currentPl <= 34 || t.currentPl >= 66 ? 8 : 0));
       return {
-        verdict: t.currentPl <= 34 && bull ? 'DİP AL' : t.currentPl >= 66 && bear ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: dipAllowed ? 'DİP AL' : topAllowed ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
         detail: `PL ${t.currentPl.toFixed(1)} · TSL ${t.currentTsl.toFixed(1)}`,
@@ -1178,11 +1396,13 @@ export function resolveSubPanelLiveVerdict(
       const ep = assessment?.earlyPulse;
       if (!ep) return null;
       const sig = ep.lastSignal;
-      const bull = ep.phase.includes('YÜKSELİŞ') || ep.phase.includes('DİP');
-      const bear = ep.phase.includes('DÜŞÜŞ') || ep.phase.includes('TEPE');
-      const pct = sig && sig.barsAgo <= 5 ? clampPct(sig.strength) : clampPct(55 + Math.min(34, Math.abs(ep.currentValue) * 0.65));
+      const bull = (ep.phase.includes('YÜKSELİŞ') || ep.phase.includes('DİP')) && (!adxBearTrend || ep.currentValue > ep.currentSignalLine + 6);
+      const bear = ep.phase.includes('DÜŞÜŞ') || ep.phase.includes('TEPE') || (adxBearTrend && ep.currentValue < -15 && ep.leadImpulse <= 0);
+      const pct = sig && sig.barsAgo <= 4 && !((sig.type === 'DİP' || sig.type === 'ÖN AL') && bear)
+        ? clampPct(sig.strength)
+        : clampPct(55 + Math.min(34, Math.abs(ep.currentValue) * 0.65));
       return {
-        verdict: ep.phase.includes('DİP') ? 'DİP AL' : ep.phase.includes('TEPE') ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: ep.phase.includes('DİP') && !bear ? 'DİP AL' : ep.phase.includes('TEPE') && !bull ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
         detail: `Skor ${ep.currentValue >= 0 ? '+' : ''}${ep.currentValue}`,
@@ -1192,8 +1412,8 @@ export function resolveSubPanelLiveVerdict(
     case 'SMART_FLOW': {
       const sf = overlays.smartFlow;
       const sig = sf.lastSignal;
-      const bull = sf.phase.includes('BİRİKİM') || sf.currentFlow >= 20;
-      const bear = sf.phase.includes('DAĞITIM') || sf.currentFlow <= -20;
+      const bull = (sf.phase.includes('BİRİKİM') || sf.currentFlow >= 20) && sf.currentCmf >= 0;
+      const bear = (sf.phase.includes('DAĞITIM') || sf.currentFlow <= -20) && sf.currentCmf <= 0;
       const pct = sig && sig.barsAgo <= 5 ? clampPct(sig.strength) : clampPct(56 + Math.min(32, Math.abs(sf.currentFlow) * 0.55));
       return {
         verdict: bull ? 'BİRİKİM AL' : bear ? 'DAĞITIM SAT' : 'DENGELİ',
@@ -1206,10 +1426,17 @@ export function resolveSubPanelLiveVerdict(
     case 'QUANTUM_TREND': {
       const qt = overlays.quantumTrend;
       const sig = qt.lastSignal;
-      const bull = qt.currentWt1 <= -45 || qt.currentWt1 > qt.currentWt2 + 2;
-      const bear = qt.currentWt1 >= 45 || qt.currentWt2 > qt.currentWt1 + 2;
+      const qSeries = qt.series ?? [];
+      const curWt1 = qSeries.length > 0 ? qSeries[qSeries.length - 1].wt1 : qt.currentWt1;
+      const prevWt1 = qSeries.length > 1 ? qSeries[qSeries.length - 2].wt1 : curWt1;
+      const turningUp = curWt1 > prevWt1 + 0.8;
+      const turningDn = curWt1 < prevWt1 - 0.8;
+      const dipReady = qt.currentWt1 <= -46 && turningUp && qt.currentWt1 >= qt.currentWt2 && !adxBearTrend;
+      const topReady = qt.currentWt1 >= 46 && turningDn && qt.currentWt1 <= qt.currentWt2 && !adxBullTrend;
+      const bull = dipReady || (qt.currentWt1 > qt.currentWt2 + 2 && (!adxBearTrend || turningUp));
+      const bear = topReady || qt.currentWt2 > qt.currentWt1 + 2 || (qt.currentWt1 <= -46 && !turningUp);
       const pct = sig?.strength ? clampPct(sig.strength) : clampPct(58 + Math.min(32, Math.abs(qt.currentWt1) * 0.48));
-      const verdict = qt.squeezeActive ? 'SIKIŞMA' : qt.currentWt1 <= -48 ? 'DİP AL' : qt.currentWt1 >= 48 ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
+      const verdict = qt.squeezeActive ? 'SIKIŞMA' : dipReady ? 'DİP AL' : topReady ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
       return {
         verdict,
         tone: qt.squeezeActive ? 'WARN' : bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
@@ -1222,11 +1449,18 @@ export function resolveSubPanelLiveVerdict(
     case 'BUB3': {
       const b = assessment?.bub3;
       if (!b) return null;
-      const bull = b.stateLabel === 'AŞIRI SATIM' || b.currentValue <= -22;
-      const bear = b.stateLabel === 'AŞIRI ALIM' || b.currentValue >= 22;
+      const bSeries = b.series ?? [];
+      const curVal = bSeries.length > 0 ? bSeries[bSeries.length - 1].bub3 : b.currentValue;
+      const prevVal = bSeries.length > 1 ? bSeries[bSeries.length - 2].bub3 : curVal;
+      const turningUp = curVal > prevVal + 1.5;
+      const turningDn = curVal < prevVal - 1.5;
+      const dipTurn = b.currentValue <= -34 && turningUp && !adxBearTrend;
+      const topTurn = b.currentValue >= 34 && turningDn && !adxBullTrend;
+      const bull = dipTurn || (b.currentValue >= 14 && !turningDn && !adxBearTrend);
+      const bear = topTurn || (b.currentValue <= -14 && (!turningUp || adxBearTrend));
       const pct = clampPct(56 + Math.min(35, Math.abs(b.currentValue) * 0.72));
       return {
-        verdict: b.stateLabel === 'AŞIRI SATIM' ? 'DİP AL' : b.stateLabel === 'AŞIRI ALIM' ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: dipTurn ? 'DİP AL' : topTurn ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
         detail: `Güç ${b.currentValue >= 0 ? '+' : ''}${b.currentValue}`,
@@ -1235,12 +1469,12 @@ export function resolveSubPanelLiveVerdict(
     }
     case 'NQ_REVERSAL_MATRIX': {
       const rm = overlays.nqSuite.reversalMatrix;
-      const bull = rm.currentBottomScore >= 60;
-      const bear = rm.currentTopScore >= 60;
+      const bull = rm.currentBottomScore >= 65 && (!adxBearTrend || rm.currentBottomScore >= 76);
+      const bear = rm.currentTopScore >= 65 && (!adxBullTrend || rm.currentTopScore >= 76);
       const pct = bull ? clampPct(rm.currentBottomScore) : bear ? clampPct(rm.currentTopScore) : clampPct(Math.max(50, rm.currentBottomScore, rm.currentTopScore));
       return {
-        verdict: bull ? 'DİP AL' : bear ? 'TEPE SAT' : 'NÖTR',
-        tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
+        verdict: bull ? 'DİP AL' : bear ? 'TEPE SAT' : adxBearTrend ? 'SAT' : adxBullTrend ? 'AL' : 'NÖTR',
+        tone: bull ? 'BULL' : bear ? 'BEAR' : adxBearTrend ? 'BEAR' : adxBullTrend ? 'BULL' : 'NEUTRAL',
         strengthPct: pct,
         detail: `Dip ${rm.currentBottomScore} · Tepe ${rm.currentTopScore}`,
         lastSignalText: rm.lastCandidate ? `${rm.lastCandidate.type} %${clampPct(rm.lastCandidate.score)}` : null,
@@ -1249,11 +1483,13 @@ export function resolveSubPanelLiveVerdict(
     case 'NQ_FLOW_PULSE': {
       const fp = overlays.nqSuite.flowPulse;
       const fs = fp.currentFlowScore ?? 0;
-      const bull = fs >= 22;
-      const bear = fs <= -22;
+      const recentDip = fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 2 && fp.lastFlowSignal.type === 'DİP AL' && !adxBearTrend;
+      const recentTop = fp.lastFlowSignal && fp.lastFlowSignal.barsAgo <= 2 && fp.lastFlowSignal.type === 'TEPE SAT' && !adxBullTrend;
+      const bull = recentDip || fs >= 22;
+      const bear = recentTop || fs <= -22;
       const pct = clampPct(54 + Math.min(38, Math.abs(fs) * 0.55) + (fp.currentRvol >= 1.3 ? 5 : 0));
       return {
-        verdict: fs >= 55 ? 'DİP AL' : fs <= -55 ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'DENGELİ',
+        verdict: recentDip ? 'DİP AL' : recentTop ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'DENGELİ',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
         detail: `Akış ${fs >= 0 ? '+' : ''}${fs} · RVOL ${fp.currentRvol.toFixed(2)}×`,
@@ -1263,7 +1499,19 @@ export function resolveSubPanelLiveVerdict(
     case 'NQ_MOMENTUM_VECTOR': {
       const mv = overlays.nqSuite.momentumVector;
       const mPct = mv.currentM * 100;
-      const verdict = mPct <= -45 ? 'DİP AL' : mPct >= 45 ? 'TEPE SAT' : mPct >= 15 ? 'AL' : mPct <= -15 ? 'SAT' : 'NÖTR';
+      const vel = mv.currentVelocity;
+      const acc = mv.currentAccel ?? 0;
+      const dipTurn = mPct <= -45 && vel > 0.04 && acc > 0 && !adxBearTrend;
+      const topTurn = mPct >= 45 && vel < -0.04 && acc < 0 && !adxBullTrend;
+      const verdict = dipTurn
+        ? 'DİP AL'
+        : topTurn
+        ? 'TEPE SAT'
+        : mPct >= 15 && (!adxBearTrend || vel > 0.05)
+        ? 'AL'
+        : mPct <= -15
+        ? 'SAT'
+        : 'NÖTR';
       const tone = verdict.includes('AL') ? 'BULL' : verdict.includes('SAT') ? 'BEAR' : 'NEUTRAL';
       const pct = clampPct(52 + Math.min(40, Math.abs(mPct) * 0.65));
       return {
@@ -1306,8 +1554,23 @@ export function resolveSubPanelLiveVerdict(
     case 'NQ_IMPULSE_COMPRESSION': {
       const ic = overlays.nqSuite.impulseCompression;
       const score = Math.round(ic.currentComposite * 100);
+      const icSeries = ic.series ?? [];
+      const lastIc = icSeries.length > 0 ? icSeries[icSeries.length - 1] : null;
+      const acc = lastIc?.acc ?? 0;
       const isSqueeze = ic.currentPhase === 'SIKIŞMA';
-      const verdict = isSqueeze ? 'SIKIŞMA' : score >= 65 ? 'TEPE SAT' : score <= -65 ? 'DİP AL' : score >= 25 ? 'PATLAMA AL' : score <= -25 ? 'KIRILIM SAT' : 'NÖTR';
+      const dipTurn = score <= -65 && acc > 0.3 && !adxBearTrend;
+      const topTurn = score >= 65 && acc < -0.3 && !adxBullTrend;
+      const verdict = isSqueeze
+        ? 'SIKIŞMA'
+        : dipTurn
+        ? 'DİP AL'
+        : topTurn
+        ? 'TEPE SAT'
+        : score >= 25
+        ? 'PATLAMA AL'
+        : score <= -25
+        ? 'KIRILIM SAT'
+        : 'NÖTR';
       const tone = isSqueeze ? 'WARN' : verdict.includes('AL') ? 'BULL' : verdict.includes('SAT') ? 'BEAR' : 'NEUTRAL';
       const pct = clampPct(54 + Math.min(38, Math.abs(score) * 0.55));
       return {

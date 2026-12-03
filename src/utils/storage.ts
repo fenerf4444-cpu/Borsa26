@@ -72,7 +72,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   weights: { ...DEFAULT_WEIGHTS },
   indicatorParams: {
     nwBandwidth: 8.0,
-    nwMultiplier: 2.3,
+    nwMultiplier: 2.75,
     atrMultiplier: 2.0,
     bub3Smoothing: 3,
     minBarsBetweenMarkers: 6,

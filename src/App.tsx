@@ -92,7 +92,7 @@ import { AnalysisView } from './components/AnalysisView';
 import { AiAnalysisView } from './components/AiAnalysisView';
 import { AiCommanderView } from './components/ai/AiCommanderView';
 import { fetchAuthSession } from './services/aiCommander';
-import { DataHubView } from './components/DataHubView';
+import { QuantIntelligenceView } from './components/QuantIntelligenceView';
 import { SettingsView } from './components/SettingsView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 
@@ -1921,21 +1921,21 @@ export default function App() {
           </ModuleErrorBoundary>
         )}
 
-        {activeTab === 'VERİ_MERKEZİ' && (
-          <ModuleErrorBoundary name="Veri Merkezi">
-            <DataHubView
+        {activeTab === 'QUANT' && (
+          <ModuleErrorBoundary name="Quant Intelligence">
+            <QuantIntelligenceView
               symbol={symbol}
-              timeframe={timeframe}
-              theme={settings.theme}
-              candles={candles}
-              assessment={assessment}
+              watchlist={watchlist}
+              allSymbols={universe}
+              tickers={tickers}
+              orderBook={liveDepth}
+              derivatives={liveDerivatives}
               macro={enrichedMacro}
-              onOpenChartTab={() => setActiveTab('GRAFİK')}
-              onApplyDatasetCandles={(dsCandles, label) => {
-                setCandles(dsCandles);
-                setDataSource(`Dataset Lab · ${label}`);
-                setActiveTab('GRAFİK');
-              }}
+              assessment={assessment}
+              aiReports={Object.values(aiReports)}
+              ledger={ledger}
+              onSelectSymbol={handleSelectSymbol}
+              onOpenCoinChart={handleOpenCoin}
             />
           </ModuleErrorBoundary>
         )}
@@ -1952,6 +1952,20 @@ export default function App() {
                 setLedger(loadSignalLedger());
                 setSignalLocks(loadSignalLocks());
                 setCalibrationModel(loadCalibrationModel());
+              }}
+              dataHubProps={{
+                symbol,
+                timeframe,
+                theme: settings.theme,
+                candles,
+                assessment,
+                macro: enrichedMacro,
+                onOpenChartTab: () => setActiveTab('GRAFİK'),
+                onApplyDatasetCandles: (dsCandles, label) => {
+                  setCandles(dsCandles);
+                  setDataSource(`Dataset Lab · ${label}`);
+                  setActiveTab('GRAFİK');
+                },
               }}
               cloudUser={
                 cloudUser
