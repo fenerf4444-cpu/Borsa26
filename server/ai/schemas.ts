@@ -44,6 +44,36 @@ export const CommanderIntentSchema = z.enum([
 
 export type CommanderIntent = z.infer<typeof CommanderIntentSchema>;
 
+export const ClientContextSchema = z.object({
+  temporalTopIndicators: z
+    .array(
+      z.object({
+        key: z.string().max(60),
+        label: z.string().max(100),
+        accuracyPct: z.number(),
+        vote: z.enum(['AL', 'SAT', 'NÖTR']),
+      })
+    )
+    .max(8)
+    .optional(),
+  formations: z
+    .array(
+      z.object({
+        name: z.string().max(100),
+        direction: z.enum(['AL', 'SAT', 'NÖTR']),
+        confidence: z.number(),
+        status: z.string().max(40).optional(),
+      })
+    )
+    .max(6)
+    .optional(),
+  fibSummary: z.string().max(180).optional(),
+  utNadarayaHeadline: z.string().max(180).optional(),
+  nqSuiteSummary: z.string().max(220).optional(),
+  unifiedScore: z.number().optional(),
+  confidence: z.number().optional(),
+});
+
 export const CommanderChatRequestSchema = z.object({
   message: z.string().min(1).max(1000),
   symbol: z.string().max(24).optional(),
@@ -57,6 +87,186 @@ export const CommanderChatRequestSchema = z.object({
   positionId: z.string().max(120).optional(),
   candidateId: z.string().max(120).optional(),
   conversationId: z.string().max(120).optional(),
+  clientContext: ClientContextSchema.optional(),
+});
+
+const RetrospectiveEngineRowSchema = z.object({
+  name: z.string().max(100),
+  total: z.number(),
+  wins: z.number(),
+  winRate: z.number(),
+  avgMoveAtr: z.number(),
+  role: z.enum(['AL_SAT', 'TEPE_DIP', 'ERKEN', 'INDIKATOR']),
+  summaryTr: z.string().max(200),
+});
+
+export const RetrospectiveAuditSchema = z.object({
+  symbol: z.string().max(24).optional(),
+  timeframe: z.string().max(10).optional(),
+  evaluatedBars: z.number(),
+  alSat: z.object({
+    totalTrades: z.number(),
+    wins: z.number(),
+    winRate: z.number(),
+    outOfSampleWinRate: z.number(),
+    profitFactor: z.number().nullable(),
+    expectancyR: z.number(),
+    maxDrawdownPct: z.number(),
+  }),
+  tepeDip: z.object({
+    total: z.number(),
+    wins: z.number(),
+    winRate: z.number(),
+    avgMoveAtr: z.number(),
+    chopWinRate: z.number(),
+    trendWinRate: z.number(),
+    earlyCaptureRate: z.number(),
+    byEngine: z.array(RetrospectiveEngineRowSchema).max(8),
+  }),
+  earlySignals: z.object({
+    total: z.number(),
+    wins: z.number(),
+    winRate: z.number(),
+    avgMoveAtr: z.number(),
+    chopWinRate: z.number(),
+    trendWinRate: z.number(),
+    earlyCaptureRate: z.number(),
+    falseInChopCount: z.number(),
+    byEngine: z.array(RetrospectiveEngineRowSchema).max(8),
+  }),
+  indicators: z.array(RetrospectiveEngineRowSchema).max(16),
+  formations: z.object({
+    totalEvaluated: z.number(),
+    wins: z.number(),
+    overallWinRate: z.number(),
+    avgR: z.number(),
+    byFormation: z
+      .array(
+        z.object({
+          id: z.string().max(80),
+          name: z.string().max(120),
+          category: z.string().max(60),
+          total: z.number(),
+          wins: z.number(),
+          winRate: z.number(),
+          avgR: z.number(),
+        })
+      )
+      .max(32),
+    activeFormations: z
+      .array(
+        z.object({
+          name: z.string().max(120),
+          category: z.string().max(60),
+          direction: z.enum(['YUKARI', 'AŞAĞI']),
+          stage: z.enum(['TAMAMLANDI', 'OLUŞUYOR']),
+          confidence: z.number(),
+        })
+      )
+      .max(8),
+  }),
+  failurePatterns: z.array(z.string().max(160)).max(8),
+  diagnosticsTr: z.array(z.string().max(260)).max(10),
+});
+
+export const AiCalibrateRequestSchema = z.object({
+  symbol: z.string().min(3).max(24).default('BTCUSDT'),
+  timeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).default('1h'),
+  currentWeights: z.object({
+    trendB: z.number(),
+    momentumC: z.number(),
+    volumeD: z.number(),
+    derivativesE: z.number(),
+    contextF: z.number(),
+    whaleG: z.number(),
+    orderFlowH: z.number(),
+    onChainI: z.number(),
+  }),
+  currentParams: z.object({
+    nwBandwidth: z.number(),
+    nwMultiplier: z.number(),
+    atrMultiplier: z.number(),
+    bub3Smoothing: z.number(),
+    minBarsBetweenMarkers: z.number(),
+  }),
+  currentConfidenceThreshold: z.number().min(55).max(92),
+  backtestStats: z
+    .object({
+      totalTrades: z.number().optional(),
+      winRate: z.number().optional(),
+      outOfSampleWinRate: z.number().optional(),
+      profitFactor: z.number().nullable().optional(),
+      expectancyR: z.number().optional(),
+      maxDrawdownPct: z.number().optional(),
+      netReturnPct: z.number().optional(),
+    })
+    .nullable()
+    .optional(),
+  ledgerSummary: z
+    .object({
+      total: z.number().optional(),
+      accuracyPct: z.number().optional(),
+      netR: z.number().optional(),
+      avgMfeR: z.number().optional(),
+      avgMaeR: z.number().optional(),
+      topFailureReasons: z.array(z.object({ tag: z.string(), count: z.number() })).optional(),
+    })
+    .nullable()
+    .optional(),
+  clientContext: ClientContextSchema.optional(),
+  retrospectiveAudit: RetrospectiveAuditSchema.nullable().optional(),
+  goalPreset: z
+    .enum(['BALANCED', 'REDUCE_FALSE_SIGNALS', 'TREND_FOCUS', 'SCALP_FAST', 'CRASH_PROTECTION'])
+    .optional(),
+  goalPromptTr: z.string().max(320).optional(),
+  macroSummary: z
+    .object({
+      tone: z.string().max(80).optional(),
+      score: z.number().optional(),
+      rotation: z.string().max(120).optional(),
+    })
+    .nullable()
+    .optional(),
+  recentTradesSample: z
+    .array(
+      z.object({
+        direction: z.enum(['AL', 'SAT']),
+        outcome: z.string().max(40),
+        rMultiple: z.number(),
+      })
+    )
+    .max(12)
+    .optional(),
+});
+
+export const AiCalibrationApplyRequestSchema = z.object({
+  symbol: z.string().min(3).max(24).default('BTCUSDT'),
+  timeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).default('1h'),
+  source: z.enum(['GEMINI_AI', 'WALK_FORWARD']).default('WALK_FORWARD'),
+  weights: z.object({
+    trendB: z.number(),
+    momentumC: z.number(),
+    volumeD: z.number(),
+    derivativesE: z.number(),
+    contextF: z.number(),
+    whaleG: z.number(),
+    orderFlowH: z.number(),
+    onChainI: z.number(),
+  }),
+  indicatorParams: z.object({
+    nwBandwidth: z.number(),
+    nwMultiplier: z.number(),
+    atrMultiplier: z.number(),
+    bub3Smoothing: z.number(),
+    minBarsBetweenMarkers: z.number(),
+  }),
+  confidenceThreshold: z.number().min(55).max(92),
+  strategyNameTr: z.string().max(100).optional(),
+  riskModeTr: z.string().max(60).optional(),
+  expectedImpactTr: z.string().max(320).optional(),
+  diagnosisTr: z.string().max(900).optional(),
+  changesTr: z.array(z.string().max(240)).max(6).optional(),
+  indicatorFocus: z.array(z.string().max(140)).max(6).optional(),
 });
 
 export const ScanRequestSchema = z.object({

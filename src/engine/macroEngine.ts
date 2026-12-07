@@ -77,6 +77,15 @@ function interpretAssetSignal(key: MacroAssetKey, trend: 'YÜKSELİŞ' | 'DÜŞ�
   return 'DXY yatay seyrediyor — makro kur etkisi nötr.';
 }
 
+function findCloseAtOrBeforeTs(candles: Candle[], targetTs: number): number | null {
+  if (!candles || candles.length === 0) return null;
+  if (targetTs <= candles[0].time) return candles[0].close;
+  for (let i = candles.length - 1; i >= 0; i--) {
+    if (candles[i].time <= targetTs) return candles[i].close;
+  }
+  return candles[0].close;
+}
+
 export function analyzeMacroAsset(
   key: MacroAssetKey,
   title: string,
@@ -86,26 +95,30 @@ export function analyzeMacroAsset(
   source: string
 ): MacroAssetTechnicals | null {
   if (!candles || candles.length < 35) return null;
-  const arr = candlesToArrays(candles);
+  const sorted = [...candles].sort((a, b) => a.time - b.time);
+  const arr = candlesToArrays(sorted);
   const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
   const ut = calcUTBot(arr.high, arr.low, arr.close, 1.8, 10);
   const ema21 = calcEMA(arr.close, 21);
   const ema50 = calcEMA(arr.close, 50);
   const rsi = calcRSI(arr.close, 14);
-  const bub3 = computeBub3(candles, arr, 3, 6);
+  const bub3 = computeBub3(sorted, arr, 3, 6);
 
-  const idx = candles.length - 1;
+  const idx = sorted.length - 1;
   const lastClose = arr.close[idx];
+  const lastTs = arr.time[idx];
 
-  // Approximate 24h & 7d bar lookback using median bar delta
-  const dt = idx >= 2 ? Math.max(60, arr.time[idx] - arr.time[idx - 1]) : 14400;
-  const bars24h = Math.max(1, Math.min(idx, Math.round(86400 / dt)));
-  const bars7d = Math.max(1, Math.min(idx, Math.round((86400 * 7) / dt)));
+  // Calendar-exact UTC timestamp lookbacks (handles DXY market gaps & mixed 4H/1D cadences cleanly)
+  const prev24h = findCloseAtOrBeforeTs(sorted, lastTs - 86400) ?? lastClose;
+  const prev7d = findCloseAtOrBeforeTs(sorted, lastTs - 7 * 86400) ?? lastClose;
+  const prev14d = findCloseAtOrBeforeTs(sorted, lastTs - 14 * 86400) ?? lastClose;
+  const prev30d = findCloseAtOrBeforeTs(sorted, lastTs - 30 * 86400) ?? lastClose;
 
-  const prev24h = arr.close[Math.max(0, idx - bars24h)];
-  const prev7d = arr.close[Math.max(0, idx - bars7d)];
-  const changePct24h = prev24h > 0 ? Number((((lastClose - prev24h) / prev24h) * 100).toFixed(2)) : 0;
-  const changePct7d = prev7d > 0 ? Number((((lastClose - prev7d) / prev7d) * 100).toFixed(2)) : 0;
+  const pct = (base: number) => (base > 0 ? Number((((lastClose - base) / base) * 100).toFixed(2)) : 0);
+  const changePct24h = pct(prev24h);
+  const changePct7d = pct(prev7d);
+  const changePct14d = pct(prev14d);
+  const changePct30d = pct(prev30d);
 
   const stDir: 1 | -1 = st.direction[idx] === 1 ? 1 : -1;
   const utDir: 1 | -1 = ut.direction[idx] === 1 ? 1 : -1;
@@ -128,14 +141,16 @@ export function analyzeMacroAsset(
     subtitle,
     unit,
     source,
-    lastValue: Number(lastClose.toFixed(unit === '%' ? 2 : 2)),
+    lastValue: Number(lastClose.toFixed(2)),
     changePct24h,
     changePct7d,
+    changePct14d,
+    changePct30d,
     trend,
     supertrendDir: stDir,
     utBotDir: utDir,
     emaAligned,
-    rsi: candles.length >= 20 && Number.isFinite(rsi[idx]) ? Number(rsi[idx].toFixed(1)) : null,
+    rsi: sorted.length >= 20 && Number.isFinite(rsi[idx]) ? Number(rsi[idx].toFixed(1)) : null,
     bub3Value: bub3.currentValue,
     bub3State: bub3.stateLabel,
     lastAlertType: bub3.lastAlert?.type ?? null,
@@ -144,22 +159,28 @@ export function analyzeMacroAsset(
   };
 }
 
-function interpolateCloseAt(candles: Candle[], targetTime: number): number | null {
+function toUtcDayStart(tsSec: number): number {
+  return Math.floor(tsSec / 86400) * 86400;
+}
+
+function getCloseAtUtcDay(candles: Candle[], dayStartSec: number): { close: number; exactDay: boolean } | null {
   if (!candles || candles.length === 0) return null;
-  if (targetTime <= candles[0].time) return candles[0].close;
-  if (targetTime >= candles[candles.length - 1].time) return candles[candles.length - 1].close;
-  let lo = 0;
-  let hi = candles.length - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (candles[mid].time <= targetTime) lo = mid;
-    else hi = mid;
+  const dayEnd = dayStartSec + 86399;
+  let bestSameDay: Candle | null = null;
+  let latestPrior: Candle | null = null;
+  for (const c of candles) {
+    if (c.time <= dayEnd) {
+      latestPrior = c;
+      if (c.time >= dayStartSec) {
+        bestSameDay = c;
+      }
+    } else {
+      break;
+    }
   }
-  const c0 = candles[lo];
-  const c1 = candles[hi];
-  const dt = c1.time - c0.time;
-  if (dt <= 0) return c0.close;
-  return c0.close + ((c1.close - c0.close) * (targetTime - c0.time)) / dt;
+  if (bestSameDay) return { close: bestSameDay.close, exactDay: true };
+  if (latestPrior) return { close: latestPrior.close, exactDay: false };
+  return null;
 }
 
 function calcAlignedCorrelation(
@@ -170,34 +191,33 @@ function calcAlignedCorrelation(
   if (!a || !b || a.length < 10 || b.length < 6) return { r: 0, n: 0 };
   const sA = [...a].sort((x, y) => x.time - y.time);
   const sB = [...b].sort((x, y) => x.time - y.time);
-  const endTs = Math.min(sA[sA.length - 1].time, sB[sB.length - 1].time + 86400);
-  const startTs = endTs - windowDays * 86400;
-  const subA = sA.filter((c) => c.time >= startTs && c.time <= endTs);
-  if (subA.length < 7) return { r: 0, n: 0 };
+  const endDayUtc = toUtcDayStart(Math.max(sA[sA.length - 1].time, sB[sB.length - 1].time));
+  const minOverlapDay = toUtcDayStart(Math.min(sA[sA.length - 1].time, sB[sB.length - 1].time + 3 * 86400));
+  const anchorEndDay = Math.min(endDayUtc, minOverlapDay);
+  const startDayUtc = anchorEndDay - windowDays * 86400;
+
+  const points: { a: number; b: number; bExact: boolean }[] = [];
+  for (let d = startDayUtc; d <= anchorEndDay; d += 86400) {
+    const valA = getCloseAtUtcDay(sA, d);
+    const valB = getCloseAtUtcDay(sB, d);
+    if (valA && valB && valA.close > 0 && valB.close > 0) {
+      points.push({ a: valA.close, b: valB.close, bExact: valB.exactDay });
+    }
+  }
+  if (points.length < 6) return { r: 0, n: 0 };
+
   const xs: number[] = [];
   const ys: number[] = [];
-  for (let i = 1; i < subA.length; i++) {
-    const curA = subA[i].close;
-    const prevA = subA[i - 1].close;
-    const curB = interpolateCloseAt(sB, subA[i].time);
-    const prevB = interpolateCloseAt(sB, subA[i - 1].time);
-    if (
-      curA <= 0 ||
-      prevA <= 0 ||
-      curB === null ||
-      prevB === null ||
-      curB <= 0 ||
-      prevB <= 0 ||
-      !Number.isFinite(curB) ||
-      !Number.isFinite(prevB)
-    ) {
-      continue;
-    }
-    xs.push(Math.log(curA / prevA));
-    ys.push(Math.log(curB / prevB));
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    // Skip zero-change carry-forward weekend days on DXY so correlation isn't artificially diluted
+    if (!curr.bExact && Math.abs(curr.b - prev.b) < 1e-12) continue;
+    xs.push(Math.log(curr.a / prev.a));
+    ys.push(Math.log(curr.b / prev.b));
   }
   const n = xs.length;
-  if (n < 6) return { r: 0, n };
+  if (n < 5) return { r: 0, n };
   const mx = xs.reduce((p, c) => p + c, 0) / n;
   const my = ys.reduce((p, c) => p + c, 0) / n;
   let num = 0;

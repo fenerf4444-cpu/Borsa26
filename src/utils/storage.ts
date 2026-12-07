@@ -38,6 +38,7 @@ const KEYS = {
   AGENT_ORDERS: 'nexus_agent_orders_v1',
   AGENT_JOURNAL: 'nexus_agent_journal_v1',
   AGENT_SAFETY: 'nexus_agent_safety_v1',
+  SETTINGS_TS: 'nexus_qe_settings_ts_v1',
 };
 
 export const DEFAULT_WEIGHTS: LayerWeights = {
@@ -93,7 +94,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     volumeProfile: false,
     supportResistance: true,
     fibonacci: false,
-    trendlines: false,
+    trendlines: true,
     obFvg: false,
     orderBookWalls: false,
     tradePlan: false,
@@ -177,6 +178,14 @@ export function loadSettings(): AppSettings {
         mergedOverlays.nqIchimokuFusion = false;
       }
       localStorage.setItem('nexus_qe_overlay_utnw_v1', '1');
+    }
+    if (localStorage.getItem('nexus_qe_overlay_trend_v1') !== '1') {
+      const hasAnyActiveOverlay = Object.values(mergedOverlays).some(Boolean);
+      if (hasAnyActiveOverlay || !saved.overlays) {
+        mergedOverlays.trendlines = true;
+        mergedOverlays.patternOverlay = true;
+      }
+      localStorage.setItem('nexus_qe_overlay_trend_v1', '1');
     }
   } catch {
     // ignore
@@ -280,8 +289,18 @@ export function loadSettings(): AppSettings {
   };
 }
 
-export function saveSettings(settings: AppSettings): void {
+export function getSettingsUpdatedAt(): number {
+  const ts = safeRead<number>(KEYS.SETTINGS_TS, 0);
+  return typeof ts === 'number' && Number.isFinite(ts) ? ts : 0;
+}
+
+export function setSettingsUpdatedAt(ts: number): void {
+  safeWrite(KEYS.SETTINGS_TS, ts);
+}
+
+export function saveSettings(settings: AppSettings, updatedAtTs = Date.now()): void {
   safeWrite(KEYS.SETTINGS, settings);
+  safeWrite(KEYS.SETTINGS_TS, updatedAtTs);
   try {
     localStorage.setItem(KEYS.THEME, settings.theme);
   } catch {
@@ -383,6 +402,7 @@ export function loadGlobalCalibration(): GlobalCalibrationSummary | null {
 
 export function saveGlobalCalibration(summary: GlobalCalibrationSummary): void {
   safeWrite(KEYS.GLOBAL_CALIBRATION, summary);
+  safeWrite(KEYS.SETTINGS_TS, summary.updatedAt || Date.now());
 }
 
 export function clearGlobalCalibration(): void {

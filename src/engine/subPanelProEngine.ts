@@ -265,7 +265,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -287,7 +287,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -300,7 +300,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#22c55e',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Yükseliş',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -313,7 +313,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#ef4444',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Düşüş',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -343,7 +343,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -356,7 +356,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -369,7 +369,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#22c55e',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Yükseliş',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -382,7 +382,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#ef4444',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Düşüş',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -414,7 +414,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -427,7 +427,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -440,7 +440,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#22c55e',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Yükseliş',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -453,7 +453,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#ef4444',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Düşüş',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -492,7 +492,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#14b8a6',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -505,7 +505,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f97316',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -518,7 +518,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Alım Baskısı',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -531,7 +531,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Satış Baskısı',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -561,7 +561,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -574,7 +574,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -587,7 +587,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#22c55e',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Yükseliş',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -600,7 +600,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#ef4444',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Düşüş',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -633,7 +633,7 @@ export function computeClassicComboSuite(
             position: bull ? 'belowBar' : 'aboveBar',
             color: bull ? '#10b981' : '#f43f5e',
             shape: bull ? 'arrowUp' : 'arrowDown',
-            text: `${bull ? 'PATLAMA AL' : 'KIRILIM SAT'} %${strengthPct}`,
+            text: bull ? 'Yukarı Kırılım' : 'Aşağı Kırılım',
             action: bull ? 'PATLAMA AL' : 'KIRILIM SAT',
             strengthPct,
             barIndex: i,
@@ -657,7 +657,7 @@ export function computeClassicComboSuite(
             position: 'belowBar',
             color: '#14b8a6',
             shape: 'arrowUp',
-            text: `DİP AL %${strengthPct}`,
+            text: 'Dip · Al',
             action: 'DİP AL',
             strengthPct,
             barIndex: i,
@@ -678,7 +678,7 @@ export function computeClassicComboSuite(
             position: 'aboveBar',
             color: '#f97316',
             shape: 'arrowDown',
-            text: `TEPE SAT %${strengthPct}`,
+            text: 'Tepe · Sat',
             action: 'TEPE SAT',
             strengthPct,
             barIndex: i,
@@ -705,7 +705,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -724,7 +724,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -737,7 +737,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#22c55e',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Güçlü Alım',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -750,7 +750,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#ef4444',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Güçlü Satış',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -781,7 +781,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#10b981',
           shape: 'arrowUp',
-          text: `AL %${strengthPct}`,
+          text: 'Yükseliş',
           action: 'AL',
           strengthPct,
           barIndex: i,
@@ -794,7 +794,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f43f5e',
           shape: 'arrowDown',
-          text: `SAT %${strengthPct}`,
+          text: 'Düşüş',
           action: 'SAT',
           strengthPct,
           barIndex: i,
@@ -816,7 +816,7 @@ export function computeClassicComboSuite(
           position: 'belowBar',
           color: '#14b8a6',
           shape: 'arrowUp',
-          text: `DİP AL %${strengthPct}`,
+          text: 'Dip · Al',
           action: 'DİP AL',
           strengthPct,
           barIndex: i,
@@ -838,7 +838,7 @@ export function computeClassicComboSuite(
           position: 'aboveBar',
           color: '#f97316',
           shape: 'arrowDown',
-          text: `TEPE SAT %${strengthPct}`,
+          text: 'Tepe · Sat',
           action: 'TEPE SAT',
           strengthPct,
           barIndex: i,
@@ -906,10 +906,10 @@ export function computeClassicComboSuite(
       (!strongBearNow || arr.close[lastIdx] > ema21[lastIdx] || cmf[lastIdx] > 0.02)
     ) {
       return {
-        action: 'DİP AL',
+        action: 'Dip · Toparlanıyor',
         tone: 'BULL' as const,
         strengthPct: clampPct(66 + (34 - rNow) * 1.2 + (macd.hist[lastIdx] > macd.hist[lastIdx - 1] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)}↑ · BB Alt ${rsiBb.lower[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
+        detail: 'Dip bölgesinden yukarı dönüş başladı',
       };
     }
     if (
@@ -919,33 +919,33 @@ export function computeClassicComboSuite(
       (!strongBullNow || arr.close[lastIdx] < ema21[lastIdx] || cmf[lastIdx] < -0.02)
     ) {
       return {
-        action: 'TEPE SAT',
+        action: 'Tepe · Zayıflıyor',
         tone: 'BEAR' as const,
         strengthPct: clampPct(66 + (rNow - 66) * 1.2 + (macd.hist[lastIdx] < macd.hist[lastIdx - 1] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)}↓ · BB Üst ${rsiBb.upper[lastIdx].toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)}`,
+        detail: 'Tepe bölgesinde güç kaybı başladı',
       };
     }
     if (rNow > rEmaNow && rNow >= 51 && macd.hist[lastIdx] >= 0 && !strongBearNow) {
       return {
-        action: 'AL',
+        action: 'Yükseliş',
         tone: 'BULL' as const,
         strengthPct: clampPct(58 + (rNow - 50) * 0.9 + (stoch.k[lastIdx] > stoch.d[lastIdx] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)} > EMA9 ${rEmaNow.toFixed(1)} · MACD+`,
+        detail: 'Yukarı yönlü alım ivmesi sürüyor',
       };
     }
     if ((rNow < rEmaNow && rNow <= 49 && macd.hist[lastIdx] <= 0) || (strongBearNow && rNow <= 45)) {
       return {
-        action: 'SAT',
+        action: 'Düşüş',
         tone: 'BEAR' as const,
         strengthPct: clampPct(58 + (50 - rNow) * 0.9 + (stoch.k[lastIdx] < stoch.d[lastIdx] ? 6 : 0)),
-        detail: `RSI ${rNow.toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)} · ${rNow <= 32 ? 'Aşırı Satım Baskısı' : 'MACD-'}`,
+        detail: rNow <= 32 ? 'Aşırı satım · henüz dönüş sinyali yok' : 'Aşağı yönlü satış baskısı sürüyor',
       };
     }
     return {
-      action: 'NÖTR',
+      action: 'Nötr · Bekle',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `RSI ${rNow.toFixed(1)} · EMA9 ${rEmaNow.toFixed(1)} · BB [${rsiBb.lower[lastIdx].toFixed(0)}-${rsiBb.upper[lastIdx].toFixed(0)}]`,
+      detail: 'Orta bantta dengeli · yön arayışı',
     };
   })();
 
@@ -960,10 +960,10 @@ export function computeClassicComboSuite(
       (!strongBearNow || (rNow > rPrev && cmf[lastIdx] > 0 && arr.close[lastIdx] > arr.open[lastIdx]))
     ) {
       return {
-        action: 'DİP AL',
+        action: 'Dip · Toparlanıyor',
         tone: 'BULL' as const,
         strengthPct: clampPct(66 + (25 - kNow) * 0.8 + (rNow <= 42 ? 7 : 0)),
-        detail: `K ${kNow.toFixed(1)}↑ · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        detail: 'Dip bölgesinden yukarı toparlanma başladı',
       };
     }
     if (
@@ -973,33 +973,33 @@ export function computeClassicComboSuite(
       (!strongBullNow || (rNow < rPrev && cmf[lastIdx] < 0 && arr.close[lastIdx] < arr.open[lastIdx]))
     ) {
       return {
-        action: 'TEPE SAT',
+        action: 'Tepe · Zayıflıyor',
         tone: 'BEAR' as const,
         strengthPct: clampPct(66 + (kNow - 75) * 0.8 + (rNow >= 58 ? 7 : 0)),
-        detail: `K ${kNow.toFixed(1)}↓ · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        detail: 'Tepe bölgesinde zayıflama başladı',
       };
     }
     if (kNow > dNow + 3 && rNow >= 50 && !strongBearNow) {
       return {
-        action: 'AL',
+        action: 'Yükseliş',
         tone: 'BULL' as const,
         strengthPct: clampPct(58 + Math.min(18, (kNow - dNow) * 0.6) + (macd.hist[lastIdx] > 0 ? 5 : 0)),
-        detail: `K ${kNow.toFixed(1)} > D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        detail: 'Alım yönlü hareket devam ediyor',
       };
     }
     if ((dNow > kNow + 3 && rNow <= 50) || (strongBearNow && rNow <= 45)) {
       return {
-        action: 'SAT',
+        action: 'Düşüş',
         tone: 'BEAR' as const,
         strengthPct: clampPct(58 + Math.min(18, Math.abs(dNow - kNow) * 0.6) + (macd.hist[lastIdx] < 0 ? 5 : 0)),
-        detail: `K ${kNow.toFixed(1)} · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+        detail: 'Satış yönlü baskı devam ediyor',
       };
     }
     return {
-      action: 'NÖTR',
+      action: 'Nötr · Bekle',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `K ${kNow.toFixed(1)} · D ${dNow.toFixed(1)} · RSI ${rNow.toFixed(0)}`,
+      detail: 'Yatay · net yön bekleniyor',
     };
   })();
 
@@ -1011,26 +1011,26 @@ export function computeClassicComboSuite(
     if (mNow > msNow && mhNow > mhPrev && (!strongBearNow || (arr.close[lastIdx] > ema21[lastIdx] && cmf[lastIdx] > 0))) {
       const isDip = mNow < 0 && rNow <= 46 && cmf[lastIdx] >= -0.01;
       return {
-        action: isDip ? 'DİP AL' : 'AL',
+        action: isDip ? 'Dip · Toparlanıyor' : 'Yükseliş',
         tone: 'BULL' as const,
         strengthPct: clampPct(62 + (mNow > 0 ? 8 : 5) + (cmf[lastIdx] > 0 ? 6 : 0) + (rvol[lastIdx] >= 1.1 ? 5 : 0)),
-        detail: `MACD ${mNow.toFixed(2)} · Sig ${msNow.toFixed(2)} · Hist ${mhNow >= 0 ? '+' : ''}${mhNow.toFixed(2)}`,
+        detail: isDip ? 'Düşüş zayıfladı · yukarı toparlanma' : 'Yukarı momentum güçleniyor',
       };
     }
     if ((mNow < msNow && mhNow <= mhPrev) || (strongBearNow && mNow < 0 && mhNow <= 0)) {
       const isTepe = mNow > 0 && rNow >= 54 && !strongBullNow;
       return {
-        action: isTepe ? 'TEPE SAT' : 'SAT',
+        action: isTepe ? 'Tepe · Zayıflıyor' : 'Düşüş',
         tone: 'BEAR' as const,
         strengthPct: clampPct(62 + (mNow < 0 ? 8 : 5) + (cmf[lastIdx] < 0 ? 6 : 0) + (rvol[lastIdx] >= 1.1 ? 5 : 0)),
-        detail: `MACD ${mNow.toFixed(2)} · Sig ${msNow.toFixed(2)} · Hist ${mhNow >= 0 ? '+' : ''}${mhNow.toFixed(2)}`,
+        detail: isTepe ? 'Yükseliş yoruldu · aşağı dönüş riski' : 'Aşağı yönlü baskı artıyor',
       };
     }
     return {
-      action: 'NÖTR',
+      action: 'Nötr · Bekle',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `Hist ${mhNow >= 0 ? '+' : ''}${mhNow.toFixed(2)} · CMF ${cmf[lastIdx] >= 0 ? '+' : ''}${cmf[lastIdx].toFixed(2)}`,
+      detail: 'Momentum dengeli · kırılım bekleniyor',
     };
   })();
 
@@ -1039,25 +1039,25 @@ export function computeClassicComboSuite(
   const cvdFallback = (() => {
     if (cvdAbove && cmfNow >= 0.03) {
       return {
-        action: 'AL',
+        action: 'Alım Baskısı',
         tone: 'BULL' as const,
         strengthPct: clampPct(61 + Math.min(18, cmfNow * 70) + (rvol[lastIdx] >= 1.15 ? 6 : 0)),
-        detail: `CVD > EMA20 · CMF +${cmfNow.toFixed(2)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        detail: 'Alıcılar baskın · para girişi sürüyor',
       };
     }
     if (!cvdAbove && cmfNow <= -0.03) {
       return {
-        action: 'SAT',
+        action: 'Satış Baskısı',
         tone: 'BEAR' as const,
         strengthPct: clampPct(61 + Math.min(18, Math.abs(cmfNow) * 70) + (rvol[lastIdx] >= 1.15 ? 6 : 0)),
-        detail: `CVD < EMA20 · CMF ${cmfNow.toFixed(2)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        detail: 'Satıcılar baskın · para çıkışı sürüyor',
       };
     }
     return {
-      action: 'DENGELİ',
+      action: 'Dengeli Akış',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `CMF ${cmfNow >= 0 ? '+' : ''}${cmfNow.toFixed(2)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+      detail: 'Alım ve satım gücü dengede',
     };
   })();
 
@@ -1072,10 +1072,10 @@ export function computeClassicComboSuite(
       (!strongBearNow || cmf[lastIdx] > 0.01 || arr.close[lastIdx] > ema21[lastIdx])
     ) {
       return {
-        action: 'DİP AL',
+        action: 'Dip · Toparlanıyor',
         tone: 'BULL' as const,
         strengthPct: clampPct(66 + Math.min(18, (-wt1Now - 40) * 0.5) + (wt1Now >= wt2Now ? 7 : 0)),
-        detail: `WT1 ${wt1Now.toFixed(1)}↑ · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        detail: 'Dip bölgesinden yukarı dönüş başladı',
       };
     }
     if (
@@ -1085,33 +1085,33 @@ export function computeClassicComboSuite(
       (!strongBullNow || cmf[lastIdx] < -0.01 || arr.close[lastIdx] < ema21[lastIdx])
     ) {
       return {
-        action: 'TEPE SAT',
+        action: 'Tepe · Zayıflıyor',
         tone: 'BEAR' as const,
         strengthPct: clampPct(66 + Math.min(18, (wt1Now - 40) * 0.5) + (wt1Now <= wt2Now ? 7 : 0)),
-        detail: `WT1 ${wt1Now.toFixed(1)}↓ · WT2 ${wt2Now.toFixed(1)} · MFI ${mfi[lastIdx].toFixed(0)}`,
+        detail: 'Tepe bölgesinde satış baskısı başlıyor',
       };
     }
     if (wt1Now > wt2Now + 2 && macd.hist[lastIdx] > 0 && !strongBearNow) {
       return {
-        action: 'AL',
+        action: 'Yükseliş',
         tone: 'BULL' as const,
         strengthPct: clampPct(58 + Math.min(16, (wt1Now - wt2Now) * 0.8)),
-        detail: `WT1 ${wt1Now.toFixed(1)} > WT2 ${wt2Now.toFixed(1)}`,
+        detail: 'Yukarı yönlü dalga devam ediyor',
       };
     }
     if ((wt2Now > wt1Now + 2 && macd.hist[lastIdx] < 0) || (strongBearNow && wt1Now < wt2Now + 4)) {
       return {
-        action: 'SAT',
+        action: 'Düşüş',
         tone: 'BEAR' as const,
         strengthPct: clampPct(58 + Math.min(16, Math.abs(wt2Now - wt1Now) * 0.8)),
-        detail: `WT1 ${wt1Now.toFixed(1)} < WT2 ${wt2Now.toFixed(1)}`,
+        detail: 'Aşağı yönlü dalga devam ediyor',
       };
     }
     return {
-      action: 'NÖTR',
+      action: 'Nötr · Bekle',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `WT1 ${wt1Now.toFixed(1)} · WT2 ${wt2Now.toFixed(1)}`,
+      detail: 'Dalga yatay · yön bekleniyor',
     };
   })();
 
@@ -1120,35 +1120,35 @@ export function computeClassicComboSuite(
   const sqzPrevNow = sqz.momentum[lastIdx - 1];
   const sqzFallback = (() => {
     if (sqzOnNow) {
-      const bias = sqzMomNow >= 0 ? 'SIKIŞMA ↑' : 'SIKIŞMA ↓';
+      const bias = sqzMomNow >= 0 ? 'Sıkışma · Yukarı Eğilim' : 'Sıkışma · Aşağı Eğilim';
       return {
         action: bias,
         tone: 'WARN' as const,
         strengthPct: clampPct(64 + (rvol[lastIdx] >= 1.1 ? 6 : 0)),
-        detail: `Squeeze Aktif · İvme ${sqzMomNow >= 0 ? '+' : ''}${sqzMomNow.toFixed(2)}`,
+        detail: sqzMomNow >= 0 ? 'Sıkışma sürüyor · yukarı kırılım adayı' : 'Sıkışma sürüyor · aşağı kırılım riski',
       };
     }
     if (sqzMomNow > 0 && sqzMomNow >= sqzPrevNow) {
       return {
-        action: 'AL',
+        action: 'Yukarı Kırılım',
         tone: 'BULL' as const,
         strengthPct: clampPct(62 + (adxRes.diPlus[lastIdx] > adxRes.diMinus[lastIdx] ? 8 : 2) + (rvol[lastIdx] >= 1.15 ? 6 : 0)),
-        detail: `İvme +${sqzMomNow.toFixed(2)} (Artıyor) · ADX ${adxRes.adx[lastIdx].toFixed(1)}`,
+        detail: 'Sıkışma açıldı · yukarı ivme güçleniyor',
       };
     }
     if (sqzMomNow < 0 && sqzMomNow <= sqzPrevNow) {
       return {
-        action: 'SAT',
+        action: 'Aşağı Kırılım',
         tone: 'BEAR' as const,
         strengthPct: clampPct(62 + (adxRes.diMinus[lastIdx] > adxRes.diPlus[lastIdx] ? 8 : 2) + (rvol[lastIdx] >= 1.15 ? 6 : 0)),
-        detail: `İvme ${sqzMomNow.toFixed(2)} (Derinleşiyor) · ADX ${adxRes.adx[lastIdx].toFixed(1)}`,
+        detail: 'Sıkışma açıldı · aşağı baskı artıyor',
       };
     }
     return {
-      action: sqzMomNow > 0 ? 'TEPE RİSKİ' : 'DİP HAZIRLIK',
+      action: sqzMomNow > 0 ? 'Tepe · Yavaşlıyor' : 'Dip · Hazırlık',
       tone: 'WARN' as const,
       strengthPct: 56,
-      detail: `İvme Yavaşlıyor (${sqzMomNow >= 0 ? '+' : ''}${sqzMomNow.toFixed(2)})`,
+      detail: sqzMomNow > 0 ? 'Yukarı hız kesiliyor · dönüş riski' : 'Düşüş hızı yavaşladı · toparlanma adayı',
     };
   })();
 
@@ -1158,58 +1158,58 @@ export function computeClassicComboSuite(
   const volFallback = (() => {
     if (rvNow >= 1.35 && lastC.close >= lastC.open && takerNow >= 0.54) {
       return {
-        action: 'AL',
+        action: 'Güçlü Alım',
         tone: 'BULL' as const,
         strengthPct: clampPct(64 + Math.min(18, (rvNow - 1.2) * 12) + (takerNow >= 0.6 ? 6 : 0)),
-        detail: `RVOL ${rvNow.toFixed(2)}× · Alıcı %${Math.round(takerNow * 100)}`,
+        detail: 'Yüksek hacimle alıcı girişi var',
       };
     }
     if (rvNow >= 1.35 && lastC.close < lastC.open && takerNow <= 0.46) {
       return {
-        action: 'SAT',
+        action: 'Güçlü Satış',
         tone: 'BEAR' as const,
         strengthPct: clampPct(64 + Math.min(18, (rvNow - 1.2) * 12) + (takerNow <= 0.4 ? 6 : 0)),
-        detail: `RVOL ${rvNow.toFixed(2)}× · Satıcı %${Math.round((1 - takerNow) * 100)}`,
+        detail: 'Yüksek hacimle satış baskısı var',
       };
     }
     return {
-      action: rvNow < 0.75 ? 'DÜŞÜK HACİM' : 'NORMAL',
+      action: rvNow < 0.75 ? 'Düşük Hacim' : 'Dengeli Hacim',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `RVOL ${rvNow.toFixed(2)}× · Taker Alış %${Math.round(takerNow * 100)}`,
+      detail: rvNow < 0.75 ? 'İşlem hacmi zayıf · sabır önerilir' : 'Hacim normal · dengeli seyir',
     };
   })();
 
   const mrFallback = (() => {
     if (chopNow > 61.8 && adxNow < 26) {
       return {
-        action: 'YATAY',
+        action: 'Yatay · Sıkışma',
         tone: 'WARN' as const,
         strengthPct: clampPct(58 + (chopNow - 60) * 1.2),
-        detail: `ADX ${adxNow.toFixed(1)} · CHOP ${chopNow.toFixed(1)} (Sıkışma)`,
+        detail: 'Yatay bant · net trend yok',
       };
     }
     if (adxNow >= 20 && diPNow > diMNow + 2) {
       return {
-        action: 'AL',
+        action: 'Yükseliş Trendi',
         tone: 'BULL' as const,
         strengthPct: clampPct(62 + Math.min(16, adxNow - 18) + (chopNow < 48 ? 6 : 0)),
-        detail: `ADX ${adxNow.toFixed(1)} · DI+ ${diPNow.toFixed(1)} > DI- ${diMNow.toFixed(1)}`,
+        detail: 'Alıcılar güçlü · yukarı trend sürüyor',
       };
     }
     if (adxNow >= 20 && diMNow > diPNow + 2) {
       return {
-        action: 'SAT',
+        action: 'Düşüş Trendi',
         tone: 'BEAR' as const,
         strengthPct: clampPct(62 + Math.min(16, adxNow - 18) + (chopNow < 48 ? 6 : 0)),
-        detail: `ADX ${adxNow.toFixed(1)} · DI- ${diMNow.toFixed(1)} > DI+ ${diPNow.toFixed(1)}`,
+        detail: 'Satıcılar güçlü · aşağı trend sürüyor',
       };
     }
     return {
-      action: 'NÖTR',
+      action: 'Kararsız Piyasa',
       tone: 'NEUTRAL' as const,
       strengthPct: 50,
-      detail: `ADX ${adxNow.toFixed(1)} · CHOP ${chopNow.toFixed(1)}`,
+      detail: 'Trend gücü düşük · yön bekleniyor',
     };
   })();
 
@@ -1230,8 +1230,18 @@ export function computeClassicComboSuite(
   };
 }
 
+const mapActionLabel = (rawAction: string): string => {
+  if (rawAction === 'DİP AL') return 'Dip · Toparlanıyor';
+  if (rawAction === 'TEPE SAT') return 'Tepe · Zayıflıyor';
+  if (rawAction === 'AL') return 'Yükseliş';
+  if (rawAction === 'SAT') return 'Düşüş';
+  if (rawAction === 'PATLAMA AL') return 'Yukarı Kırılım';
+  if (rawAction === 'KIRILIM SAT') return 'Aşağı Kırılım';
+  return rawAction;
+};
+
 /**
- * Resolves a unified directional verdict + % certainty badge for ANY of the 24 SubPanelTypes.
+ * Resolves a unified directional verdict + tone for ANY of the 24 SubPanelTypes in plain Turkish.
  */
 export function resolveSubPanelLiveVerdict(
   panel: SubPanelType | null,
@@ -1294,11 +1304,11 @@ export function resolveSubPanelLiveVerdict(
     const res = classic[panel];
     const lastM = res.markers.length > 0 ? res.markers[res.markers.length - 1] : null;
     return {
-      verdict: res.latestAction,
+      verdict: mapActionLabel(res.latestAction),
       tone: res.latestTone,
       strengthPct: res.latestStrengthPct,
       detail: res.latestDetail,
-      lastSignalText: lastM && res.barsAgo !== null ? `${lastM.action} %${lastM.strengthPct} (${res.barsAgo}m)` : null,
+      lastSignalText: lastM ? mapActionLabel(lastM.action) : null,
     };
   }
 
@@ -1326,12 +1336,14 @@ export function resolveSubPanelLiveVerdict(
       const pct = isRecent
         ? clampPct(sig!.strength)
         : clampPct(55 + Math.abs(curStc - 50) * 0.55 + (adxBearTrend && bear ? 6 : adxBullTrend && bull ? 6 : 0));
+      const isDip = dipTurn || (isRecent && sig?.type === 'STC AL' && curStc <= 35);
+      const isTop = topTurn || (isRecent && sig?.type === 'STC SAT' && curStc >= 65);
       return {
-        verdict: dipTurn || (isRecent && sig?.type === 'STC AL' && curStc <= 35) ? 'DİP AL' : topTurn || (isRecent && sig?.type === 'STC SAT' && curStc >= 65) ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: isDip ? 'Dip · Toparlanıyor' : isTop ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `STC ${s.currentStc}`,
-        lastSignalText: sig ? `${sig.type} %${sig.strength} (${sig.barsAgo}m)` : null,
+        detail: isDip ? 'Dip bölgesinden yukarı toparlanıyor' : isTop ? 'Tepe bölgesinden aşağı dönüyor' : bull ? 'Yukarı döngü sürüyor' : bear ? 'Aşağı döngü sürüyor' : 'Yön dengeli',
+        lastSignalText: sig ? (sig.type.includes('AL') ? 'Yükseliş' : 'Düşüş') : null,
       };
     }
     case 'QQE_MOD': {
@@ -1341,11 +1353,11 @@ export function resolveSubPanelLiveVerdict(
       const bear = q.zone.includes('AŞAĞI');
       const pct = sig && sig.barsAgo <= 5 ? clampPct(sig.strength) : clampPct(56 + Math.min(30, Math.abs(q.currentHist) * 2.2));
       return {
-        verdict: bull ? 'AL' : bear ? 'SAT' : 'SIKIŞMA',
+        verdict: bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Sıkışma · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'WARN',
         strengthPct: pct,
-        detail: `QQE ${q.currentQqeLine >= 0 ? '+' : ''}${q.currentQqeLine}`,
-        lastSignalText: sig ? `${sig.type} %${sig.strength} (${sig.barsAgo}m)` : null,
+        detail: bull ? 'Alım yönlü kırılım aktif' : bear ? 'Satış yönlü kırılım aktif' : 'Bant içinde sıkışma · kırılım bekleniyor',
+        lastSignalText: sig ? (sig.type.includes('AL') ? 'Yukarı Kırılım' : 'Aşağı Kırılım') : null,
       };
     }
     case 'COMPOSITE_REVERSAL': {
@@ -1362,13 +1374,13 @@ export function resolveSubPanelLiveVerdict(
       const bull = bullDip || (c.currentComposite > c.currentSignalLine + 2 && !adxBearTrend);
       const bear = bearTop || c.currentComposite < c.currentSignalLine - 2 || (curC <= -38 && !turningUp && adxBearTrend);
       const pct = isRecent ? clampPct(sig!.strength) : clampPct(55 + Math.min(36, Math.abs(c.currentComposite) * 0.48));
-      const verdict = bullDip ? 'DİP AL' : bearTop ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
+      const verdict = bullDip ? 'Dip · Toparlanıyor' : bearTop ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle';
       return {
         verdict,
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `Bileşik ${c.currentComposite >= 0 ? '+' : ''}${c.currentComposite}`,
-        lastSignalText: sig ? `${sig.type} %${sig.strength} (${sig.barsAgo}m)` : null,
+        detail: bullDip ? 'Dip bölgesinden dönüş başladı' : bearTop ? 'Tepe bölgesinde zayıflama başladı' : bull ? 'Yukarı yönlü güç artıyor' : bear ? 'Aşağı yönlü baskı sürüyor' : 'Kararsız · net yön bekleniyor',
+        lastSignalText: sig ? mapActionLabel(sig.type) : null,
       };
     }
     case 'TDI_PRO': {
@@ -1385,11 +1397,11 @@ export function resolveSubPanelLiveVerdict(
       const topAllowed = t.currentPl >= 66 && turningDn && t.currentPl < t.currentTsl && !adxBullTrend;
       const pct = clampPct(58 + Math.min(24, Math.abs(t.currentPl - t.currentTsl) * 2.5) + (t.currentPl <= 34 || t.currentPl >= 66 ? 8 : 0));
       return {
-        verdict: dipAllowed ? 'DİP AL' : topAllowed ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: dipAllowed ? 'Dip · Toparlanıyor' : topAllowed ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `PL ${t.currentPl.toFixed(1)} · TSL ${t.currentTsl.toFixed(1)}`,
-        lastSignalText: t.lastSignal ? `${t.lastSignal.type} (${t.lastSignal.barsAgo}m)` : null,
+        detail: dipAllowed ? 'Dip dönüşü · toparlanıyor' : topAllowed ? 'Tepe yorgunluğu · zayıflıyor' : bull ? 'Alıcı bölge içinde yukarı yön' : bear ? 'Satıcı bölge içinde aşağı baskı' : 'Orta bantta dengeli',
+        lastSignalText: t.lastSignal ? (t.lastSignal.type === 'DİP' ? 'Dip Sinyali' : 'Tepe Sinyali') : null,
       };
     }
     case 'EARLY_PULSE': {
@@ -1401,12 +1413,14 @@ export function resolveSubPanelLiveVerdict(
       const pct = sig && sig.barsAgo <= 4 && !((sig.type === 'DİP' || sig.type === 'ÖN AL') && bear)
         ? clampPct(sig.strength)
         : clampPct(55 + Math.min(34, Math.abs(ep.currentValue) * 0.65));
+      const isDip = ep.phase.includes('DİP') && !bear;
+      const isTop = ep.phase.includes('TEPE') && !bull;
       return {
-        verdict: ep.phase.includes('DİP') && !bear ? 'DİP AL' : ep.phase.includes('TEPE') && !bull ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: isDip ? 'Dip · Toparlanıyor' : isTop ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `Skor ${ep.currentValue >= 0 ? '+' : ''}${ep.currentValue}`,
-        lastSignalText: sig ? `${sig.type} %${sig.strength} (${sig.barsAgo}m)` : null,
+        detail: ep.forecastText || (bull ? 'Yukarı erken ivme' : bear ? 'Aşağı erken baskı' : 'Yön dengeli'),
+        lastSignalText: sig ? (sig.type === 'DİP' || sig.type === 'ÖN AL' ? 'Dip · Toparlanıyor' : 'Tepe · Zayıflıyor') : null,
       };
     }
     case 'SMART_FLOW': {
@@ -1416,11 +1430,11 @@ export function resolveSubPanelLiveVerdict(
       const bear = (sf.phase.includes('DAĞITIM') || sf.currentFlow <= -20) && sf.currentCmf <= 0;
       const pct = sig && sig.barsAgo <= 5 ? clampPct(sig.strength) : clampPct(56 + Math.min(32, Math.abs(sf.currentFlow) * 0.55));
       return {
-        verdict: bull ? 'BİRİKİM AL' : bear ? 'DAĞITIM SAT' : 'DENGELİ',
+        verdict: bull ? 'Alım Baskısı' : bear ? 'Satış Baskısı' : 'Dengeli Akış',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `CMF ${sf.currentCmf >= 0 ? '+' : ''}${sf.currentCmf} · MFI ${sf.currentMfi}`,
-        lastSignalText: sig ? `${sig.type} %${sig.strength} (${sig.barsAgo}m)` : null,
+        detail: bull ? 'Büyük alıcı birikimi görülüyor' : bear ? 'Satış yönlü dağıtım görülüyor' : 'Para giriş çıkışı dengede',
+        lastSignalText: sig ? (sig.type.includes('BİRİKİM') ? 'Alım Baskısı' : 'Satış Baskısı') : null,
       };
     }
     case 'QUANTUM_TREND': {
@@ -1436,13 +1450,13 @@ export function resolveSubPanelLiveVerdict(
       const bull = dipReady || (qt.currentWt1 > qt.currentWt2 + 2 && (!adxBearTrend || turningUp));
       const bear = topReady || qt.currentWt2 > qt.currentWt1 + 2 || (qt.currentWt1 <= -46 && !turningUp);
       const pct = sig?.strength ? clampPct(sig.strength) : clampPct(58 + Math.min(32, Math.abs(qt.currentWt1) * 0.48));
-      const verdict = qt.squeezeActive ? 'SIKIŞMA' : dipReady ? 'DİP AL' : topReady ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR';
+      const verdict = qt.squeezeActive ? 'Sıkışma · Bekle' : dipReady ? 'Dip · Toparlanıyor' : topReady ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle';
       return {
         verdict,
         tone: qt.squeezeActive ? 'WARN' : bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `WT1 ${qt.currentWt1} · WT2 ${qt.currentWt2}`,
-        lastSignalText: sig ? `${sig.type} %${pct} (${sig.barsAgo}m)` : null,
+        detail: qt.squeezeActive ? 'Sıkışma · kırılım bekleniyor' : dipReady ? 'Dip bölgesinden toparlanma' : topReady ? 'Tepe bölgesinde zayıflama' : bull ? 'Yukarı momentum hakim' : bear ? 'Aşağı baskı hakim' : 'Yatay seyir',
+        lastSignalText: sig ? (sig.type.includes('DİP') ? 'Dip · Toparlanıyor' : sig.type.includes('PATLAMA') ? 'Yukarı Kırılım' : 'Aşağı Kırılım') : null,
       };
     }
     case 'NEXUS_POWER':
@@ -1460,10 +1474,10 @@ export function resolveSubPanelLiveVerdict(
       const bear = topTurn || (b.currentValue <= -14 && (!turningUp || adxBearTrend));
       const pct = clampPct(56 + Math.min(35, Math.abs(b.currentValue) * 0.72));
       return {
-        verdict: dipTurn ? 'DİP AL' : topTurn ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: dipTurn ? 'Dip · Toparlanıyor' : topTurn ? 'Tepe · Zayıflıyor' : bull ? 'Yükseliş' : bear ? 'Düşüş' : 'Nötr · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `Güç ${b.currentValue >= 0 ? '+' : ''}${b.currentValue}`,
+        detail: dipTurn ? 'Aşırı satımdan toparlanıyor' : topTurn ? 'Aşırı alımdan zayıflıyor' : bull ? 'Yukarı güç birikiyor' : bear ? 'Aşağı güç artıyor' : 'Dengeli bölge',
         lastSignalText: null,
       };
     }
@@ -1473,11 +1487,11 @@ export function resolveSubPanelLiveVerdict(
       const bear = rm.currentTopScore >= 65 && (!adxBullTrend || rm.currentTopScore >= 76);
       const pct = bull ? clampPct(rm.currentBottomScore) : bear ? clampPct(rm.currentTopScore) : clampPct(Math.max(50, rm.currentBottomScore, rm.currentTopScore));
       return {
-        verdict: bull ? 'DİP AL' : bear ? 'TEPE SAT' : adxBearTrend ? 'SAT' : adxBullTrend ? 'AL' : 'NÖTR',
+        verdict: bull ? 'Dip · Toparlanıyor' : bear ? 'Tepe · Zayıflıyor' : adxBearTrend ? 'Düşüş' : adxBullTrend ? 'Yükseliş' : 'Nötr · Bekle',
         tone: bull ? 'BULL' : bear ? 'BEAR' : adxBearTrend ? 'BEAR' : adxBullTrend ? 'BULL' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `Dip ${rm.currentBottomScore} · Tepe ${rm.currentTopScore}`,
-        lastSignalText: rm.lastCandidate ? `${rm.lastCandidate.type} %${clampPct(rm.lastCandidate.score)}` : null,
+        detail: bull ? 'Dip dönüş bölgesi oluştu' : bear ? 'Tepe dönüş riski yükseldi' : adxBearTrend ? 'Düşüş eğilimi sürüyor' : adxBullTrend ? 'Yükseliş eğilimi sürüyor' : 'Net tepe/dip oluşumu yok',
+        lastSignalText: rm.lastCandidate ? rm.lastCandidate.type : null,
       };
     }
     case 'NQ_FLOW_PULSE': {
@@ -1489,11 +1503,11 @@ export function resolveSubPanelLiveVerdict(
       const bear = recentTop || fs <= -22;
       const pct = clampPct(54 + Math.min(38, Math.abs(fs) * 0.55) + (fp.currentRvol >= 1.3 ? 5 : 0));
       return {
-        verdict: recentDip ? 'DİP AL' : recentTop ? 'TEPE SAT' : bull ? 'AL' : bear ? 'SAT' : 'DENGELİ',
+        verdict: recentDip ? 'Dip · Toparlanıyor' : recentTop ? 'Tepe · Zayıflıyor' : bull ? 'Alım Baskısı' : bear ? 'Satış Baskısı' : 'Dengeli Akış',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'NEUTRAL',
         strengthPct: pct,
-        detail: `Akış ${fs >= 0 ? '+' : ''}${fs} · RVOL ${fp.currentRvol.toFixed(2)}×`,
-        lastSignalText: fp.lastFlowSignal ? `${fp.lastFlowSignal.type} (${fp.lastFlowSignal.barsAgo}m)` : null,
+        detail: recentDip ? 'Dipte güçlü alıcı emilimi' : recentTop ? 'Tepede satıcı baskısı' : bull ? 'Alıcılar hacimde üstün' : bear ? 'Satıcılar hacimde üstün' : 'Alım-satım akışı dengede',
+        lastSignalText: fp.lastFlowSignal ? mapActionLabel(fp.lastFlowSignal.type) : null,
       };
     }
     case 'NQ_MOMENTUM_VECTOR': {
@@ -1504,37 +1518,37 @@ export function resolveSubPanelLiveVerdict(
       const dipTurn = mPct <= -45 && vel > 0.04 && acc > 0 && !adxBearTrend;
       const topTurn = mPct >= 45 && vel < -0.04 && acc < 0 && !adxBullTrend;
       const verdict = dipTurn
-        ? 'DİP AL'
+        ? 'Dip · Toparlanıyor'
         : topTurn
-        ? 'TEPE SAT'
+        ? 'Tepe · Zayıflıyor'
         : mPct >= 15 && (!adxBearTrend || vel > 0.05)
-        ? 'AL'
+        ? 'Yükseliş'
         : mPct <= -15
-        ? 'SAT'
-        : 'NÖTR';
-      const tone = verdict.includes('AL') ? 'BULL' : verdict.includes('SAT') ? 'BEAR' : 'NEUTRAL';
+        ? 'Düşüş'
+        : 'Nötr · Bekle';
+      const tone = verdict === 'Dip · Toparlanıyor' || verdict === 'Yükseliş' ? 'BULL' : verdict === 'Tepe · Zayıflıyor' || verdict === 'Düşüş' ? 'BEAR' : 'NEUTRAL';
       const pct = clampPct(52 + Math.min(40, Math.abs(mPct) * 0.65));
       return {
         verdict,
         tone,
         strengthPct: pct,
-        detail: `Güç ${mPct >= 0 ? '+' : ''}${mPct.toFixed(0)}`,
-        lastSignalText: mv.lastAction ? `${mv.lastAction.type} (${mv.lastAction.barsAgo}m)` : null,
+        detail: dipTurn ? 'Dip bölgesinden ivme yukarı dönüyor' : topTurn ? 'Tepe bölgesinde ivme aşağı dönüyor' : tone === 'BULL' ? 'Yukarı yönlü ivme hakim' : tone === 'BEAR' ? 'Aşağı yönlü baskı hakim' : 'İvme yatay · yön bekleniyor',
+        lastSignalText: mv.lastAction ? mapActionLabel(mv.lastAction.type) : null,
       };
     }
     case 'NQ_DIVERGENCE_GRAPH': {
       const ev = overlays.nqSuite.divergenceGraph.lastEvent;
       if (!ev) {
-        return { verdict: 'BEKLE', tone: 'NEUTRAL', strengthPct: 50, detail: 'Uyumsuzluk aranıyor', lastSignalText: null };
+        return { verdict: 'Nötr · Bekle', tone: 'NEUTRAL', strengthPct: 50, detail: 'Dip/Tepe uyumsuzluğu bekleniyor', lastSignalText: null };
       }
       const bull = ev.kind.includes('BULL');
       const pct = clampPct(ev.strength > 1 ? ev.strength : ev.lagBars <= 4 ? 84 : 72);
       return {
-        verdict: bull ? 'DİP AL' : 'TEPE SAT',
+        verdict: bull ? 'Dip · Toparlanıyor' : 'Tepe · Zayıflıyor',
         tone: bull ? 'BULL' : 'BEAR',
         strengthPct: pct,
-        detail: `${ev.lagBars}m önce`,
-        lastSignalText: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct} (${ev.lagBars}m)`,
+        detail: bull ? 'Dip uyumsuzluğu · toparlanma sinyali' : 'Tepe uyumsuzluğu · zayıflama sinyali',
+        lastSignalText: bull ? 'Dip · Toparlanıyor' : 'Tepe · Zayıflıyor',
       };
     }
     case 'NQ_PRESSURE_RADAR': {
@@ -1544,10 +1558,10 @@ export function resolveSubPanelLiveVerdict(
       const bear = reg.startsWith('FİYAT↓ / OI↑') || (pr.fundingRatePct !== null && pr.fundingRatePct > 0.045 && (pr.takerBuySellRatio ?? 1) <= 0.95);
       const pct = clampPct(Math.max(54, Math.min(92, pr.completenessPct * 0.72 + (bull || bear ? 18 : 0))));
       return {
-        verdict: reg === 'VERİ YOK' ? 'VERİ YOK' : bull ? 'AL' : bear ? 'SAT' : 'NÖTR',
+        verdict: reg === 'VERİ YOK' ? 'Veri Yetersiz' : bull ? 'Alım Baskısı' : bear ? 'Satış Baskısı' : 'Dengeli',
         tone: bull ? 'BULL' : bear ? 'BEAR' : 'WARN',
         strengthPct: reg === 'VERİ YOK' ? 50 : pct,
-        detail: `${pr.oiPriceRegime} · Tamlık %${pr.completenessPct}`,
+        detail: reg === 'VERİ YOK' ? 'Türev verisi bekleniyor' : bull ? 'Pozisyonlar yukarı yönü destekliyor' : bear ? 'Pozisyonlar aşağı baskıyı gösteriyor' : 'Pozisyon ve fonlama dengeli',
         lastSignalText: null,
       };
     }
@@ -1561,38 +1575,38 @@ export function resolveSubPanelLiveVerdict(
       const dipTurn = score <= -65 && acc > 0.3 && !adxBearTrend;
       const topTurn = score >= 65 && acc < -0.3 && !adxBullTrend;
       const verdict = isSqueeze
-        ? 'SIKIŞMA'
+        ? 'Sıkışma · Bekle'
         : dipTurn
-        ? 'DİP AL'
+        ? 'Dip · Toparlanıyor'
         : topTurn
-        ? 'TEPE SAT'
+        ? 'Tepe · Zayıflıyor'
         : score >= 25
-        ? 'PATLAMA AL'
+        ? 'Yukarı Kırılım'
         : score <= -25
-        ? 'KIRILIM SAT'
-        : 'NÖTR';
-      const tone = isSqueeze ? 'WARN' : verdict.includes('AL') ? 'BULL' : verdict.includes('SAT') ? 'BEAR' : 'NEUTRAL';
+        ? 'Aşağı Kırılım'
+        : 'Nötr · Bekle';
+      const tone = isSqueeze ? 'WARN' : verdict === 'Dip · Toparlanıyor' || verdict === 'Yukarı Kırılım' ? 'BULL' : verdict === 'Tepe · Zayıflıyor' || verdict === 'Aşağı Kırılım' ? 'BEAR' : 'NEUTRAL';
       const pct = clampPct(54 + Math.min(38, Math.abs(score) * 0.55));
       return {
         verdict,
         tone,
         strengthPct: pct,
-        detail: `Skor ${score >= 0 ? '+' : ''}${score}`,
-        lastSignalText: ic.lastSignal ? `${ic.lastSignal.type} (${ic.lastSignal.barsAgo}m)` : null,
+        detail: isSqueeze ? 'Fiyat sıkıştı · sert hareket yaklaşıyor' : dipTurn ? 'Dipten yukarı ivme doğuyor' : topTurn ? 'Tepeden aşağı dönüş ivmesi' : tone === 'BULL' ? 'Yukarı hareket hızlanıyor' : tone === 'BEAR' ? 'Aşağı hareket hızlanıyor' : 'Hareket sakin',
+        lastSignalText: ic.lastSignal ? mapActionLabel(ic.lastSignal.type) : null,
       };
     }
     case 'NQ_PROBABILITY_COMPASS': {
       const pc = overlays.nqSuite.probabilityCompass;
       if (pc.isInsufficientSample || pc.currentPNetWin === null) {
-        return { verdict: 'BEKLE', tone: 'WARN', strengthPct: 50, detail: 'Yetersiz Örneklem', lastSignalText: null };
+        return { verdict: 'Veri Yetersiz', tone: 'WARN', strengthPct: 50, detail: 'Benzer geçmiş örnek az · bekle', lastSignalText: null };
       }
       const long = overlays.nqSuite.momentumVector.currentM >= 0;
       const pct = clampPct(pc.currentPNetWin * 100);
       return {
-        verdict: long ? 'AL' : 'SAT',
+        verdict: long ? 'Yükseliş Eğilimi' : 'Düşüş Eğilimi',
         tone: long ? 'BULL' : 'BEAR',
         strengthPct: pct,
-        detail: `N=${pc.similarSamples}`,
+        detail: long ? 'Benzer geçmiş yapılarda yukarı yön baskın' : 'Benzer geçmiş yapılarda aşağı yön baskın',
         lastSignalText: null,
       };
     }

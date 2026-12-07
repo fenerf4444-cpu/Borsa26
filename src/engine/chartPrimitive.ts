@@ -5,6 +5,7 @@ import {
   ISeriesPrimitive,
   ISeriesPrimitivePaneRenderer,
   ISeriesPrimitivePaneView,
+  Logical,
   SeriesAttachedParameter,
   SeriesPrimitivePaneViewZOrder,
   SeriesType,
@@ -64,44 +65,69 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
 
       const timeScale = chart.timeScale();
       const lastIdx = candles.length - 1;
+      const firstTime = candles[0]?.time;
       const refTime = candles[lastIdx]?.time;
-      if (!Number.isFinite(refTime)) return;
-      let refXRaw: number | null = null;
+      if (!Number.isFinite(refTime) || !Number.isFinite(firstTime)) return;
+      const secPerBar =
+        candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
       let pxPerBar = 6;
       try {
-        const raw = timeScale.timeToCoordinate(refTime as Time);
-        refXRaw = raw !== null ? Number(raw) : null;
-        pxPerBar = timeScale.options().barSpacing || 6;
+        pxPerBar = Math.max(0.5, timeScale.options().barSpacing || 6);
       } catch {
         return;
       }
-      const secPerBar =
-        candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
 
-      if (candles.length >= 2) {
-        const idxA = Math.max(0, candles.length - 25);
-        try {
-          const xA = timeScale.timeToCoordinate(candles[idxA].time as Time);
-          const xB = refXRaw;
-          if (xA !== null && xB !== null && Number.isFinite(xA) && Number.isFinite(xB) && lastIdx > idxA) {
-            pxPerBar = Math.max(0.5, (Number(xB) - Number(xA)) / (lastIdx - idxA));
-          }
-        } catch {
-          // ignore transient timeScale errors
+      const timeToLogicalIndex = (t: number): number => {
+        if (t <= firstTime) return (t - firstTime) / secPerBar;
+        if (t >= refTime) return lastIdx + (t - refTime) / secPerBar;
+        let lo = 0;
+        let hi = lastIdx;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const mt = candles[mid].time;
+          if (mt === t) return mid;
+          if (mt < t) lo = mid + 1;
+          else hi = mid - 1;
         }
+        const i0 = Math.max(0, Math.min(lastIdx - 1, hi));
+        const t0 = candles[i0].time;
+        const t1 = candles[i0 + 1].time;
+        const span = Math.max(1, t1 - t0);
+        return i0 + (t - t0) / span;
+      };
+
+      const log0 = (() => {
+        try {
+          const x = timeScale.logicalToCoordinate(0 as Logical);
+          return x !== null && Number.isFinite(x) ? Number(x) : null;
+        } catch {
+          return null;
+        }
+      })();
+      const logLast = (() => {
+        try {
+          const x = timeScale.logicalToCoordinate(lastIdx as Logical);
+          return x !== null && Number.isFinite(x) ? Number(x) : null;
+        } catch {
+          return null;
+        }
+      })();
+      if (log0 !== null && logLast !== null && lastIdx > 0) {
+        pxPerBar = Math.max(0.25, (logLast - log0) / lastIdx);
       }
-      const refX = refXRaw !== null && Number.isFinite(refXRaw) ? Number(refXRaw) : null;
 
       const timeToX = (t: number): number | null => {
         if (!Number.isFinite(t)) return null;
         try {
           const direct = timeScale.timeToCoordinate(t as Time);
           if (direct !== null && Number.isFinite(direct)) return Number(direct);
+          const lIdx = timeToLogicalIndex(t);
+          const logicalX = timeScale.logicalToCoordinate(lIdx as Logical);
+          if (logicalX !== null && Number.isFinite(logicalX)) return Number(logicalX);
+          if (logLast !== null) return logLast + (lIdx - lastIdx) * pxPerBar;
+          if (log0 !== null) return log0 + lIdx * pxPerBar;
         } catch {
           return null;
-        }
-        if (refX !== null) {
-          return refX + ((t - refTime) / secPerBar) * pxPerBar;
         }
         return null;
       };
@@ -147,7 +173,7 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           }
         }
 
-        if (overlays.fibonacci && geo.fib) {
+  if (overlays.fibonacci && geo.fib) {
           const fib = geo.fib;
           const fibFocused = focusedEvidenceId === 'fibonacci';
           const rawStartX = timeToX(fib.startTime);
@@ -157,22 +183,32 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           const gyBot = priceToY(fib.goldenZoneBottom);
           if (gyTop !== null && gyBot !== null) {
             const top = Math.min(gyTop, gyBot);
-            const h = Math.max(3, Math.abs(gyBot - gyTop));
+            const h = Math.max(4, Math.abs(gyBot - gyTop));
             if (top + h >= 0 && top <= plotH) {
-              ctx.fillStyle = fibFocused ? 'rgba(245, 158, 11, 0.16)' : 'rgba(245, 158, 11, 0.08)';
+              const grad = ctx.createLinearGradient(0, top, 0, top + h);
+              const edgeA = fibFocused ? 0.08 : 0.04;
+              const midA = fibFocused ? 0.22 : 0.12;
+              grad.addColorStop(0, `rgba(245, 158, 11, ${edgeA})`);
+              grad.addColorStop(0.5, `rgba(245, 158, 11, ${midA})`);
+              grad.addColorStop(1, `rgba(245, 158, 11, ${edgeA})`);
+              ctx.fillStyle = grad;
               ctx.fillRect(startX, top, plotW - startX, h);
             }
           }
 
-          // Subtle shading between EXT 1.272 and EXT 1.618
+          // Subtle vertical gradient between EXT 1.272 and EXT 1.618
           if (fib.extensionLevels && fib.extensionLevels.length >= 2) {
+            const lastExt = fib.extensionLevels[fib.extensionLevels.length - 1];
             const ey1 = priceToY(fib.extensionLevels[0].price);
-            const ey2 = priceToY(fib.extensionLevels[1].price);
+            const ey2 = priceToY(lastExt.price);
             if (ey1 !== null && ey2 !== null) {
               const top = Math.min(ey1, ey2);
-              const h = Math.max(2, Math.abs(ey2 - ey1));
+              const h = Math.max(3, Math.abs(ey2 - ey1));
               if (top + h >= 0 && top <= plotH) {
-                ctx.fillStyle = fibFocused ? 'rgba(168, 85, 247, 0.12)' : 'rgba(168, 85, 247, 0.055)';
+                const extGrad = ctx.createLinearGradient(0, top, 0, top + h);
+                extGrad.addColorStop(0, `rgba(168, 85, 247, ${fibFocused ? 0.14 : 0.07})`);
+                extGrad.addColorStop(1, `rgba(168, 85, 247, ${fibFocused ? 0.05 : 0.02})`);
+                ctx.fillStyle = extGrad;
                 ctx.fillRect(startX, top, plotW - startX, h);
               }
             }
@@ -284,7 +320,7 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
         return;
       }
 
-      // Foreground Layer: Hairline Geometry, Diagonal Fib Leg, Thin Trendlines & Non-Overlapping Labels
+      // Foreground Layer: Hairline Geometry, Diagonal Fib Leg, Clipped Trendlines & Non-Overlapping Labels
       const usedLabelYs: number[] = [];
       const reserveLabelY = (rawY: number, minGap = 15): number | null => {
         if (rawY < 13 || rawY > plotH - 8) return null;
@@ -301,6 +337,45 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           }
         }
         return null;
+      };
+
+      const clipSegmentToRect = (
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        minX: number,
+        minY: number,
+        maxX: number,
+        maxY: number
+      ): { x1: number; y1: number; x2: number; y2: number } | null => {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        let t0 = 0;
+        let t1 = 1;
+        const p = [-dx, dx, -dy, dy];
+        const q = [x1 - minX, maxX - x1, y1 - minY, maxY - y1];
+        for (let i = 0; i < 4; i++) {
+          if (Math.abs(p[i]) < 1e-9) {
+            if (q[i] < 0) return null;
+          } else {
+            const t = q[i] / p[i];
+            if (p[i] < 0) {
+              if (t > t1) return null;
+              if (t > t0) t0 = t;
+            } else {
+              if (t < t0) return null;
+              if (t < t1) t1 = t;
+            }
+          }
+        }
+        if (t0 > t1) return null;
+        return {
+          x1: x1 + t0 * dx,
+          y1: y1 + t0 * dy,
+          x2: x1 + t1 * dx,
+          y2: y1 + t1 * dy,
+        };
       };
 
       ctx.font = "600 10px 'JetBrains Mono', monospace";
@@ -352,7 +427,7 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
         }
       }
 
-      // 2. AutoFib Retracements + Extensions + Diagonal Anchor Leg (Thin Hairlines)
+      // 2. AutoFib Retracements + Extensions + Diagonal Anchor Leg & Pivot Rings
       if (overlays.fibonacci && geo.fib) {
         const fib = geo.fib;
         const fibFocused = focusedEvidenceId === 'fibonacci';
@@ -364,43 +439,67 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
         const lx = timeToX(fib.anchorLow.time);
         const ly = priceToY(fib.anchorLow.price);
         if (hx !== null && hy !== null && lx !== null && ly !== null) {
-          ctx.save();
-          ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.42)';
-          ctx.lineWidth = 0.85;
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath();
-          ctx.moveTo(hx, hy);
-          ctx.lineTo(lx, ly);
-          ctx.stroke();
-          ctx.restore();
+          const clippedLeg = clipSegmentToRect(hx, hy, lx, ly, 0, 2, plotW, plotH - 2);
+          if (clippedLeg) {
+            ctx.save();
+            ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.45)' : 'rgba(217, 119, 6, 0.48)';
+            ctx.lineWidth = fibFocused ? 1.15 : 0.9;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(clippedLeg.x1, clippedLeg.y1);
+            ctx.lineTo(clippedLeg.x2, clippedLeg.y2);
+            ctx.stroke();
+            ctx.restore();
+          }
+          // Dual-ring pivot markers at true Fib High / Low anchors
+          for (const [ax, ay, ringColor] of [
+            [hx, hy, isDark ? 'rgba(244, 63, 94, 0.85)' : 'rgba(225, 29, 72, 0.85)'],
+            [lx, ly, isDark ? 'rgba(16, 185, 129, 0.85)' : 'rgba(5, 150, 105, 0.85)'],
+          ] as [number, number, string][]) {
+            if (ax >= 2 && ax <= plotW - 2 && ay >= 4 && ay <= plotH - 4) {
+              ctx.save();
+              ctx.strokeStyle = ringColor;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.arc(ax, ay, 4.2, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.fillStyle = ringColor;
+              ctx.beginPath();
+              ctx.arc(ax, ay, 1.8, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+          }
         }
 
+        const nearestPrice = fib.nearestLevel && fib.distanceAtr <= 1.2 ? fib.nearestLevel.price : null;
         const allFibLevels = [...fib.levels, ...(fib.extensionLevels || [])];
         for (const lv of allFibLevels) {
           const y = priceToY(lv.price);
           if (y === null || y < 3 || y > plotH - 3) continue;
 
           const isAnchor = !lv.isExtension && (lv.ratio === 0 || lv.ratio === 1);
+          const isNearest = nearestPrice !== null && Math.abs(lv.price - nearestPrice) < 1e-9;
           const lineColor = lv.isExtension
             ? isDark
-              ? 'rgba(192, 132, 252, 0.78)'
-              : 'rgba(147, 51, 234, 0.78)'
+              ? 'rgba(192, 132, 252, 0.82)'
+              : 'rgba(147, 51, 234, 0.82)'
             : lv.isGolden
             ? isDark
-              ? 'rgba(251, 191, 36, 0.82)'
-              : 'rgba(217, 119, 6, 0.82)'
+              ? 'rgba(251, 191, 36, 0.88)'
+              : 'rgba(217, 119, 6, 0.88)'
             : isAnchor
             ? isDark
-              ? 'rgba(148, 163, 184, 0.36)'
-              : 'rgba(100, 116, 139, 0.40)'
+              ? 'rgba(148, 163, 184, 0.40)'
+              : 'rgba(100, 116, 139, 0.44)'
             : isDark
-            ? 'rgba(56, 189, 248, 0.60)'
-            : 'rgba(2, 132, 199, 0.60)';
+            ? 'rgba(56, 189, 248, 0.65)'
+            : 'rgba(2, 132, 199, 0.65)';
 
           ctx.save();
           ctx.strokeStyle = lineColor;
-          ctx.lineWidth = lv.isGolden ? (fibFocused ? 1.25 : 1.0) : 0.8;
-          ctx.setLineDash(isAnchor ? [2, 4] : lv.isExtension ? [5, 3] : [4, 3]);
+          ctx.lineWidth = isNearest ? 1.4 : lv.isGolden ? (fibFocused ? 1.25 : 1.05) : 0.8;
+          ctx.setLineDash(isNearest ? [] : isAnchor ? [2, 4] : lv.isExtension ? [5, 3] : [4, 3]);
           ctx.beginPath();
           ctx.moveTo(startX, y);
           ctx.lineTo(plotW, y);
@@ -408,14 +507,20 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.restore();
 
           if (!isAnchor) {
-            const labelText = `${lv.label} ${formatPrice(lv.price)}`;
+            const labelText = `${isNearest ? '★ ' : ''}${lv.label} ${formatPrice(lv.price)}`;
             const lblY = reserveLabelY(y - 7);
             if (lblY !== null) {
               const tw = ctx.measureText(labelText).width;
               const lxPos = lv.isExtension
                 ? Math.max(8, plotW - tw - 12)
                 : Math.max(8, Math.min(startX + 4, plotW - tw - 12));
-              ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.80)' : 'rgba(255, 255, 255, 0.88)';
+              ctx.fillStyle = isNearest
+                ? isDark
+                  ? 'rgba(15, 23, 42, 0.92)'
+                  : 'rgba(255, 251, 235, 0.95)'
+                : isDark
+                ? 'rgba(11, 16, 27, 0.80)'
+                : 'rgba(255, 255, 255, 0.88)';
               ctx.fillRect(lxPos - 3, lblY - 7, tw + 6, 14);
               ctx.fillStyle = lineColor;
               ctx.fillText(labelText, lxPos, lblY);
@@ -447,7 +552,7 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
         }
       }
 
-      // 3. Swing Trendlines & Formation Hairlines (Refined Ultra-Thin Clutter-Free Aesthetic)
+      // 3. Swing Trendlines (Clipped Strictly Inside Plot Bounds + Clean Broken Styling)
       if (overlays.trendlines) {
         const trendFocused = focusedEvidenceId === 'trend_geo' || focusedEvidenceId === 'bos';
         for (const tl of geo.trendlines) {
@@ -464,13 +569,21 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
 
           if (x1 === null || y1 === null || xEnd === null || yEnd === null) continue;
 
+          const clipped = clipSegmentToRect(x1, y1, xEnd, yEnd, 2, 3, plotW - 2, plotH - 3);
+          if (!clipped) continue;
+          const visibleLen = Math.hypot(clipped.x2 - clipped.x1, clipped.y2 - clipped.y1);
+          if (visibleLen < 12) continue;
+
           ctx.save();
           ctx.strokeStyle = tl.color;
-          ctx.lineWidth = trendFocused ? 1.1 : 0.75;
-          ctx.globalAlpha = trendFocused ? 0.92 : 0.74;
+          ctx.lineWidth = trendFocused ? 1.3 : 0.95;
+          ctx.globalAlpha = tl.broken ? (trendFocused ? 0.86 : 0.68) : trendFocused ? 0.95 : 0.80;
+          if (tl.broken) {
+            ctx.setLineDash([5, 4]);
+          }
           ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(xEnd, yEnd);
+          ctx.moveTo(clipped.x1, clipped.y1);
+          ctx.lineTo(clipped.x2, clipped.y2);
           ctx.stroke();
           ctx.restore();
 
@@ -478,27 +591,27 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
             [x1, y1],
             [x2, y2],
           ]) {
-            if (ax !== null && ay !== null && ax >= 0 && ax <= plotW && ay >= 3 && ay <= plotH - 3) {
+            if (ax !== null && ay !== null && ax >= 2 && ax <= plotW - 2 && ay >= 4 && ay <= plotH - 4) {
               ctx.save();
               ctx.fillStyle = tl.color;
-              ctx.globalAlpha = trendFocused ? 0.92 : 0.75;
+              ctx.globalAlpha = trendFocused ? 0.94 : 0.78;
               ctx.beginPath();
-              ctx.arc(ax, ay, trendFocused ? 2.2 : 1.5, 0, Math.PI * 2);
+              ctx.arc(ax, ay, trendFocused ? 2.4 : 1.7, 0, Math.PI * 2);
               ctx.fill();
               ctx.restore();
             }
           }
 
-          const midX = x2 !== null ? (x2 + xEnd) / 2 : (x1 + xEnd) / 2;
-          const midY = y2 !== null ? (y2 + yEnd) / 2 : (y1 + yEnd) / 2;
-          const lblY = reserveLabelY(midY + (tl.kind === 'RESISTANCE' ? -10 : 10));
-          if (lblY !== null && midX > 12) {
+          const labelAnchorX = clipped.x1 * 0.38 + clipped.x2 * 0.62;
+          const labelAnchorY = clipped.y1 * 0.38 + clipped.y2 * 0.62;
+          const lblY = reserveLabelY(labelAnchorY + (tl.kind === 'RESISTANCE' ? -10 : 10));
+          if (lblY !== null && labelAnchorX > 12 && labelAnchorX < plotW - 20) {
             ctx.save();
             ctx.font = "500 9px 'JetBrains Mono', monospace";
             const tw = ctx.measureText(tl.label).width;
-            const drawX = Math.max(8, Math.min(plotW - tw - 14, midX - tw / 2));
-            ctx.globalAlpha = trendFocused ? 0.9 : 0.72;
-            ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.72)' : 'rgba(255, 255, 255, 0.80)';
+            const drawX = Math.max(8, Math.min(plotW - tw - 14, labelAnchorX - tw / 2));
+            ctx.globalAlpha = trendFocused ? 0.92 : 0.78;
+            ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.78)' : 'rgba(255, 255, 255, 0.84)';
             ctx.fillRect(drawX - 3, lblY - 6, tw + 6, 12);
             ctx.fillStyle = tl.color;
             ctx.fillText(tl.label, drawX, lblY);
@@ -599,41 +712,56 @@ export class NexusAutoGeoPrimitive implements ISeriesPrimitive<Time> {
 
     const timeScale = this._chart.timeScale();
     const lastIdx = candles.length - 1;
+    const firstTime = candles[0]?.time;
     const refTime = candles[lastIdx]?.time;
-    if (!Number.isFinite(refTime)) return null;
-    let refXRaw: number | null = null;
+    if (!Number.isFinite(refTime) || !Number.isFinite(firstTime)) return null;
+    const secPerBar =
+      candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
     let pxPerBar = 6;
     try {
-      const raw = timeScale.timeToCoordinate(refTime as Time);
-      refXRaw = raw !== null ? Number(raw) : null;
-      pxPerBar = timeScale.options().barSpacing || 6;
+      pxPerBar = Math.max(0.5, timeScale.options().barSpacing || 6);
     } catch {
       return null;
     }
-    const secPerBar =
-      candles.length >= 2 ? Math.max(1, candles[lastIdx].time - candles[lastIdx - 1].time) : 3600;
-    if (candles.length >= 2) {
-      const idxA = Math.max(0, candles.length - 25);
-      try {
-        const xA = timeScale.timeToCoordinate(candles[idxA].time as Time);
-        if (xA !== null && refXRaw !== null && Number.isFinite(xA) && Number.isFinite(refXRaw) && lastIdx > idxA) {
-          pxPerBar = Math.max(0.5, (Number(refXRaw) - Number(xA)) / (lastIdx - idxA));
-        }
-      } catch {
-        // ignore transient errors
+
+    const timeToLogicalIndex = (t: number): number => {
+      if (t <= firstTime) return (t - firstTime) / secPerBar;
+      if (t >= refTime) return lastIdx + (t - refTime) / secPerBar;
+      let lo = 0;
+      let hi = lastIdx;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const mt = candles[mid].time;
+        if (mt === t) return mid;
+        if (mt < t) lo = mid + 1;
+        else hi = mid - 1;
       }
-    }
-    const refX = refXRaw !== null && Number.isFinite(refXRaw) ? Number(refXRaw) : null;
+      const i0 = Math.max(0, Math.min(lastIdx - 1, hi));
+      const span = Math.max(1, candles[i0 + 1].time - candles[i0].time);
+      return i0 + (t - candles[i0].time) / span;
+    };
+
+    const logLast = (() => {
+      try {
+        const x = timeScale.logicalToCoordinate(lastIdx as Logical);
+        return x !== null && Number.isFinite(x) ? Number(x) : null;
+      } catch {
+        return null;
+      }
+    })();
 
     const timeToX = (t: number): number | null => {
       if (!Number.isFinite(t)) return null;
       try {
         const direct = timeScale.timeToCoordinate(t as Time);
         if (direct !== null && Number.isFinite(direct)) return Number(direct);
+        const lIdx = timeToLogicalIndex(t);
+        const logicalX = timeScale.logicalToCoordinate(lIdx as Logical);
+        if (logicalX !== null && Number.isFinite(logicalX)) return Number(logicalX);
+        if (logLast !== null) return logLast + (lIdx - lastIdx) * pxPerBar;
       } catch {
         return null;
       }
-      if (refX !== null) return refX + ((t - refTime) / secPerBar) * pxPerBar;
       return null;
     };
     const priceToY = (p: number): number | null => {

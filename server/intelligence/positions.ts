@@ -125,7 +125,7 @@ export function createPosition(input: z.infer<typeof CreatePositionSchema>): Pos
     createdAt: now,
     updatedAt: now,
     closedAt: null,
-    auditLog: [{ at: now, action: 'CREATED', detail: `${input.quantity} @ $${input.entryPrice}` }],
+    auditLog: [{ at: now, action: 'CREATED', detail: `${input.quantity} adet, alış $${input.entryPrice}` }],
   };
   positions.unshift(rec);
   safeSaveJson(POSITIONS_FILE, positions);
@@ -139,7 +139,7 @@ export function updatePosition(id: string, patch: z.infer<typeof UpdatePositionS
   const now = new Date().toISOString();
   if (patch.stopLoss !== undefined) {
     pos.stopLoss = patch.stopLoss;
-    pos.auditLog.push({ at: now, action: 'STOP_UPDATED', detail: `SL -> ${patch.stopLoss ?? 'yok'}` });
+    pos.auditLog.push({ at: now, action: 'STOP_UPDATED', detail: `Güvenlik seviyesi: ${patch.stopLoss ?? 'yok'}` });
   }
   if (patch.tp1 !== undefined) pos.tp1 = patch.tp1;
   if (patch.tp2 !== undefined) pos.tp2 = patch.tp2;
@@ -158,7 +158,7 @@ export function updatePosition(id: string, patch: z.infer<typeof UpdatePositionS
     pos.auditLog.push({
       at: now,
       action: 'PARTIAL_OR_FULL_CLOSE',
-      detail: `${qty} @ $${patch.closePrice} (Net PnL: $${net.toFixed(2)})`,
+      detail: `${qty} adet $${patch.closePrice} fiyatından kapatıldı (Net sonuç: $${net.toFixed(2)})`,
     });
     if (pos.remainingQuantity <= 1e-8) {
       pos.remainingQuantity = 0;
@@ -200,19 +200,30 @@ export function reviewPositionWithSnapshot(pos: PositionRecord, snap: DecisionSn
     (pos.side === 'LONG' && (snap.assessment.finalClass === 'SAT' || snap.assessment.finalClass === 'GÜÇLÜ SAT')) ||
     (pos.side === 'SHORT' && (snap.assessment.finalClass === 'AL' || snap.assessment.finalClass === 'GÜÇLÜ AL'));
 
+  const atr = snap.assessment.keyMetrics?.atr || currentPrice * 0.015;
+  const suggestedProtectiveStop =
+    pos.side === 'LONG'
+      ? Number(Math.max(pos.avgEntryPrice * 1.001, currentPrice - atr * 1.35).toFixed(4))
+      : Number(Math.min(pos.avgEntryPrice * 0.999, currentPrice + atr * 1.35).toFixed(4));
+
   let recommendation: 'POZISYONU_KORU_ADAYI' | 'KAR_ALMA_ADAYI' | 'RISK_AZALTMA_ADAYI' | 'CIKIS_ADAYI' =
     'POZISYONU_KORU_ADAYI';
-  let explanation = 'Mevcut trend ve risk parametreleri pozisyonu korumaya uygun görünüyor.';
+  let explanation =
+    pnlPct >= 2.5
+      ? `İşlem şu an %${pnlPct} artıda. Genel yön hâlâ destekliyor; istersen güvenlik sınırını $${suggestedProtectiveStop} civarına çekerek elde ettiğin kârı koruyabilirsin.`
+      : 'Şu anki fiyat hareketi ve genel yön işlemini korumak için uygun görünüyor. Belirlediğin güvenlik sınırına sadık kal.';
 
   if (stopBreached) {
     recommendation = 'CIKIS_ADAYI';
-    explanation = `Fiyat ($${currentPrice}) stop-loss seviyesini ($${pos.stopLoss}) ihlal etti. Stopu aşağı/uzağa çekmek yerine planlı çıkış değerlendirilmelidir.`;
+    explanation = `Fiyat ($${currentPrice}) daha önce belirlediğin zarar durdurma sınırının ($${pos.stopLoss}) altına indi. Zararı büyütmemek ve sınırı daha uzağa çekmemek için işlemden çıkmayı düşünmelisin.`;
   } else if (thesisBroken) {
     recommendation = 'RISK_AZALTMA_ADAYI';
-    explanation = `Güncel NEXUS motoru (${snap.assessment.finalClass}) pozisyon yönünün tersine döndü. Kısmi kâr alma veya risk azaltma önerilir.`;
+    explanation = `Güncel piyasa okuması artık elindeki işlemin tersine döndü (${snap.assessment.finalClass}). Riskini düşürmek için bir kısmını satmak veya güvenlik sınırını daraltmak akıllıca olur.`;
   } else if (pos.tp1 && ((pos.side === 'LONG' && currentPrice >= pos.tp1) || (pos.side === 'SHORT' && currentPrice <= pos.tp1))) {
     recommendation = 'KAR_ALMA_ADAYI';
-    explanation = `Fiyat TP1 ($${pos.tp1}) bölgesine ulaştı. Kısmi kâr kilitleyip stopu başa baş veya koruyucu seviyeye çekmek mantıklıdır.`;
+    explanation = `Fiyat ilk kâr hedefine ($${pos.tp1}) ulaştı. Bir kısmından kâr alıp güvenlik sınırını alış fiyatına ($${pos.avgEntryPrice}) çekerek işlemi sıfır riske yaklaştırabilirsin.`;
+  } else if (pos.stopLoss === null) {
+    explanation += ` Dikkat: Bu işlemde henüz koruyucu bir zarar durdurma sınırı yok; örnek koruma noktası $${suggestedProtectiveStop} civarı olabilir.`;
   }
 
   return {
@@ -245,7 +256,7 @@ export function getPerformanceSummary() {
       wins,
       winRatePct: n > 0 ? Number(((wins / n) * 100).toFixed(1)) : null,
       totalRealizedPnlUsdt: Number(totalPnl.toFixed(2)),
-      sampleWarning: n < 30 ? 'Örneklem 30 işlemden az; istatistiksel güvenilirlik sınırlıdır.' : null,
+      sampleWarning: n < 30 ? 'Henüz az sayıda kapanmış işlem olduğu için başarı yüzdesi kesin sonuç sayılmaz.' : null,
     };
   };
   return {

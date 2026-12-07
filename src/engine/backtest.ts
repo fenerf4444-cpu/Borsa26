@@ -142,7 +142,7 @@ function simulateTradesInternal(
     const initialSl = dir === 'AL' ? entry - slDist : entry + slDist;
     const tp1 = dir === 'AL' ? entry + tp1Dist : entry - tp1Dist;
     const tp2 = dir === 'AL' ? entry + tp2Dist : entry - tp2Dist;
-    const beSl = dir === 'AL' ? entry * 1.0014 : entry * 0.9986;
+    const beSl = dir === 'AL' ? entry * 1.0012 : entry * 0.9988;
     const trailSl = dir === 'AL' ? entry + trailLockDist : entry - trailLockDist;
 
     let tp1Hit = false;
@@ -438,32 +438,36 @@ export function optimizeWeightsWalkForward(
   macroBiasNorm = 0
 ): WalkForwardOptimizationOutput {
   const weightCandidates: Partial<LayerWeights>[] = [
-    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18 },
-    { trendB: 32, momentumC: 32, volumeD: 22, contextF: 18 },
-    { trendB: 26, momentumC: 34, volumeD: 24, contextF: 16 },
-    { trendB: 30, momentumC: 28, volumeD: 24, contextF: 20 },
+    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18, whaleG: 10, orderFlowH: 10 },
+    { trendB: 32, momentumC: 30, volumeD: 22, contextF: 18, whaleG: 12, orderFlowH: 12 },
+    { trendB: 26, momentumC: 36, volumeD: 24, contextF: 16, whaleG: 12, orderFlowH: 12 },
+    { trendB: 30, momentumC: 28, volumeD: 26, contextF: 20, whaleG: 12, orderFlowH: 14 },
+    { trendB: 24, momentumC: 34, volumeD: 26, contextF: 18, whaleG: 14, orderFlowH: 14 },
+    { trendB: 34, momentumC: 28, volumeD: 22, contextF: 22, whaleG: 10, orderFlowH: 12 },
+    { trendB: 28, momentumC: 32, volumeD: 25, contextF: 19, whaleG: 13, orderFlowH: 13 },
   ];
 
   const nwVariants: { nwBandwidth: number; nwMultiplier: number; bub3Smoothing: number }[] = [
+    { nwBandwidth: 7.5, nwMultiplier: 2.2, bub3Smoothing: 3 },
     { nwBandwidth: 8.0, nwMultiplier: 2.3, bub3Smoothing: 3 },
-    { nwBandwidth: 8.0, nwMultiplier: 2.5, bub3Smoothing: 3 },
+    { nwBandwidth: 8.5, nwMultiplier: 2.5, bub3Smoothing: 3 },
     { nwBandwidth: 10.0, nwMultiplier: 2.6, bub3Smoothing: 4 },
   ];
 
   const atrMultipliers = [1.9, 2.0, 2.1, 2.2];
-  const thresholdCandidates = [70, 72, 74, 76, 78];
+  const thresholdCandidates = [66, 68, 70, 72, 74, 76, 78];
 
   const scoreResult = (res: BacktestResult): number => {
     if (res.totalTrades < 2) return -999;
-    const sampleBonus = res.totalTrades >= 6 ? 12 : res.totalTrades * 1.4;
-    const win70Bonus = res.winRate >= 70 ? 14 : (res.winRate - 70) * 0.6;
-    const oosBonus = res.outOfSampleWinRate >= 70 ? 10 : 0;
-    const overfitPenalty = Math.max(0, res.inSampleWinRate - res.outOfSampleWinRate) * 0.3;
-    const ddPenalty = res.maxDrawdownPct * 0.7;
+    const sampleBonus = res.totalTrades >= 7 ? 14 : res.totalTrades * 1.5;
+    const win70Bonus = res.winRate >= 70 ? 15 : (res.winRate - 70) * 0.65;
+    const oosBonus = res.outOfSampleWinRate >= 70 ? 12 : (res.outOfSampleWinRate - 70) * 0.45;
+    const overfitPenalty = Math.max(0, res.inSampleWinRate - res.outOfSampleWinRate) * 0.32;
+    const ddPenalty = res.maxDrawdownPct * 0.65;
     return (
-      res.outOfSampleWinRate * 0.42 +
-      res.winRate * 0.35 +
-      res.expectancyR * 36 +
+      res.outOfSampleWinRate * 0.44 +
+      res.winRate * 0.34 +
+      res.expectancyR * 38 +
       Math.min(res.profitFactor ?? (res.wins > 0 ? 4.5 : 0), 4.5) * 9 +
       sampleBonus +
       win70Bonus +
@@ -505,6 +509,10 @@ export function optimizeWeightsWalkForward(
     tdiPro,
     earlyPulse,
     divEngineRes,
+    compositeReversal,
+    qqeMod,
+    stcSummary,
+    smartFlow,
   } = baseConfluence.series;
 
   let bestWeights = { ...baseWeights };
@@ -537,6 +545,10 @@ export function optimizeWeightsWalkForward(
     tdiPro,
     earlyPulse,
     divEngineRes,
+    compositeReversal,
+    qqeMod,
+    stcSummary,
+    smartFlow,
   };
 
   for (const nwVar of nwVariants) {
@@ -545,7 +557,7 @@ export function optimizeWeightsWalkForward(
       const nwProbeParams: IndicatorParams = {
         ...baseParams,
         ...nwVar,
-        minBarsBetweenMarkers: Math.max(6, baseParams.minBarsBetweenMarkers),
+        minBarsBetweenMarkers: Math.max(5, baseParams.minBarsBetweenMarkers),
       };
       for (const th of thresholdCandidates) {
         const confOut = computeCalibratedConfluence(
@@ -596,18 +608,21 @@ export function optimizeGlobalAcrossTokens(
     .filter((it) => it.candles.length < 150)
     .map((it) => ({ symbol: it.symbol, reason: 'Yetersiz mum (<150)' }));
   const weightCandidates: Partial<LayerWeights>[] = [
-    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18 },
-    { trendB: 32, momentumC: 32, volumeD: 22, contextF: 18 },
-    { trendB: 26, momentumC: 34, volumeD: 24, contextF: 16 },
-    { trendB: 30, momentumC: 28, volumeD: 24, contextF: 20 },
+    { trendB: 28, momentumC: 30, volumeD: 22, contextF: 18, whaleG: 10, orderFlowH: 10 },
+    { trendB: 32, momentumC: 30, volumeD: 22, contextF: 18, whaleG: 12, orderFlowH: 12 },
+    { trendB: 26, momentumC: 36, volumeD: 24, contextF: 16, whaleG: 12, orderFlowH: 12 },
+    { trendB: 30, momentumC: 28, volumeD: 26, contextF: 20, whaleG: 12, orderFlowH: 14 },
+    { trendB: 24, momentumC: 34, volumeD: 26, contextF: 18, whaleG: 14, orderFlowH: 14 },
+    { trendB: 28, momentumC: 32, volumeD: 25, contextF: 19, whaleG: 13, orderFlowH: 13 },
   ];
   const nwVariants: { nwBandwidth: number; nwMultiplier: number; bub3Smoothing: number }[] = [
+    { nwBandwidth: 7.5, nwMultiplier: 2.2, bub3Smoothing: 3 },
     { nwBandwidth: 8.0, nwMultiplier: 2.3, bub3Smoothing: 3 },
-    { nwBandwidth: 8.0, nwMultiplier: 2.5, bub3Smoothing: 3 },
+    { nwBandwidth: 8.5, nwMultiplier: 2.5, bub3Smoothing: 3 },
     { nwBandwidth: 10.0, nwMultiplier: 2.6, bub3Smoothing: 4 },
   ];
   const atrMultipliers = [1.9, 2.0, 2.1, 2.2];
-  const thresholdCandidates = [70, 72, 74, 76, 78];
+  const thresholdCandidates = [68, 70, 72, 74, 76, 78];
 
   // Precompute invariant indicator series once per token
   const precomputed = validItems.map((it) => {
@@ -646,6 +661,10 @@ export function optimizeGlobalAcrossTokens(
         tdiPro: s.tdiPro,
         earlyPulse: s.earlyPulse,
         divEngineRes: s.divEngineRes,
+        compositeReversal: s.compositeReversal,
+        qqeMod: s.qqeMod,
+        stcSummary: s.stcSummary,
+        smartFlow: s.smartFlow,
       },
     };
   });

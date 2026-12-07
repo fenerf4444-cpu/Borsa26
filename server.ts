@@ -12,6 +12,8 @@ import {
   DeterministicAction,
   validateCommanderLlmResponse,
 } from './server/intelligence/commanderValidator';
+import { registerAiCommanderRoutes } from './server/ai/routes';
+import { loadAuthRuntimeConfig, setupAuthGate } from './server/auth/gate';
 import {
   ArchiveIngestRequestSchema,
   ChartVisionRequestSchema,
@@ -353,10 +355,25 @@ export async function startServer() {
 
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  const authCfg = loadAuthRuntimeConfig();
+  const hasConfiguredSecrets = Boolean(authCfg.passwordHash && authCfg.sessionSecret.length >= 32);
+  const effectiveAuthRequired =
+    process.env.AUTH_REQUIRED === 'true' ||
+    (process.env.AUTH_REQUIRED !== 'false' && hasConfiguredSecrets);
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      authRequired: effectiveAuthRequired,
       uptime: Math.floor(process.uptime()),
       cacheEntries: responseCache.size,
       activeUpstreamCount,
@@ -364,6 +381,12 @@ export async function startServer() {
       timestamp: Date.now(),
     });
   });
+
+  const { requireAuth } = setupAuthGate(app, {
+    ...authCfg,
+    authRequired: effectiveAuthRequired,
+  });
+  app.use(requireAuth);
 
   app.post('/api/gemini/trade-summary', async (req, res) => {
     const body = req.body;
@@ -1559,6 +1582,8 @@ export async function startServer() {
       });
     }
   });
+
+  registerAiCommanderRoutes(app);
 
   // Strict JSON barrier for any unmatched /api route so Vite SPA HTML fallback never triggers
   app.use('/api', (_req, res) => {

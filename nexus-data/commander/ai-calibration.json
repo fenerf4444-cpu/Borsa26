@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-06T19:10:09.864Z",
+  "source": "DEFAULT",
+  "strategyNameTr": "Dengeli Çok Katmanlı Mod",
+  "riskModeTr": "Dengeli",
+  "expectedImpactTr": "Trend, momentum, hacim ve üst zaman dilimi sinyallerini dengeli biçimde tartar.",
+  "suppressedFactorsTr": [],
+  "weights": {
+    "trendB": 28,
+    "momentumC": 30,
+    "volumeD": 22,
+    "derivativesE": 15,
+    "contextF": 18,
+    "whaleG": 12,
+    "orderFlowH": 10,
+    "onChainI": 8
+  },
+  "indicatorParams": {
+    "nwBandwidth": 8,
+    "nwMultiplier": 2.75,
+    "atrMultiplier": 2,
+    "bub3Smoothing": 3,
+    "minBarsBetweenMarkers": 6
+  },
+  "confidenceThreshold": 72,
+  "learningCount": 0,
+  "recentQueriesAnalyzed": 0,
+  "diagnosisTr": "Standart çok katmanlı ağırlıklar aktif. Komutan sorguları ve AI kalibrasyonu ile otomatik olarak ince ayar yapılır.",
+  "changesTr": [
+    "Varsayılan dengeli ağırlıklar ve güvenlik eşiği devrede."
+  ],
+  "indicatorFocus": [
+    "UT + Nadaraya",
+    "Formasyon & AutoFib",
+    "Zamansal Liderler",
+    "NQ4 Akış"
+  ],
+  "auditHistory": []
+}

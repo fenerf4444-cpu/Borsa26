@@ -39,6 +39,9 @@ const KNOWN_TICKERS = new Set([
   'GALA', 'FET', 'RENDER', 'RNDR', 'TAO', 'JUP', 'PYTH', 'WLD', 'ENA', 'ONDO',
   'ZEC', 'XAU', 'NVDA', 'SNDK', 'SOXL', 'SOXS', 'MKR', 'CRV', 'LDO', 'RUNE',
   'ICP', 'STX', 'IMX', 'GRT', 'THETA', 'XTZ', 'EOS', 'FLOW', 'KAVA', 'CHZ',
+  'HYPE', 'BONK', 'PENGU', 'TRUMP', 'BERA', 'VIRTUAL', 'MOVE', 'PNUT', 'CAKE',
+  'KAS', 'EIGEN', 'STRK', 'ZK', 'ARKM', 'ORDI', 'SATS', 'FLOKI', 'BOME',
+  'NOT', 'DOGS', 'POPCAT', 'NEIRO', 'TURBO', 'PEPE',
 ]);
 
 const NON_TICKER_WORDS = new Set([
@@ -135,28 +138,35 @@ export function resolveCommanderQuery(params: {
 
   if (
     params.positionId ||
-    /\b(aldim|tutmali|pozisyon|stop.*degistir|kar.*koru|kapatayim|zarar.*kes|maliyetim)\b/.test(norm)
+    /\b(aldim|tutmali|pozisyon|stop.*degistir|kar.*koru|kapatayim|satayim mi|zarar.*kes|maliyetim|elimde var)\b/.test(norm)
   ) {
     intent = 'POSITION_REVIEW';
   } else if (/\b(karsilastir|hangisi daha|mi yoksa|vs)\b/.test(norm) && msgSymbols.length >= 2) {
     intent = 'COMPARE';
   } else if (/\b(kalibrasyon|basari orani|son 30 gun|walk-forward|gecmis performans)\b/.test(norm)) {
     intent = 'CALIBRATION';
-  } else if (/\b(neden|acikla|hangi indikator|karsi cikiyor)\b/.test(norm)) {
+  } else if (/\b(neden|acikla|hangi indikator|karsi cikiyor|sebep)\b/.test(norm)) {
     intent = 'EXPLAIN';
-  } else if (/\b(altcoin sezonu|piyasa.*nasil|bu hafta|bu ay|bugun piyasa|likidite tuzagi|sert dusus|makro|dominans)\b/.test(norm)) {
+  } else if (
+    /\b(altcoin sezonu|piyasa.*nasil|genel piyasa|bu hafta|bu ay|bugun piyasa|likidite tuzagi|sert dusus|makro|dominans|yon neresi)\b/.test(
+      norm
+    )
+  ) {
     intent = 'MARKET_REGIME';
-  } else if (/\b(scalp|kisa vade|dakikalik)\b/.test(norm)) {
+  } else if (/\b(scalp|hizli al sat|hizli firsat|kisa vade|dakikalik)\b/.test(norm)) {
     intent = 'SCALP';
-  } else if (/\b(dip donusu|dip|tepe|reversal|donus)\b/.test(norm)) {
+  } else if (/\b(dip donusu|dip|tepe|reversal|donus|ucuz kalmis)\b/.test(norm)) {
     intent = 'REVERSAL';
-  } else if (/\b(kirilim|breakout|sikisma)\b/.test(norm)) {
+  } else if (/\b(kirilim|breakout|sikisma|patlama)\b/.test(norm)) {
     intent = 'BREAKOUT';
-  } else if (/\b(swing|haftalik|birkaç gun|birkac gun)\b/.test(norm)) {
+  } else if (/\b(swing|haftalik|birkac gun|orta vade)\b/.test(norm)) {
     intent = 'SWING';
   } else if (/\b(uzun vade|hodl|aylik|yatirim)\b/.test(norm)) {
     intent = 'POSITION';
-  } else if (/\b(en yuksek|firsat|hangi coin|takip etmeliyim|tarama|tara)\b/.test(norm)) {
+  } else if (
+    /\b(en yuksek|firsat|hangi coin|ne alayim|ne alinir|takip etmeliyim|tarama|tara|onerin ne)\b/.test(norm) &&
+    msgSymbols.length === 0
+  ) {
     intent = 'DAY';
   } else if (msgSymbols.length >= 2) {
     intent = 'COMPARE';
@@ -166,47 +176,47 @@ export function resolveCommanderQuery(params: {
   let decisionTimeframe: Timeframe = '1h';
   let triggerTimeframe: Timeframe = '15m';
   let htfTimeframes: Timeframe[] = ['4h', '1d'];
-  let timeframeReason = 'Varsayılan sembol inceleme zaman dilimi';
+  let timeframeReason = 'Seçili coin için standart 1 saatlik görünüm incelendi.';
 
   if (intent === 'SCALP') {
     decisionTimeframe = explicitTf || '5m';
     triggerTimeframe = '1m';
     htfTimeframes = ['15m', '1h', '4h'];
     timeframeReason = explicitTf
-      ? `Kullanıcı tarafından belirtilen ${explicitTf} scalp zaman dilimi`
-      : 'Scalp niyeti nedeniyle karar 5m, tetik 1m, bağlam 15m/1h/4h seçildi (aktif grafik TF üzerine yazılmadı).';
+      ? `İstediğin ${explicitTf} kısa vade görünümü incelendi.`
+      : 'Hızlı al-sat sorusu olduğu için 5 dakikalık ana görünüm ile 15 dakika / 1 saat / 4 saatlik üst yön birlikte kontrol edildi.';
   } else if (intent === 'DAY' || intent === 'BREAKOUT') {
     decisionTimeframe = explicitTf || '15m';
     triggerTimeframe = '5m';
     htfTimeframes = ['1h', '4h', '1d'];
-    timeframeReason = `Gün içi / kırılım niyeti için karar ${decisionTimeframe}, bağlam 1h/4h/1d seçildi.`;
+    timeframeReason = `Gün içi hareketler için ${decisionTimeframe} görünümü, genel yön için 1 saat, 4 saat ve günlük grafikler birlikte kontrol edildi.`;
   } else if (intent === 'SWING') {
     decisionTimeframe = explicitTf || '4h';
     triggerTimeframe = '1h';
     htfTimeframes = ['1d', '1w'];
-    timeframeReason = `Swing niyeti için karar ${decisionTimeframe}, bağlam 1d/1w seçildi.`;
+    timeframeReason = `Birkaç günlük görünüm için ${decisionTimeframe} grafiği ile günlük ve haftalık yön birlikte değerlendirildi.`;
   } else if (intent === 'POSITION') {
     decisionTimeframe = explicitTf || '1d';
     triggerTimeframe = '4h';
     htfTimeframes = ['1w'];
-    timeframeReason = `Uzun vade pozisyon araştırması için ${decisionTimeframe} seçildi.`;
+    timeframeReason = `Uzun vadeli değerlendirme için ${decisionTimeframe} ve haftalık görünüm esas alındı.`;
   } else if (intent === 'MARKET_REGIME') {
     decisionTimeframe = explicitTf || '1d';
     triggerTimeframe = '4h';
     htfTimeframes = ['1w'];
-    timeframeReason = 'Makro piyasa rejimi için 1d/1w/1m çoklu ufuk analizi seçildi.';
+    timeframeReason = 'Genel piyasa yönü için 4 saatlik, günlük, haftalık ve aylık tablo birlikte incelendi.';
   } else if (intent === 'POSITION_REVIEW') {
     decisionTimeframe = explicitTf || params.positionTimeframe || '1h';
     triggerTimeframe = '15m';
     htfTimeframes = ['4h', '1d'];
-    timeframeReason = `Pozisyon incelemesi için ${decisionTimeframe} ve HTF 4h/1d seçildi.`;
+    timeframeReason = `Açık işlemini korumak için ${decisionTimeframe} grafiği ve 4 saatlik / günlük ana yön kontrol edildi.`;
   } else {
     decisionTimeframe = explicitTf || params.activeTimeframe || '1h';
     triggerTimeframe = decisionTimeframe === '1h' ? '15m' : '5m';
     htfTimeframes = ['4h', '1d'];
     timeframeReason = explicitTf
-      ? `Kullanıcının belirttiği ${explicitTf} zaman dilimi`
-      : `Aktif grafik zaman dilimi (${decisionTimeframe}) kullanıldı.`;
+      ? `İstediğin ${explicitTf} zaman dilimi incelendi.`
+      : `Ekrandaki ${decisionTimeframe} zaman dilimi ile 4 saatlik / günlük büyük tablo birlikte kontrol edildi.`;
   }
 
   // Symbol resolution: position > explicit > message > ("bu coin" ? activeSymbol : null)

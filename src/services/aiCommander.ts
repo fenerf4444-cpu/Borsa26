@@ -1,4 +1,57 @@
-import { Timeframe } from '../types/nexus';
+import { IndicatorParams, LayerWeights, Timeframe } from '../types/nexus';
+
+export interface ClientEngineContext {
+  temporalTopIndicators?: Array<{
+    key: string;
+    label: string;
+    accuracyPct: number;
+    vote: 'AL' | 'SAT' | 'NÖTR';
+  }>;
+  formations?: Array<{
+    name: string;
+    direction: 'AL' | 'SAT' | 'NÖTR';
+    confidence: number;
+    status?: string;
+  }>;
+  fibSummary?: string;
+  utNadarayaHeadline?: string;
+  nqSuiteSummary?: string;
+  unifiedScore?: number;
+  confidence?: number;
+}
+
+export type AiCalibrationGoalPreset =
+  | 'BALANCED'
+  | 'REDUCE_FALSE_SIGNALS'
+  | 'TREND_FOCUS'
+  | 'SCALP_FAST'
+  | 'CRASH_PROTECTION';
+
+export interface AiCalibrationProfile {
+  version: number;
+  updatedAt: string;
+  source: 'DEFAULT' | 'GEMINI_AI' | 'KOMUTAN_LOOP' | 'WALK_FORWARD';
+  strategyNameTr?: string;
+  riskModeTr?: string;
+  expectedImpactTr?: string;
+  suppressedFactorsTr?: string[];
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  confidenceThreshold: number;
+  learningCount: number;
+  recentQueriesAnalyzed: number;
+  diagnosisTr: string;
+  changesTr: string[];
+  indicatorFocus: string[];
+  auditHistory: Array<{
+    at: string;
+    source: string;
+    symbol: string;
+    timeframe: string;
+    noteTr: string;
+    confidenceThreshold: number;
+  }>;
+}
 
 export function getCsrfToken(): string {
   if (typeof document === 'undefined') return '';
@@ -232,6 +285,12 @@ export interface CommanderChatResponse {
       ethBtcPrice: number | null;
       marketTone: string;
       rotationState: string;
+      horizons?: {
+        fourHour?: { direction: string; note: string };
+        daily?: { direction: string; note: string };
+        weekly?: { direction: string; note: string };
+        monthly?: { direction: string; note: string };
+      };
     };
   };
   scan: ScanJobResult | null;
@@ -274,6 +333,15 @@ export interface CommanderChatResponse {
     cached: boolean;
     latencyMs: number;
   };
+  calibrationUpdate?: {
+    version: number;
+    learningCount: number;
+    source: string;
+    confidenceThreshold: number;
+    weights: LayerWeights;
+    indicatorParams: IndicatorParams;
+    noteTr: string;
+  };
   paperOnly: true;
 }
 
@@ -286,10 +354,89 @@ export function sendCommanderChat(payload: {
   explicitMarketType?: 'SPOT' | 'PERP_RESEARCH';
   mode?: 'SCALP' | 'DAY' | 'SWING' | 'REVERSAL';
   positionId?: string;
+  clientContext?: ClientEngineContext;
 }): Promise<CommanderChatResponse> {
   return apiFetch('/api/ai/v1/chat', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAiCalibration(): Promise<{ ok: boolean; profile: AiCalibrationProfile }> {
+  return apiFetch('/api/ai/v1/calibration');
+}
+
+export function runAiCalibrationRequest(payload: {
+  symbol: string;
+  timeframe: Timeframe;
+  currentWeights: LayerWeights;
+  currentParams: IndicatorParams;
+  currentConfidenceThreshold: number;
+  goalPreset?: AiCalibrationGoalPreset;
+  goalPromptTr?: string;
+  macroSummary?: {
+    tone?: string;
+    score?: number;
+    rotation?: string;
+  } | null;
+  recentTradesSample?: Array<{
+    direction: 'AL' | 'SAT';
+    outcome: string;
+    rMultiple: number;
+  }> | null;
+  backtestStats?: {
+    totalTrades?: number;
+    winRate?: number;
+    outOfSampleWinRate?: number;
+    profitFactor?: number | null;
+    expectancyR?: number;
+    maxDrawdownPct?: number;
+    netReturnPct?: number;
+  } | null;
+  ledgerSummary?: {
+    total?: number;
+    accuracyPct?: number;
+    netR?: number;
+    avgMfeR?: number;
+    avgMaeR?: number;
+    topFailureReasons?: Array<{ tag: string; count: number }>;
+  } | null;
+  clientContext?: ClientEngineContext;
+  retrospectiveAudit?: import('../engine/retrospectiveAudit').RetrospectiveAuditReport | null;
+}): Promise<{
+  ok: boolean;
+  profile: AiCalibrationProfile;
+  provider: { id: string; label: string; model: string; usedFallback: boolean; errorNoticeTr?: string | null };
+}> {
+  return apiFetch('/api/ai/v1/calibrate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function applyAiCalibrationProfileRequest(payload: {
+  symbol: string;
+  timeframe: Timeframe;
+  source: 'GEMINI_AI' | 'WALK_FORWARD';
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  confidenceThreshold: number;
+  strategyNameTr?: string;
+  riskModeTr?: string;
+  expectedImpactTr?: string;
+  diagnosisTr?: string;
+  changesTr?: string[];
+  indicatorFocus?: string[];
+}): Promise<{ ok: boolean; profile: AiCalibrationProfile }> {
+  return apiFetch('/api/ai/v1/calibration/apply', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetAiCalibrationRequest(): Promise<{ ok: boolean; profile: AiCalibrationProfile }> {
+  return apiFetch('/api/ai/v1/calibration/reset', {
+    method: 'POST',
   });
 }
 

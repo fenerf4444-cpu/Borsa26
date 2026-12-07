@@ -36,6 +36,7 @@ import {
   Search,
   Send,
   Shapes,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -99,7 +100,7 @@ import { computeAutoChartGeometry } from '../engine/chartGeometry';
 import { NexusAutoGeoPrimitive } from '../engine/chartPrimitive';
 import { computeNqSuite } from '../engine/nqSubPanels';
 import { computeUtNadarayaCombo } from '../engine/utNadarayaCombo';
-import { computeTimeframeRankings } from '../engine/timeframeRanker';
+import { computeTimeframeRankings, TimeframeRankingsResult } from '../engine/timeframeRanker';
 import { formatPct, formatPrice, formatShortDateTime } from '../utils/format';
 import { CoinLogo } from './CoinLogo';
 import { ChartCaptureOptions, ChartShareModal } from './ChartShareModal';
@@ -562,15 +563,15 @@ const OVERLAY_PRESETS: { label: 'Temiz' | 'Ajan' | 'Scalp' | 'Swing' | 'Pro'; ke
   { label: 'Temiz', keys: [] },
   {
     label: 'Ajan',
-    keys: ['utNadaraya', 'supportResistance', 'patternOverlay', 'tradePlan'],
+    keys: ['utNadaraya', 'supportResistance', 'trendlines', 'patternOverlay', 'tradePlan'],
   },
   {
     label: 'Scalp',
-    keys: ['utNadaraya', 'markers', 'tradePlan', 'supportResistance', 'nqCompressionCorridor'],
+    keys: ['utNadaraya', 'markers', 'tradePlan', 'supportResistance', 'trendlines', 'nqCompressionCorridor'],
   },
   {
     label: 'Swing',
-    keys: ['utNadaraya', 'supportResistance', 'fibonacci', 'patternOverlay', 'tradePlan'],
+    keys: ['utNadaraya', 'supportResistance', 'fibonacci', 'trendlines', 'patternOverlay', 'tradePlan'],
   },
   {
     label: 'Pro',
@@ -583,10 +584,79 @@ const OVERLAY_PRESETS: { label: 'Temiz' | 'Ajan' | 'Scalp' | 'Swing' | 'Pro'; ke
       'nqStructureAtlas',
       'supportResistance',
       'fibonacci',
+      'trendlines',
       'patternOverlay',
     ],
   },
 ];
+
+const AUTO_TF_OPT_KEY = 'nexus_qe_auto_tf_optimize_v1';
+
+function buildAutoOverlaysForTimeframe(
+  tf: Timeframe,
+  rankings: TimeframeRankingsResult,
+  base: OverlayConfig
+): OverlayConfig {
+  const next: OverlayConfig = { ...base };
+  (Object.keys(next) as (keyof OverlayConfig)[]).forEach((k) => {
+    next[k] = false;
+  });
+
+  // Always activate crisp top-efficiency structural & formation guidance
+  next.patternOverlay = true;
+  next.trendlines = true;
+  next.supportResistance = true;
+  next.markers = true;
+  next.tradePlan = true;
+
+  // Fibonacci excels from 15m upward, or on 1m/5m if ranked high
+  const fibRank = rankings.overlayMap.fibonacci?.rank ?? 99;
+  next.fibonacci = tf !== '1m' || fibRank <= 8;
+
+  // Pick #1 combo engine for this timeframe & coin
+  const comboKeys: (keyof OverlayConfig)[] = [
+    'utNadaraya',
+    'nqUtFusionX',
+    'nqKernelFusion',
+    'nqIchimokuFusion',
+  ];
+  const bestCombo =
+    rankings.overlays.find((o) => comboKeys.includes(o.key))?.key ?? 'utNadaraya';
+  next[bestCombo] = true;
+
+  // Pick #1 trend / structure band for this timeframe & coin
+  const trendKeys: (keyof OverlayConfig)[] = [
+    'nqStructureAtlas',
+    'nqCompressionCorridor',
+    'supertrend',
+    'utBot',
+    'nqVectorTrend',
+    'vwap',
+    'ema',
+    'avwap',
+    'hullSuite',
+  ];
+  const bestTrend = rankings.overlays.find((o) => trendKeys.includes(o.key))?.key;
+  if (bestTrend) {
+    next[bestTrend] = true;
+  }
+
+  // Add #1 liquidity / profile layer if strong for this timeframe (avoid overlapping bestTrend)
+  const liquidityKeys: (keyof OverlayConfig)[] = [
+    'obFvg',
+    'volumeProfile',
+    'nqStructureAtlas',
+    'nqCompressionCorridor',
+  ];
+  const bestLiq = rankings.overlays.find(
+    (o) => liquidityKeys.includes(o.key) && !next[o.key]
+  );
+  if (bestLiq && (bestLiq.accuracyPct >= 72 || bestLiq.rank <= 7)) {
+    next[bestLiq.key] = true;
+  }
+
+  return next;
+}
 
 export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   symbol,
@@ -663,6 +733,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     showSub1: true,
     showSub2: true,
     showGuideHeader: true,
+  });
+  const [autoOptimizeByTf, setAutoOptimizeByTf] = useState<boolean>(() => {
+    try {
+      if (typeof window === 'undefined') return true;
+      const saved = localStorage.getItem(AUTO_TF_OPT_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
   });
   const botScrollRef = useRef<HTMLDivElement | null>(null);
   const savedOverlaysRef = useRef<OverlayConfig | null>(null);
@@ -743,6 +822,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         markers: true,
         tradePlan: true,
         supportResistance: true,
+        trendlines: true,
         patternOverlay: true,
       });
     }
@@ -796,10 +876,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const initialRangeAppliedRef = useRef(false);
   const lastRangeProgrammaticAtRef = useRef(0);
   const userScrolledHistoryRef = useRef(false);
+  const programmaticSyncUntilRef = useRef(new WeakMap<IChartApi, number>());
+  const unifiedRightAxisWidthRef = useRef(76);
+  const isPinchingRef = useRef(false);
+  const pinchAnchorAtLiveEdgeRef = useRef(false);
+  const pinchRightOffsetRef = useRef(6);
+  const pinchReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewportSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastCandleDataKeyRef = useRef('');
   const lastVolumeDataKeyRef = useRef('');
   const prevIndicatorSigRef = useRef('');
   const prevCandlesMetaRef = useRef<{ viewportKey: string; count: number; firstTime: number; lastTime: number } | null>(null);
+  const chartAreaHoveredRef = useRef(false);
+  const canonicalLogicalRangeRef = useRef<LogicalRange | null>(null);
+  const lastAutoAppliedKeyRef = useRef<string>('');
+  const userClosedSub2ForKeyRef = useRef<string | null>(null);
 
   const isLandscapeMobile = viewport.width > viewport.height && viewport.height <= 560;
   const isFullscreenLayout = manualFullscreen || (isLandscapeMobile && !autoLandscapeDismissed);
@@ -844,8 +935,35 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
   }, [isFullscreenLayout, captureMode]);
 
-  // Reset inspected marker/formation appropriately
   useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(AUTO_TF_OPT_KEY, autoOptimizeByTf ? '1' : '0');
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [autoOptimizeByTf]);
+
+  // Reset inspected marker/formation and viewport anchor cleanly on symbol/timeframe change
+  useEffect(() => {
+    if (viewportSettleTimerRef.current) {
+      clearTimeout(viewportSettleTimerRef.current);
+      viewportSettleTimerRef.current = null;
+    }
+    initialRangeAppliedRef.current = false;
+    userScrolledHistoryRef.current = false;
+    historyRequestedRef.current = false;
+    isPinchingRef.current = false;
+    pinchAnchorAtLiveEdgeRef.current = false;
+    manualYZoomRef.current = false;
+    canonicalLogicalRangeRef.current = null;
+    viewportKeyRef.current = '';
+    prevCandlesMetaRef.current = null;
+    lastFullRenderRef.current = '';
+    lastRangeProgrammaticAtRef.current = Date.now();
+    setIsScrolledBack(false);
+    setIsYZoomed(false);
     setInspectedMarker(null);
     setInspectedFormation(null);
     setSelectedFormationIdx(0);
@@ -935,6 +1053,232 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
     }
   };
+
+  const applySyncedLogicalRange = (
+    nextFrom: number,
+    nextTo: number,
+    nearLiveEdge: boolean
+  ) => {
+    const mainChart = mainChartRef.current;
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    if (!mainChart || totalBars === 0) return null;
+    try {
+      const bounded = clampRangeBounds(
+        { from: nextFrom, to: nextTo } as unknown as LogicalRange,
+        totalBars
+      );
+      canonicalLogicalRangeRef.current = bounded;
+      syncLockRef.current = true;
+      lastRangeProgrammaticAtRef.current = Date.now();
+      markProgrammaticSync(mainChart, 450);
+      markProgrammaticSync(sub1ChartRef.current, 450);
+      markProgrammaticSync(sub2ChartRef.current, 450);
+      try {
+        mainChart.timeScale().setVisibleLogicalRange(bounded);
+        if (sub1ChartRef.current && sub1ReadyRef.current) {
+          sub1ChartRef.current.timeScale().setVisibleLogicalRange(bounded);
+        }
+        if (sub2ChartRef.current && sub2ReadyRef.current) {
+          sub2ChartRef.current.timeScale().setVisibleLogicalRange(bounded);
+        }
+      } finally {
+        syncLockRef.current = false;
+      }
+      if (nearLiveEdge || bounded.to >= totalBars - 6) {
+        userScrolledHistoryRef.current = false;
+        setIsScrolledBack(false);
+      } else {
+        const scrolledIntoPast = bounded.to < totalBars - 8;
+        userScrolledHistoryRef.current = scrolledIntoPast;
+        setIsScrolledBack(scrolledIntoPast);
+      }
+      if (
+        bounded.from < 12 &&
+        totalBars >= 80 &&
+        !historyRequestedRef.current &&
+        !latestPropsRef.current.loadingHistory
+      ) {
+        historyRequestedRef.current = true;
+        latestPropsRef.current.onLoadMoreHistory();
+      }
+      return bounded;
+    } catch {
+      return null;
+    }
+  };
+
+  const zoomHorizontalRange = (direction: 'in' | 'out') => {
+    const mainChart = mainChartRef.current;
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    if (!mainChart || totalBars === 0) return;
+    try {
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      const fallbackTo = totalBars + 6;
+      const fallbackFrom = Math.max(-2, totalBars - Math.min(110, Math.max(45, totalBars)));
+      const curFrom = curRange ? Number(curRange.from) : fallbackFrom;
+      const curTo = curRange ? Number(curRange.to) : fallbackTo;
+      const curSpan = Math.max(12, curTo - curFrom);
+      const nextSpan =
+        direction === 'in'
+          ? Math.max(16, Math.round(curSpan * 0.76))
+          : Math.min(Math.max(60, totalBars + 8), Math.min(500, Math.round(curSpan * 1.32)));
+
+      const nearLiveEdge = !userScrolledHistoryRef.current || curTo >= totalBars - 6;
+      let nextFrom: number;
+      let nextTo: number;
+      if (nearLiveEdge) {
+        nextTo = totalBars + 6;
+        nextFrom = nextTo - nextSpan;
+      } else {
+        const center = (curFrom + curTo) / 2;
+        nextFrom = center - nextSpan / 2;
+        nextTo = center + nextSpan / 2;
+      }
+      applySyncedLogicalRange(nextFrom, nextTo, nearLiveEdge);
+    } catch {
+      // ignore transient chart zoom errors
+    }
+  };
+
+  const panHorizontalBars = (deltaBars: number) => {
+    const mainChart = mainChartRef.current;
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    if (!mainChart || totalBars === 0 || !Number.isFinite(deltaBars) || deltaBars === 0) return;
+    try {
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      const fallbackTo = totalBars + 6;
+      const fallbackFrom = Math.max(-2, totalBars - Math.min(110, Math.max(45, totalBars)));
+      const curFrom = curRange ? Number(curRange.from) : fallbackFrom;
+      const curTo = curRange ? Number(curRange.to) : fallbackTo;
+      const nextFrom = curFrom + deltaBars;
+      const nextTo = curTo + deltaBars;
+      applySyncedLogicalRange(nextFrom, nextTo, nextTo >= totalBars - 6);
+    } catch {
+      // ignore transient chart pan errors
+    }
+  };
+
+  const jumpToLatestCandle = () => {
+    const mainChart = mainChartRef.current;
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    if (!mainChart || totalBars === 0) return;
+    try {
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      const span = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 110;
+      if (totalBars > span) {
+        applySyncedLogicalRange(Math.max(-2, totalBars - span), totalBars + 6, true);
+      } else {
+        syncLockRef.current = true;
+        lastRangeProgrammaticAtRef.current = Date.now();
+        markProgrammaticSync(mainChart, 450);
+        markProgrammaticSync(sub1ChartRef.current, 450);
+        markProgrammaticSync(sub2ChartRef.current, 450);
+        try {
+          mainChart.timeScale().fitContent();
+          if (sub1ChartRef.current && sub1ReadyRef.current) sub1ChartRef.current.timeScale().fitContent();
+          if (sub2ChartRef.current && sub2ReadyRef.current) sub2ChartRef.current.timeScale().fitContent();
+        } finally {
+          syncLockRef.current = false;
+        }
+        userScrolledHistoryRef.current = false;
+        setIsScrolledBack(false);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  };
+
+  const resetChartView = () => {
+    try {
+      mainChartRef.current?.priceScale('right').applyOptions({ autoScale: true });
+      manualYZoomRef.current = false;
+      setIsYZoomed(false);
+    } catch {
+      // ignore if chart disposed
+    }
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    if (totalBars === 0) return;
+    const defaultSpan = viewport.width < 640 ? 72 : 110;
+    if (totalBars > defaultSpan) {
+      applySyncedLogicalRange(totalBars - defaultSpan, totalBars + 6, true);
+    } else {
+      jumpToLatestCandle();
+    }
+  };
+
+  // TradingView PC keyboard navigation (Arrow pan/zoom, +/- zoom, End latest candle, Alt+R reset view)
+  useEffect(() => {
+    const onChartKeyDown = (ev: KeyboardEvent) => {
+      if (
+        searchOpen ||
+        overlayMenuOpen ||
+        indicatorDrawerOpen ||
+        algoInfoOpen ||
+        shareModalOpen ||
+        Boolean(priceContextMenu)
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      const targetEl = ev.target as HTMLElement | null;
+      const isEditable = (el: HTMLElement | null) =>
+        Boolean(
+          el &&
+            (el.tagName === 'INPUT' ||
+              el.tagName === 'TEXTAREA' ||
+              el.tagName === 'SELECT' ||
+              el.isContentEditable)
+        );
+      if (isEditable(activeEl) || isEditable(targetEl)) return;
+
+      const chartActive =
+        chartAreaHoveredRef.current ||
+        Boolean(activeEl && workspaceRef.current?.contains(activeEl));
+      if (!chartActive) return;
+
+      const mainChart = mainChartRef.current;
+      if (!mainChart) return;
+      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      const span = curRange ? Math.max(16, curRange.to - curRange.from) : 90;
+
+      if (ev.altKey && ev.key.toLowerCase() === 'r') {
+        ev.preventDefault();
+        resetChartView();
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        const step = Math.max(3, Math.round(span * (ev.shiftKey ? 0.3 : 0.08)));
+        panHorizontalBars(-step);
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        const step = Math.max(3, Math.round(span * (ev.shiftKey ? 0.3 : 0.08)));
+        panHorizontalBars(step);
+      } else if (ev.key === 'ArrowUp' || ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        zoomHorizontalRange('in');
+      } else if (ev.key === 'ArrowDown' || ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        zoomHorizontalRange('out');
+      } else if (ev.key === 'End') {
+        ev.preventDefault();
+        jumpToLatestCandle();
+      }
+    };
+
+    window.addEventListener('keydown', onChartKeyDown);
+    return () => window.removeEventListener('keydown', onChartKeyDown);
+  }, [
+    searchOpen,
+    overlayMenuOpen,
+    indicatorDrawerOpen,
+    algoInfoOpen,
+    shareModalOpen,
+    priceContextMenu,
+    viewport.width,
+  ]);
 
   const getChartHeights = () => {
     const vw = viewport.width;
@@ -1113,6 +1457,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const lastFullRenderRef = useRef<string>('');
   const lastRenderedCandleTimeRef = useRef<number>(-Infinity);
   const lastRenderedFirstTimeRef = useRef<number>(-Infinity);
+  const lastPriceFormatKeyRef = useRef<string>('');
   const closedOverlayCacheRef = useRef<{ key: string; value: ReturnType<typeof buildChartOverlays> } | null>(null);
   const closedGeoRef = useRef<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
 
@@ -1124,7 +1469,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const isDark = theme === 'dark';
 
-  // Ensure strictly finite & ascending candles for LightweightCharts
+  // Ensure strictly finite, geometrically valid (high >= max(o,c), low <= min(o,c)) & ascending candles
   const safeCandles = useMemo(() => {
     const out: Candle[] = [];
     let lastTime = -Infinity;
@@ -1136,9 +1481,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         Number.isFinite(c.high) &&
         Number.isFinite(c.low) &&
         Number.isFinite(c.close) &&
-        Number.isFinite(c.volume)
+        Number.isFinite(c.volume) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0
       ) {
-        out.push(c);
+        const fixedHigh = Math.max(c.open, c.high, c.close);
+        const fixedLow = Math.min(c.open, c.low, c.close);
+        out.push({
+          ...c,
+          high: fixedHigh,
+          low: fixedLow,
+          volume: Math.max(0, c.volume),
+        });
         lastTime = c.time;
       }
     }
@@ -1151,13 +1507,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const last = n > 0 ? safeCandles[n - 1] : null;
     const prev = n > 1 ? safeCandles[n - 2] : null;
     const lastClosedTime = last?.isClosed ? last.time : (prev?.time ?? 0);
-    const key = `${n}|${safeCandles[0]?.time ?? 0}|${last?.time ?? 0}|${lastClosedTime}|${last?.isClosed ? 1 : 0}`;
+    const key = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${last?.time ?? 0}|${lastClosedTime}|${last?.isClosed ? 1 : 0}`;
     if (closedGeoRef.current.key === key) {
       return closedGeoRef.current.candles;
     }
     closedGeoRef.current = { key, candles: safeCandles };
     return safeCandles;
-  }, [safeCandles]);
+  }, [safeCandles, symbol, timeframe]);
 
   // Compute chart indicator overlays lazily & cache across intra-bar ticks
   const computedOverlays = useMemo(() => {
@@ -1266,7 +1622,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ((needSubConfluence ? 1 : 0) << 29) |
       ((needUtNadaraya ? 1 : 0) << 30);
 
-    const cacheKey = `${n}|${safeCandles[0]?.time ?? 0}|${lastCandle?.time ?? 0}|${lastClosedTime}|${lastCandle?.isClosed ? 1 : 0}|${indicatorParams.nwBandwidth}|${indicatorParams.nwMultiplier}|${Math.round(macroScoreRaw)}|${activeMask}|${needClassicCombo ? 1 : 0}|${assessment?.timestamp ?? 0}`;
+    const cacheKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${lastCandle?.time ?? 0}|${lastClosedTime}|${lastCandle?.isClosed ? 1 : 0}|${indicatorParams.nwBandwidth}|${indicatorParams.nwMultiplier}|${Math.round(macroScoreRaw)}|${activeMask}|${needClassicCombo ? 1 : 0}|${assessment?.timestamp ?? 0}`;
     if (closedOverlayCacheRef.current?.key === cacheKey) {
       return closedOverlayCacheRef.current.value;
     }
@@ -1318,6 +1674,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     closedOverlayCacheRef.current = { key: cacheKey, value: result };
     return result;
   }, [
+    symbol,
+    timeframe,
     safeCandles,
     indicatorParams.nwBandwidth,
     indicatorParams.nwMultiplier,
@@ -1402,6 +1760,74 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       })
       .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : b.accuracyPct - a.accuracyPct));
   }, [tfRankings]);
+
+  // Automatically select highest-efficiency sub-panels, overlays & best formation on timeframe/coin change
+  useEffect(() => {
+    if (!autoOptimizeByTf) return;
+    if (isCleanChart && subPanelsHiddenByClean) return;
+    const n = closedGeoCandles.length;
+    if (n < 35) return;
+
+    const barStepSec = n >= 2 ? Math.round(closedGeoCandles[n - 1].time - closedGeoCandles[n - 2].time) : 0;
+    const expectedStepSec = getIntervalSeconds(timeframe);
+    const isStaleTf =
+      n >= 2 && Math.abs(barStepSec - expectedStepSec) > Math.max(10, expectedStepSec * 0.45);
+    if (isStaleTf) return;
+
+    const autoKey = `${symbol}|${timeframe}`;
+    if (lastAutoAppliedKeyRef.current === autoKey) return;
+    lastAutoAppliedKeyRef.current = autoKey;
+
+    const best1 = tfRankings.subPanels[0]?.key ?? 'COMPOSITE_REVERSAL';
+    const best2 = tfRankings.subPanels.find((p) => p.key !== best1)?.key ?? 'QQE_MOD';
+
+    if (subPanel1 !== best1) {
+      onChangeSubPanel1(best1);
+    }
+    if (userClosedSub2ForKeyRef.current !== autoKey && subPanel2 !== best2) {
+      onChangeSubPanel2(best2);
+    }
+
+    const nextOverlays = buildAutoOverlaysForTimeframe(timeframe, tfRankings, overlays);
+    const changed = (Object.keys(nextOverlays) as (keyof OverlayConfig)[]).some(
+      (k) => Boolean(nextOverlays[k]) !== Boolean(overlays[k])
+    );
+    if (changed) {
+      onUpdateOverlays(nextOverlays);
+    }
+
+    setSelectedFormationIdx(0);
+    setInspectedFormation(null);
+  }, [
+    autoOptimizeByTf,
+    symbol,
+    timeframe,
+    closedGeoCandles,
+    tfRankings,
+    isCleanChart,
+    subPanelsHiddenByClean,
+    subPanel1,
+    subPanel2,
+    overlays,
+    onChangeSubPanel1,
+    onChangeSubPanel2,
+    onUpdateOverlays,
+  ]);
+
+  const handleToggleAutoOptimize = () => {
+    setAutoOptimizeByTf((prev) => {
+      const next = !prev;
+      if (next) {
+        lastAutoAppliedKeyRef.current = '';
+        userClosedSub2ForKeyRef.current = null;
+        setSubPanelsHiddenByClean(false);
+        if (isCleanChart) {
+          onUpdateOverlays(buildAutoOverlaysForTimeframe(timeframe, tfRankings, overlays));
+        }
+      }
+      return next;
+    });
+  };
 
   latestPropsRef.current.safeCandles = safeCandles;
   latestPropsRef.current.autoGeometry = autoGeometry;
@@ -1490,7 +1916,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     height: number,
     showTimeScale: boolean,
     width?: number,
-    allowVertTouchDrag = false
+    _allowVertTouchDrag = false
   ) => ({
     width,
     height,
@@ -1512,7 +1938,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     rightPriceScale: {
       autoScale: true,
       borderColor: isDark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.12)',
-      minimumWidth: 68,
+      minimumWidth: unifiedRightAxisWidthRef.current,
     },
     timeScale: {
       visible: showTimeScale,
@@ -1520,24 +1946,29 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       timeVisible: true,
       secondsVisible: false,
       rightOffset: 6,
+      minBarSpacing: 0.8,
     },
     handleScroll: {
       mouseWheel: true,
       pressedMouseMove: true,
       horzTouchDrag: true,
-      vertTouchDrag: allowVertTouchDrag,
+      vertTouchDrag: _allowVertTouchDrag,
     },
     handleScale: {
       mouseWheel: true,
       pinch: true,
       axisPressedMouseMove: {
-        time: false,
+        time: true,
         price: true,
       },
       axisDoubleClickReset: {
         time: true,
         price: true,
       },
+    },
+    kineticScroll: {
+      touch: true,
+      mouse: true,
     },
   });
 
@@ -1909,8 +2340,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         priceLineVisible: false,
         lastValueVisible: true,
       });
-      bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.6)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 82', axisLabelVisible: false });
-      bottomLine.createPriceLine({ price: 65, color: 'rgba(56,189,248,0.45)', lineWidth: 1, lineStyle: 2, title: 'AL/SAT 65', axisLabelVisible: false });
+      bottomLine.createPriceLine({ price: 82, color: 'rgba(245,158,11,0.6)', lineWidth: 1, lineStyle: 2, title: 'Güçlü Dönüş', axisLabelVisible: false });
+      bottomLine.createPriceLine({ price: 65, color: 'rgba(56,189,248,0.45)', lineWidth: 1, lineStyle: 2, title: 'Dip/Tepe', axisLabelVisible: false });
       return { panelType, primary: bottomLine, aux1: topLine, hist: netHist };
     }
 
@@ -2057,8 +2488,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         priceLineVisible: false,
         lastValueVisible: true,
       });
-      winLine.createPriceLine({ price: 60, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'GÜÇLÜ 60%', axisLabelVisible: false });
-      winLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.40)', lineWidth: 1, lineStyle: 2, title: '50%', axisLabelVisible: false });
+      winLine.createPriceLine({ price: 60, color: 'rgba(16,185,129,0.45)', lineWidth: 1, lineStyle: 2, title: 'Güçlü Yön', axisLabelVisible: false });
+      winLine.createPriceLine({ price: 50, color: 'rgba(148,163,184,0.40)', lineWidth: 1, lineStyle: 2, title: 'Denge', axisLabelVisible: false });
       return { panelType, primary: winLine, aux1: tpLine };
     }
 
@@ -2072,17 +2503,107 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return { panelType, primary: vh, aux1: smaLine };
   };
 
-  const syncTimeRangeFrom = (sourceChart: IChartApi, range: LogicalRange) => {
-    if (syncLockRef.current) return;
+  const markProgrammaticSync = (chart: IChartApi | null | undefined, ms = 180) => {
+    if (!chart) return;
+    programmaticSyncUntilRef.current.set(chart, performance.now() + ms);
+  };
+
+  const isProgrammaticSync = (chart: IChartApi | null | undefined): boolean => {
+    if (!chart) return false;
+    const until = programmaticSyncUntilRef.current.get(chart) ?? 0;
+    return performance.now() < until;
+  };
+
+  const clampRangeBounds = (rawRange: LogicalRange, totalBars: number): LogicalRange => {
+    if (totalBars <= 0) return rawRange;
+    const maxTo = totalBars + 9;
+    const minFrom = -8;
+    const rawSpan = Math.max(10, Math.min(totalBars + 12, rawRange.to - rawRange.from));
+
+    let nextFrom = Number(rawRange.from);
+    let nextTo = Number(rawRange.to);
+
+    if (nextTo > maxTo) {
+      nextTo = maxTo;
+      nextFrom = nextTo - rawSpan;
+    }
+    if (nextFrom < minFrom && totalBars > 12) {
+      nextFrom = minFrom;
+      nextTo = Math.min(maxTo, nextFrom + rawSpan);
+    }
+
+    if (isPinchingRef.current && pinchAnchorAtLiveEdgeRef.current) {
+      const anchoredTo = Math.min(maxTo, Math.max(totalBars + 1, totalBars - 1 + pinchRightOffsetRef.current));
+      nextTo = anchoredTo;
+      nextFrom = anchoredTo - rawSpan;
+    }
+
+    return { from: nextFrom, to: nextTo } as unknown as LogicalRange;
+  };
+
+  const syncPriceScaleWidths = () => {
+    const charts = [mainChartRef.current, sub1ChartRef.current, sub2ChartRef.current].filter(
+      (c): c is IChartApi => Boolean(c)
+    );
+    if (charts.length === 0) return;
+
+    let maxWidth = 76;
+    for (const c of charts) {
+      try {
+        const w = c.priceScale('right').width();
+        if (Number.isFinite(w) && w > maxWidth) {
+          maxWidth = Math.ceil(w);
+        }
+      } catch {
+        // Ignore transient disposed chart error
+      }
+    }
+    const targetMinW = Math.min(124, Math.max(76, maxWidth));
+    const widthChanged = targetMinW !== unifiedRightAxisWidthRef.current;
+    unifiedRightAxisWidthRef.current = targetMinW;
+
+    for (const c of charts) {
+      try {
+        const curMin = c.priceScale('right').options().minimumWidth ?? 0;
+        if (widthChanged || curMin !== targetMinW) {
+          c.applyOptions({
+            rightPriceScale: {
+              minimumWidth: targetMinW,
+            },
+          });
+        }
+      } catch {
+        // Ignore transient disposed chart error
+      }
+    }
+  };
+
+  const syncTimeRangeFrom = (sourceChart: IChartApi, range: LogicalRange): LogicalRange => {
+    const totalBars = latestPropsRef.current.safeCandles.length;
+    const boundedRange = clampRangeBounds(range, totalBars);
+    canonicalLogicalRangeRef.current = boundedRange;
+    const needsSourceAdjust =
+      Math.abs(boundedRange.from - range.from) > 0.2 || Math.abs(boundedRange.to - range.to) > 0.2;
+
+    if (syncLockRef.current) return boundedRange;
     syncLockRef.current = true;
     try {
+      if (needsSourceAdjust) {
+        markProgrammaticSync(sourceChart, 180);
+        try {
+          sourceChart.timeScale().setVisibleLogicalRange(boundedRange);
+        } catch {
+          // Ignore transient range errors
+        }
+      }
       const targets: (IChartApi | null)[] = [mainChartRef.current, sub1ChartRef.current, sub2ChartRef.current];
       for (const target of targets) {
         if (!target || target === sourceChart) continue;
         if (target === sub1ChartRef.current && !sub1ReadyRef.current) continue;
         if (target === sub2ChartRef.current && !sub2ReadyRef.current) continue;
+        markProgrammaticSync(target, 180);
         try {
-          target.timeScale().setVisibleLogicalRange(range);
+          target.timeScale().setVisibleLogicalRange(boundedRange);
         } catch {
           // Ignore transient range errors before target receives initial data
         }
@@ -2090,6 +2611,33 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     } finally {
       syncLockRef.current = false;
     }
+
+    if (
+      sourceChart !== mainChartRef.current &&
+      initialRangeAppliedRef.current &&
+      totalBars > 0 &&
+      Date.now() - lastRangeProgrammaticAtRef.current >= 450
+    ) {
+      const scrolledIntoPast = boundedRange.to < totalBars - 8;
+      if (scrolledIntoPast !== userScrolledHistoryRef.current) {
+        userScrolledHistoryRef.current = scrolledIntoPast;
+        setIsScrolledBack(scrolledIntoPast);
+      } else if (!scrolledIntoPast && boundedRange.to >= totalBars - 6) {
+        userScrolledHistoryRef.current = false;
+        setIsScrolledBack(false);
+      }
+      if (
+        totalBars >= 80 &&
+        boundedRange.from < 12 &&
+        !historyRequestedRef.current &&
+        !latestPropsRef.current.loadingHistory
+      ) {
+        historyRequestedRef.current = true;
+        latestPropsRef.current.onLoadMoreHistory();
+      }
+    }
+
+    return boundedRange;
   };
 
   const syncCrosshairFrom = (sourceChart: IChartApi, time: Time | undefined) => {
@@ -2127,6 +2675,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     historyRequestedRef.current = false;
     lastCandleDataKeyRef.current = '';
     lastVolumeDataKeyRef.current = '';
+    lastPriceFormatKeyRef.current = '';
     lastRangeProgrammaticAtRef.current = Date.now();
 
     const { mainH } = getChartHeights();
@@ -2179,8 +2728,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     let isDisposed = false;
 
     mainChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (isDisposed || !range || syncLockRef.current) return;
-      syncTimeRangeFrom(mainChart, range);
+      if (isDisposed || !range || syncLockRef.current || isProgrammaticSync(mainChart)) return;
+      const syncedRange = syncTimeRangeFrom(mainChart, range);
 
       const {
         loadingHistory: isLoadingHist,
@@ -2191,11 +2740,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       const isProgrammatic = Date.now() - lastRangeProgrammaticAtRef.current < 450;
 
       if (!isProgrammatic && initialRangeAppliedRef.current && totalBars > 0) {
-        const scrolledIntoPast = range.to < totalBars - 8;
+        const scrolledIntoPast = syncedRange.to < totalBars - 8;
         if (scrolledIntoPast !== userScrolledHistoryRef.current) {
           userScrolledHistoryRef.current = scrolledIntoPast;
           setIsScrolledBack(scrolledIntoPast);
-        } else if (!scrolledIntoPast && range.to >= totalBars - 6) {
+        } else if (!scrolledIntoPast && syncedRange.to >= totalBars - 6) {
           userScrolledHistoryRef.current = false;
           setIsScrolledBack(false);
         }
@@ -2205,7 +2754,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         initialRangeAppliedRef.current &&
         !isProgrammatic &&
         totalBars >= 80 &&
-        range.from < 12 &&
+        syncedRange.from < 12 &&
         !historyRequestedRef.current &&
         !isLoadingHist
       ) {
@@ -2269,26 +2818,27 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       try {
         if (mainHostEl.clientWidth > 0) {
           mainChart.applyOptions({ width: mainHostEl.clientWidth });
+          syncPriceScaleWidths();
         }
       } catch {
         // Ignore resize errors if chart was disposed
       }
     };
 
-    // Enable TradingView-style 4-way panning (left, right, up, down) inside candlestick area AND right price-axis scaling
-    const rightAxisCell = mainChart.chartElement()?.querySelectorAll('tr')[0]?.children[2] as HTMLElement | undefined;
+    // Enable right price-axis & bottom time-axis touch/mouse scaling seamlessly on PC & Mobile
+    const chartRows = mainChart.chartElement()?.querySelectorAll('tr');
+    const rightAxisCell = chartRows?.[0]?.children[2] as HTMLElement | undefined;
     if (rightAxisCell) {
       rightAxisCell.style.touchAction = 'none';
       rightAxisCell.style.cursor = 'ns-resize';
     }
+    const timeAxisRow =
+      chartRows && chartRows.length > 1 ? (chartRows[chartRows.length - 1] as HTMLElement) : undefined;
+    if (timeAxisRow) {
+      timeAxisRow.style.touchAction = 'none';
+    }
 
     let axisPointerActive = false;
-    let panActive = false;
-    let panStartX = 0;
-    let panStartY = 0;
-    let panTriggeredVertical = false;
-    let panWasAutoScale = true;
-    let panPrevManualY = false;
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
 
     const syncYZoomFlag = () => {
@@ -2310,103 +2860,94 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const startGesture = (clientX: number, clientY: number) => {
       if (isDisposed) return;
       const rect = mainHostEl.getBoundingClientRect();
-      if (clientX >= rect.right - 74 && clientY <= rect.bottom - 28) {
+      const axisHitWidth = Math.max(76, unifiedRightAxisWidthRef.current) + 8;
+      if (clientX >= rect.right - axisHitWidth && clientY <= rect.bottom - 24) {
         axisPointerActive = true;
-        panActive = false;
         return;
       }
-      if (clientX < rect.right - 74 && clientY < rect.bottom - 28) {
-        axisPointerActive = false;
-        panActive = true;
-        panStartX = clientX;
-        panStartY = clientY;
-        panTriggeredVertical = false;
-        panPrevManualY = manualYZoomRef.current;
-        try {
-          const auto = mainChart.priceScale('right').options().autoScale;
-          panWasAutoScale = auto;
-          if (auto) {
-            mainChart.priceScale('right').applyOptions({ autoScale: false });
-          }
-        } catch {
-          panWasAutoScale = true;
-        }
-      }
-    };
-
-    const moveGesture = (clientX: number, clientY: number) => {
-      if (!panActive || isDisposed) return;
-      const dy = Math.abs(clientY - panStartY);
-      const dx = Math.abs(clientX - panStartX);
-      if (dy >= 10 && dy >= dx * 0.35) {
-        panTriggeredVertical = true;
-        if (!manualYZoomRef.current) {
-          manualYZoomRef.current = true;
-          setIsYZoomed(true);
-        }
-      }
+      axisPointerActive = false;
     };
 
     const endGesture = () => {
       if (axisPointerActive && !isDisposed) {
         axisPointerActive = false;
-        scheduleSyncYZoom(30);
+        scheduleSyncYZoom(40);
       }
-      if (panActive && !isDisposed) {
-        panActive = false;
-        if (!panPrevManualY && panWasAutoScale && !panTriggeredVertical) {
-          try {
-            mainChart.priceScale('right').applyOptions({ autoScale: true });
-            manualYZoomRef.current = false;
-            setIsYZoomed(false);
-          } catch {
-            // Ignore if chart was disposed
-          }
-        } else if (panTriggeredVertical) {
-          manualYZoomRef.current = true;
-          setIsYZoomed(true);
-        } else {
-          scheduleSyncYZoom(20);
+    };
+
+    const beginPinchTracking = () => {
+      if (pinchReleaseTimerRef.current) {
+        clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = null;
+      }
+      if (!isPinchingRef.current) {
+        isPinchingRef.current = true;
+        const totalBars = latestPropsRef.current.safeCandles.length;
+        try {
+          const curRange = mainChart.timeScale().getVisibleLogicalRange();
+          pinchAnchorAtLiveEdgeRef.current = Boolean(curRange && totalBars > 0 && curRange.to >= totalBars - 6);
+          pinchRightOffsetRef.current = curRange
+            ? Math.max(2, Math.min(9, curRange.to - (totalBars - 1)))
+            : 6;
+        } catch {
+          pinchAnchorAtLiveEdgeRef.current = !userScrolledHistoryRef.current;
+          pinchRightOffsetRef.current = 6;
         }
       }
     };
 
+    const schedulePinchRelease = () => {
+      if (pinchReleaseTimerRef.current) clearTimeout(pinchReleaseTimerRef.current);
+      pinchReleaseTimerRef.current = setTimeout(() => {
+        isPinchingRef.current = false;
+        pinchAnchorAtLiveEdgeRef.current = false;
+      }, 160);
+    };
+
     const onTouchStartCapture = (ev: TouchEvent) => {
-      if (ev.touches.length === 1) {
-        startGesture(ev.touches[0].clientX, ev.touches[0].clientY);
-      } else {
-        panActive = false;
+      if (ev.touches.length >= 2) {
         axisPointerActive = false;
+        beginPinchTracking();
+      } else if (ev.touches.length === 1) {
+        startGesture(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     };
-    const onTouchMoveWindow = (ev: TouchEvent) => {
-      if (ev.touches.length === 1) {
-        moveGesture(ev.touches[0].clientX, ev.touches[0].clientY);
+    const onTouchEndCapture = (ev: TouchEvent) => {
+      if (ev.touches.length < 2 && isPinchingRef.current) {
+        schedulePinchRelease();
       }
+      if (manualYZoomRef.current) {
+        scheduleSyncYZoom(70);
+      }
+      endGesture();
     };
     const onMouseDownCapture = (ev: MouseEvent) => {
       if (ev.button !== 0) return;
       startGesture(ev.clientX, ev.clientY);
     };
-    const onMouseMoveWindow = (ev: MouseEvent) => {
-      moveGesture(ev.clientX, ev.clientY);
-    };
     const onAxisDblClick = () => {
-      scheduleSyncYZoom(30);
+      scheduleSyncYZoom(40);
     };
-    const onWheelCheck = () => {
+    const onWheelCheck = (ev: WheelEvent) => {
+      if (ev.shiftKey && Math.abs(ev.deltaY) > 0 && Math.abs(ev.deltaX) === 0) {
+        ev.preventDefault();
+        const curRange = mainChart.timeScale().getVisibleLogicalRange();
+        const span = curRange ? Math.max(16, curRange.to - curRange.from) : 90;
+        const deltaBars = Math.sign(ev.deltaY) * Math.max(2, Math.round(span * 0.08));
+        panHorizontalBars(deltaBars);
+      }
       scheduleSyncYZoom(50);
     };
 
     mainHostEl.addEventListener('touchstart', onTouchStartCapture, { capture: true, passive: true });
+    mainHostEl.addEventListener('touchend', onTouchEndCapture, { capture: true, passive: true });
+    mainHostEl.addEventListener('touchcancel', onTouchEndCapture, { capture: true, passive: true });
     mainHostEl.addEventListener('mousedown', onMouseDownCapture, { capture: true });
-    window.addEventListener('touchmove', onTouchMoveWindow, { passive: true });
-    window.addEventListener('mousemove', onMouseMoveWindow, { passive: true });
     window.addEventListener('touchend', endGesture, { passive: true });
     window.addEventListener('touchcancel', endGesture, { passive: true });
     window.addEventListener('mouseup', endGesture);
     mainHostEl.addEventListener('dblclick', onAxisDblClick);
-    mainHostEl.addEventListener('wheel', onWheelCheck, { passive: true });
+    mainHostEl.addEventListener('wheel', onWheelCheck, { passive: false });
 
     const ro = new ResizeObserver(handleResize);
     ro.observe(mainHostEl);
@@ -2415,12 +2956,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return () => {
       isDisposed = true;
       if (syncTimer) clearTimeout(syncTimer);
+      if (viewportSettleTimerRef.current) {
+        clearTimeout(viewportSettleTimerRef.current);
+        viewportSettleTimerRef.current = null;
+      }
+      if (pinchReleaseTimerRef.current) {
+        clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = null;
+      }
       ro.disconnect();
       window.removeEventListener('resize', handleResize);
       mainHostEl.removeEventListener('touchstart', onTouchStartCapture, true);
+      mainHostEl.removeEventListener('touchend', onTouchEndCapture, true);
+      mainHostEl.removeEventListener('touchcancel', onTouchEndCapture, true);
       mainHostEl.removeEventListener('mousedown', onMouseDownCapture, true);
-      window.removeEventListener('touchmove', onTouchMoveWindow);
-      window.removeEventListener('mousemove', onMouseMoveWindow);
       window.removeEventListener('touchend', endGesture);
       window.removeEventListener('touchcancel', endGesture);
       window.removeEventListener('mouseup', endGesture);
@@ -2470,8 +3019,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     let isDisposed = false;
 
     sub1Chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (isDisposed || !range || syncLockRef.current || !sub1ReadyRef.current) return;
-      if (Date.now() - lastRangeProgrammaticAtRef.current < 350) return;
+      if (
+        isDisposed ||
+        !range ||
+        syncLockRef.current ||
+        !sub1ReadyRef.current ||
+        isProgrammaticSync(sub1Chart)
+      ) {
+        return;
+      }
+      if (!initialRangeAppliedRef.current || Date.now() - lastRangeProgrammaticAtRef.current < 450) return;
       syncTimeRangeFrom(sub1Chart, range);
     });
 
@@ -2480,11 +3037,56 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       syncCrosshairFrom(sub1Chart, param.time);
     });
 
+    const onSubPinchStart = (ev: TouchEvent) => {
+      if (ev.touches.length < 2) return;
+      if (pinchReleaseTimerRef.current) {
+        clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = null;
+      }
+      if (!isPinchingRef.current) {
+        isPinchingRef.current = true;
+        const totalBars = latestPropsRef.current.safeCandles.length;
+        try {
+          const curRange = mainChartRef.current?.timeScale().getVisibleLogicalRange();
+          pinchAnchorAtLiveEdgeRef.current = Boolean(curRange && totalBars > 0 && curRange.to >= totalBars - 6);
+          pinchRightOffsetRef.current = curRange
+            ? Math.max(2, Math.min(9, curRange.to - (totalBars - 1)))
+            : 6;
+        } catch {
+          pinchAnchorAtLiveEdgeRef.current = !userScrolledHistoryRef.current;
+          pinchRightOffsetRef.current = 6;
+        }
+      }
+    };
+    const onSubPinchEnd = (ev: TouchEvent) => {
+      if (ev.touches.length < 2 && isPinchingRef.current) {
+        if (pinchReleaseTimerRef.current) clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = setTimeout(() => {
+          isPinchingRef.current = false;
+          pinchAnchorAtLiveEdgeRef.current = false;
+        }, 160);
+      }
+    };
+    const sub1Rows = sub1Chart.chartElement()?.querySelectorAll('tr');
+    const sub1TimeRow = sub1Rows && sub1Rows.length > 1 ? (sub1Rows[sub1Rows.length - 1] as HTMLElement) : undefined;
+    if (sub1TimeRow) sub1TimeRow.style.touchAction = 'none';
+
+    sub1HostEl.addEventListener('touchstart', onSubPinchStart, { capture: true, passive: true });
+    sub1HostEl.addEventListener('touchend', onSubPinchEnd, { capture: true, passive: true });
+    sub1HostEl.addEventListener('touchcancel', onSubPinchEnd, { capture: true, passive: true });
+
     const handleResize = () => {
       if (isDisposed) return;
       try {
         if (sub1HostEl.clientWidth > 0) {
           sub1Chart.applyOptions({ width: sub1HostEl.clientWidth });
+          syncPriceScaleWidths();
+          const targetRange =
+            canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+          if (targetRange && sub1ReadyRef.current) {
+            markProgrammaticSync(sub1Chart, 220);
+            sub1Chart.timeScale().setVisibleLogicalRange(targetRange);
+          }
         }
       } catch {
         // Ignore if disposed
@@ -2497,6 +3099,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       isDisposed = true;
       sub1ReadyRef.current = false;
       ro.disconnect();
+      sub1HostEl.removeEventListener('touchstart', onSubPinchStart, true);
+      sub1HostEl.removeEventListener('touchend', onSubPinchEnd, true);
+      sub1HostEl.removeEventListener('touchcancel', onSubPinchEnd, true);
       sub1SeriesRef.current = null;
       sub1ChartRef.current = null;
       try {
@@ -2533,8 +3138,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     let isDisposed = false;
 
     sub2Chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (isDisposed || !range || syncLockRef.current || !sub2ReadyRef.current) return;
-      if (Date.now() - lastRangeProgrammaticAtRef.current < 350) return;
+      if (
+        isDisposed ||
+        !range ||
+        syncLockRef.current ||
+        !sub2ReadyRef.current ||
+        isProgrammaticSync(sub2Chart)
+      ) {
+        return;
+      }
+      if (!initialRangeAppliedRef.current || Date.now() - lastRangeProgrammaticAtRef.current < 450) return;
       syncTimeRangeFrom(sub2Chart, range);
     });
 
@@ -2543,11 +3156,56 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       syncCrosshairFrom(sub2Chart, param.time);
     });
 
+    const onSubPinchStart = (ev: TouchEvent) => {
+      if (ev.touches.length < 2) return;
+      if (pinchReleaseTimerRef.current) {
+        clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = null;
+      }
+      if (!isPinchingRef.current) {
+        isPinchingRef.current = true;
+        const totalBars = latestPropsRef.current.safeCandles.length;
+        try {
+          const curRange = mainChartRef.current?.timeScale().getVisibleLogicalRange();
+          pinchAnchorAtLiveEdgeRef.current = Boolean(curRange && totalBars > 0 && curRange.to >= totalBars - 6);
+          pinchRightOffsetRef.current = curRange
+            ? Math.max(2, Math.min(9, curRange.to - (totalBars - 1)))
+            : 6;
+        } catch {
+          pinchAnchorAtLiveEdgeRef.current = !userScrolledHistoryRef.current;
+          pinchRightOffsetRef.current = 6;
+        }
+      }
+    };
+    const onSubPinchEnd = (ev: TouchEvent) => {
+      if (ev.touches.length < 2 && isPinchingRef.current) {
+        if (pinchReleaseTimerRef.current) clearTimeout(pinchReleaseTimerRef.current);
+        pinchReleaseTimerRef.current = setTimeout(() => {
+          isPinchingRef.current = false;
+          pinchAnchorAtLiveEdgeRef.current = false;
+        }, 160);
+      }
+    };
+    const sub2Rows = sub2Chart.chartElement()?.querySelectorAll('tr');
+    const sub2TimeRow = sub2Rows && sub2Rows.length > 1 ? (sub2Rows[sub2Rows.length - 1] as HTMLElement) : undefined;
+    if (sub2TimeRow) sub2TimeRow.style.touchAction = 'none';
+
+    sub2HostEl.addEventListener('touchstart', onSubPinchStart, { capture: true, passive: true });
+    sub2HostEl.addEventListener('touchend', onSubPinchEnd, { capture: true, passive: true });
+    sub2HostEl.addEventListener('touchcancel', onSubPinchEnd, { capture: true, passive: true });
+
     const handleResize = () => {
       if (isDisposed) return;
       try {
         if (sub2HostEl.clientWidth > 0) {
           sub2Chart.applyOptions({ width: sub2HostEl.clientWidth });
+          syncPriceScaleWidths();
+          const targetRange =
+            canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+          if (targetRange && sub2ReadyRef.current) {
+            markProgrammaticSync(sub2Chart, 220);
+            sub2Chart.timeScale().setVisibleLogicalRange(targetRange);
+          }
         }
       } catch {
         // Ignore if disposed
@@ -2560,6 +3218,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       isDisposed = true;
       sub2ReadyRef.current = false;
       ro.disconnect();
+      sub2HostEl.removeEventListener('touchstart', onSubPinchStart, true);
+      sub2HostEl.removeEventListener('touchend', onSubPinchEnd, true);
+      sub2HostEl.removeEventListener('touchcancel', onSubPinchEnd, true);
       sub2SeriesRef.current = null;
       sub2ChartRef.current = null;
       try {
@@ -2582,18 +3243,31 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             timeScale: { visible: !subPanel2 },
           });
         }
-        if (sub1ChartRef.current && sub1ContainerRef.current) {
+        if (sub1ChartRef.current && sub1ContainerRef.current && sub1ContainerRef.current.clientWidth > 0) {
           sub1ChartRef.current.applyOptions({
-            width: sub1ContainerRef.current.clientWidth || viewport.width,
+            width: sub1ContainerRef.current.clientWidth,
             height: sub1H,
             timeScale: { visible: !subPanel2 },
           });
         }
-        if (sub2ChartRef.current && sub2ContainerRef.current) {
+        if (sub2ChartRef.current && sub2ContainerRef.current && sub2ContainerRef.current.clientWidth > 0) {
           sub2ChartRef.current.applyOptions({
-            width: sub2ContainerRef.current.clientWidth || viewport.width,
+            width: sub2ContainerRef.current.clientWidth,
             height: sub2H,
           });
+        }
+        syncPriceScaleWidths();
+        const curRange =
+          canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+        if (curRange) {
+          if (sub1ChartRef.current && sub1ReadyRef.current) {
+            markProgrammaticSync(sub1ChartRef.current, 240);
+            sub1ChartRef.current.timeScale().setVisibleLogicalRange(curRange);
+          }
+          if (sub2ChartRef.current && sub2ReadyRef.current) {
+            markProgrammaticSync(sub2ChartRef.current, 240);
+            sub2ChartRef.current.timeScale().setVisibleLogicalRange(curRange);
+          }
         }
       } catch {
         // ignore if chart was disposed
@@ -2601,7 +3275,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
     applyChartSizes();
     const rafId = requestAnimationFrame(applyChartSizes);
-    const settleTimer = setTimeout(applyChartSizes, 120);
+    const settleTimer = setTimeout(applyChartSizes, 140);
     return () => {
       cancelAnimationFrame(rafId);
       clearTimeout(settleTimer);
@@ -2612,7 +3286,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     isFullscreenLayout,
     landscapeSplitMode,
     overlayMenuOpen,
+    subPanel1,
     subPanel2,
+    subPanelsHiddenByClean,
+    isCleanChart,
+    symbol,
+    timeframe,
     captureMode,
     captureOptions.showSub1,
     captureOptions.showSub2,
@@ -2632,12 +3311,41 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       return;
     }
 
+    const n = safeCandles.length;
+    const barStepSec = n >= 2 ? Math.round(safeCandles[n - 1].time - safeCandles[n - 2].time) : 0;
+    const expectedStepSec = getIntervalSeconds(timeframe);
+    const isStaleTfCandles =
+      n >= 2 && Math.abs(barStepSec - expectedStepSec) > Math.max(10, expectedStepSec * 0.45);
+    if (isStaleTfCandles) {
+      return;
+    }
+
     historyRequestedRef.current = false;
 
-    const n = safeCandles.length;
     const lastC = safeCandles[n - 1];
     const prevC = n > 1 ? safeCandles[n - 2] : null;
     const lastClosedT = lastC?.isClosed ? lastC.time : (prevC?.time ?? 0);
+
+    // Dynamic priceFormat precision so sub-dollar / meme / mid-cap candles NEVER snap into flattened blocks
+    const refPrice = lastC?.close ?? 0;
+    const pricePrecision =
+      refPrice >= 1000 ? 2 : refPrice >= 10 ? 3 : refPrice >= 1 ? 4 : refPrice >= 0.05 ? 5 : refPrice >= 0.001 ? 6 : 8;
+    const priceFormatKey = `${symbol}|${pricePrecision}`;
+    if (lastPriceFormatKeyRef.current !== priceFormatKey) {
+      try {
+        mainSeries.candle.applyOptions({
+          priceFormat: {
+            type: 'price',
+            precision: pricePrecision,
+            minMove: Number((10 ** -pricePrecision).toFixed(pricePrecision)),
+          },
+        });
+        lastPriceFormatKeyRef.current = priceFormatKey;
+      } catch {
+        // Ignore transient format errors
+      }
+    }
+
     const activeAlertsForSym = priceAlerts.filter((a) => a.symbol === symbol && a.active);
     const alertsSig = activeAlertsForSym.map((a) => `${a.id}:${a.targetPrice}:${a.condition}`).join(',');
     const overlaySig = [
@@ -2668,9 +3376,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const indicatorSig = `${subPanel1}|${subPanel2 ?? ''}|${isCleanChart ? 1 : 0}|${overlaySig}`;
     const renderStructKey = `${symbol}|${timeframe}|${theme}|${indicatorSig}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.isClosed ? 1 : 0}|${assessment?.timestamp ?? 0}|${alertsSig}`;
 
-    // O(1) live intra-bar tick fast path: update ONLY the active candle + volume bar instead of resetting 1000+ bars & markers
+    // O(1) live intra-bar tick fast path: update ONLY the active candle + volume bar when all active subpanels are already synced
     if (
       lastFullRenderRef.current === renderStructKey &&
+      (!sub1Chart || sub1ReadyRef.current) &&
+      (!sub2Chart || sub2ReadyRef.current) &&
       lastC &&
       Number.isFinite(lastC.time) &&
       lastC.time === lastRenderedCandleTimeRef.current &&
@@ -2715,10 +3425,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       } catch {
         // Fallback cleanly to full setData re-sync below
         lastFullRenderRef.current = '';
+        lastCandleDataKeyRef.current = '';
+        lastVolumeDataKeyRef.current = '';
         lastRenderedCandleTimeRef.current = -Infinity;
         lastRenderedFirstTimeRef.current = -Infinity;
       }
     }
+
+    const safeTimeSet = new Set<number>(safeCandles.map((c) => Number(c.time)));
 
     const sanitizeLineData = (
       items: Array<{ time: Time; value?: number }>
@@ -2727,7 +3441,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       let prevT = -Infinity;
       for (const item of items) {
         const t = Number(item.time);
-        if (!Number.isFinite(t)) continue;
+        if (!Number.isFinite(t) || !safeTimeSet.has(t)) continue;
         const clean =
           item.value !== undefined && Number.isFinite(item.value)
             ? { time: item.time, value: item.value }
@@ -2760,7 +3474,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       let prevT = -Infinity;
       for (const item of items) {
         const t = Number(item.time);
-        if (!Number.isFinite(t)) continue;
+        if (!Number.isFinite(t) || !safeTimeSet.has(t)) continue;
         const clean = {
           time: item.time,
           value: Number.isFinite(item.value) ? item.value : 0,
@@ -2778,7 +3492,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     const sanitizeMarkers = (markers: SeriesMarker<Time>[]): SeriesMarker<Time>[] =>
       markers
-        .filter((m) => Number.isFinite(Number(m.time)))
+        .filter((m) => {
+          const t = Number(m.time);
+          return Number.isFinite(t) && safeTimeSet.has(t);
+        })
         .sort((a, b) => Number(a.time) - Number(b.time));
 
     const toLineData = (arr: Float64Array) =>
@@ -2817,11 +3534,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     const showOv = !isCleanChart;
     const useUtCandleColors = showOv && overlays.utBot && computedOverlays.ut.stop.length === n;
-    const candleDataKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.open ?? 0}|${lastC?.high ?? 0}|${lastC?.low ?? 0}|${lastC?.close ?? 0}|${useUtCandleColors ? 1 : 0}`;
+    const midClose = safeCandles[Math.floor(n / 2)]?.close ?? 0;
+    const candleDataKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${midClose}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.open ?? 0}|${lastC?.high ?? 0}|${lastC?.low ?? 0}|${lastC?.close ?? 0}|${useUtCandleColors ? 1 : 0}`;
     const volumeDataKey = `${symbol}|${timeframe}|${showOv ? 1 : 0}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastC?.volume ?? 0}`;
 
     try {
       if (lastCandleDataKeyRef.current !== candleDataKey) {
+        mainSeries.candle.setMarkers([]);
         mainSeries.candle.setData(
           safeCandles.map((c, idx) => {
             if (useUtCandleColors) {
@@ -3784,6 +4503,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     const updateSubSeries = (set: SubSeriesSet) => {
       const { panelType, primary, aux1, aux2, aux3, aux4, hist } = set;
+      const wsLine = safeCandles.map((c) => ({ time: c.time as Time }));
 
       if (panelType === 'STC') {
         const sSeries = computedOverlays.stcSummary.series;
@@ -3816,10 +4536,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${p.signal} %${p.strength}`,
+                text: bull ? 'Yükseliş' : 'Düşüş',
               };
             });
           primary.setMarkers(sanitizeMarkers(sMarkers));
+        } else {
+          hist?.setData([]);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -3863,10 +4587,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${p.signal} %${p.strength}`,
+                text: bull ? 'Yukarı Kırılım' : 'Aşağı Kırılım',
               };
             });
           primary.setMarkers(sanitizeMarkers(qMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -3905,19 +4635,29 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${p.signal} %${p.strength}`,
+                text: bull ? 'Dip · Al' : 'Tepe · Sat',
               };
             });
           primary.setMarkers(sanitizeMarkers(compMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
 
       if (panelType === 'TDI_PRO') {
-        const tdiSeries =
-          assessment?.tdiPro?.series && assessment.tdiPro.series.length === safeCandles.length
-            ? assessment.tdiPro.series
-            : computeTdiPro(safeCandles, computedOverlays.arr).series;
+        const assTdi = assessment?.tdiPro?.series;
+        const tdiAligned =
+          assTdi &&
+          assTdi.length === safeCandles.length &&
+          assTdi[0]?.time === safeCandles[0]?.time &&
+          assTdi[assTdi.length - 1]?.time === safeCandles[safeCandles.length - 1]?.time;
+        const tdiSeries = tdiAligned
+          ? assTdi
+          : computeTdiPro(safeCandles, computedOverlays.arr).series;
 
         if (tdiSeries.length > 0) {
           (aux1 as ISeriesApi<'Line'>)?.setData(
@@ -3940,27 +4680,32 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           for (const p of tdiSeries) {
             if (p.divergence) {
               const bull = p.divergence === 'BULL' || p.divergence === 'H-BULL';
-              const pct = Math.max(66, Math.min(95, Math.round(74 + Math.abs(p.rsiPl - p.tsl) * 2.2)));
               tdiMarkers.push({
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
+                text: bull ? 'Dip · Al' : 'Tepe · Sat',
               });
             } else if (p.signal) {
               const bull = p.signal === 'DİP';
-              const pct = Math.max(62, Math.min(92, Math.round(68 + Math.abs(p.rsiPl - 50) * 0.65)));
               tdiMarkers.push({
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: bull ? '#0ea5e9' : '#f59e0b',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
+                text: bull ? 'Dip · Al' : 'Tepe · Sat',
               });
             }
           }
           primary.setMarkers(sanitizeMarkers(tdiMarkers));
+        } else {
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          aux3?.setData(wsLine);
+          aux4?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -3993,9 +4738,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'BİRİKİM' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'BİRİKİM' ? '#10b981' : '#f43f5e',
               shape: p.signal === 'BİRİKİM' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal === 'BİRİKİM' ? 'BİRİKİM AL' : 'DAĞITIM SAT'} %${p.strength}`,
+              text: p.signal === 'BİRİKİM' ? 'Alım Baskısı' : 'Satış Baskısı',
             }));
           primary.setMarkers(sanitizeMarkers(sfMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4027,17 +4778,22 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             .filter((p) => p.signal !== null)
             .map((p) => {
               const bull = p.signal === 'PATLAMA ↑' || p.signal === 'VİX DİP';
-              const pct = Math.max(66, Math.min(95, Math.round(68 + Math.abs(p.wt1 - p.wt2) * 0.9 + (p.vixSpike ? 8 : 0))));
-              const label = p.signal === 'PATLAMA ↑' ? 'PATLAMA AL' : p.signal === 'VİX DİP' ? 'DİP AL' : 'KIRILIM SAT';
+              const label = p.signal === 'PATLAMA ↑' ? 'Yukarı Kırılım' : p.signal === 'VİX DİP' ? 'Dip · Al' : 'Aşağı Kırılım';
               return {
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: p.signal === 'PATLAMA ↑' ? '#10b981' : p.signal === 'VİX DİP' ? '#38bdf8' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${label} %${pct}`,
+                text: label,
               };
             });
           primary.setMarkers(sanitizeMarkers(qtMarkers));
+        } else {
+          (aux1 as ISeriesApi<'Histogram'>)?.setData([]);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          aux3?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4057,15 +4813,26 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             text: m.text,
           }));
           primary.setMarkers(sanitizeMarkers(mrMarkers));
+        } else {
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          aux3?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
 
       if (panelType === 'EARLY_PULSE') {
-        const epSeries =
-          assessment?.earlyPulse?.series && assessment.earlyPulse.series.length === safeCandles.length
-            ? assessment.earlyPulse.series
-            : computeEarlyPulse(safeCandles, computedOverlays.arr).series;
+        const assEp = assessment?.earlyPulse?.series;
+        const epAligned =
+          assEp &&
+          assEp.length === safeCandles.length &&
+          assEp[0]?.time === safeCandles[0]?.time &&
+          assEp[assEp.length - 1]?.time === safeCandles[safeCandles.length - 1]?.time;
+        const epSeries = epAligned
+          ? assEp
+          : computeEarlyPulse(safeCandles, computedOverlays.arr).series;
 
         if (epSeries.length > 0) {
           hist?.setData(
@@ -4092,10 +4859,22 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: p.signal === 'DİP' ? '#10b981' : p.signal === 'ÖN AL' ? '#38bdf8' : p.signal === 'TEPE' ? '#ef4444' : '#f59e0b',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${p.signal} %${p.strength}`,
+                text:
+                  p.signal === 'DİP'
+                    ? 'Dip · Al'
+                    : p.signal === 'ÖN AL'
+                    ? 'Toparlanıyor'
+                    : p.signal === 'TEPE'
+                    ? 'Tepe · Sat'
+                    : 'Zayıflıyor',
               };
             });
           primary.setMarkers(sanitizeMarkers(epMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4123,10 +4902,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             }))
           )
         );
-        const bubSeries =
-          assessment?.bub3?.series && assessment.bub3.series.length === safeCandles.length
-            ? assessment.bub3.series
-            : computeBub3(safeCandles, computedOverlays.arr).series;
+        const assBub = assessment?.bub3?.series;
+        const bubAligned =
+          assBub &&
+          assBub.length === safeCandles.length &&
+          assBub[0]?.time === safeCandles[0]?.time &&
+          assBub[assBub.length - 1]?.time === safeCandles[safeCandles.length - 1]?.time;
+        const bubSeries = bubAligned
+          ? assBub
+          : computeBub3(safeCandles, computedOverlays.arr).series;
         if (bubSeries && bubSeries.length > 0) {
           (primary as ISeriesApi<'Line'>).setData(
             sanitizeLineData(
@@ -4143,7 +4927,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'DİP' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'DİP' ? '#10b981' : '#ef4444',
               shape: p.signal === 'DİP' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal === 'DİP' ? 'DİP AL' : 'TEPE SAT'} %${Math.max(55, Math.min(97, Math.round(p.strength)))}`,
+              text: p.signal === 'DİP' ? 'Dip · Al' : 'Tepe · Sat',
             }));
           primary.setMarkers(sanitizeMarkers(bubMarkers));
         } else {
@@ -4161,10 +4945,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
 
       if (panelType === 'BUB3') {
-        const bubSeries =
-          assessment?.bub3?.series && assessment.bub3.series.length === safeCandles.length
-            ? assessment.bub3.series
-            : computeBub3(safeCandles, computedOverlays.arr).series;
+        const assBub = assessment?.bub3?.series;
+        const bubAligned =
+          assBub &&
+          assBub.length === safeCandles.length &&
+          assBub[0]?.time === safeCandles[0]?.time &&
+          assBub[assBub.length - 1]?.time === safeCandles[safeCandles.length - 1]?.time;
+        const bubSeries = bubAligned
+          ? assBub
+          : computeBub3(safeCandles, computedOverlays.arr).series;
         if (bubSeries && bubSeries.length > 0) {
           (aux1 as ISeriesApi<'Histogram'>)?.setData(
             sanitizeHistData(
@@ -4198,7 +4987,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               position: p.signal === 'DİP' ? 'belowBar' : 'aboveBar',
               color: p.signal === 'DİP' ? '#10b981' : '#ef4444',
               shape: p.signal === 'DİP' ? 'arrowUp' : 'arrowDown',
-              text: `${p.signal === 'DİP' ? 'DİP AL' : 'TEPE SAT'} %${Math.max(55, Math.min(97, Math.round(p.strength)))}`,
+              text: p.signal === 'DİP' ? 'Dip · Al' : 'Tepe · Sat',
             }));
           primary.setMarkers(sanitizeMarkers(bubMarkers));
         } else {
@@ -4406,16 +5195,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             if (!bull && idx - lastBearIdx < 7) return;
             if (bull) lastBullIdx = idx;
             else lastBearIdx = idx;
-            const pct = Math.max(58, Math.min(97, Math.round(bull ? p.bottomScore : p.topScore)));
             rmMarkers.push({
               time: p.time as Time,
               position: bull ? 'belowBar' : 'aboveBar',
               color: bull ? '#10b981' : '#f43f5e',
               shape: bull ? 'arrowUp' : 'arrowDown',
-              text: `${bull ? 'DİP AL' : 'TEPE SAT'} %${pct}`,
+              text: bull ? 'Dip · Al' : 'Tepe · Sat',
             });
           });
           primary.setMarkers(sanitizeMarkers(rmMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4450,17 +5243,28 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 p.flowSignal ??
                 (p.absorptionTag === 'BULL_ABSORB' ? 'DİP AL' : 'TEPE SAT');
               const isBull = sig === 'DİP AL' || sig === 'AL';
-              const scoreAbs = Math.abs(typeof p.flowScore === 'number' ? p.flowScore : p.imbalance * 100);
-              const pct = Math.max(60, Math.min(96, Math.round(58 + scoreAbs * 0.42 + (p.rvol >= 1.3 ? 6 : 0))));
+              const plainLabel =
+                sig === 'DİP AL'
+                  ? 'Dip · Al'
+                  : sig === 'AL'
+                  ? 'Alım Baskısı'
+                  : sig === 'TEPE SAT'
+                  ? 'Tepe · Sat'
+                  : 'Satış Baskısı';
               return {
                 time: p.time as Time,
                 position: isBull ? 'belowBar' : 'aboveBar',
                 color: sig === 'DİP AL' ? '#14b8a6' : sig === 'AL' ? '#10b981' : sig === 'TEPE SAT' ? '#fb923c' : '#f43f5e',
                 shape: isBull ? 'arrowUp' : 'arrowDown',
-                text: `${sig} %${pct}`,
+                text: plainLabel,
               };
             });
           primary.setMarkers(sanitizeMarkers(fpMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4485,23 +5289,35 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             .map((p) => {
               const tag = p.actionTag ?? (p.signal === 'BULL_TURN' ? 'DİP AL' : 'TEPE SAT');
               const isBull = tag === 'DİP AL' || tag === 'AL';
-              const pct = Math.max(60, Math.min(96, Math.round(58 + Math.abs(p.m) * 42)));
+              const plainLabel =
+                tag === 'DİP AL'
+                  ? 'Dip · Al'
+                  : tag === 'AL'
+                  ? 'Yükseliş'
+                  : tag === 'TEPE SAT'
+                  ? 'Tepe · Sat'
+                  : 'Düşüş';
               return {
                 time: p.time as Time,
                 position: isBull ? 'belowBar' : 'aboveBar',
                 color: tag === 'DİP AL' ? '#14b8a6' : tag === 'AL' ? '#10b981' : tag === 'TEPE SAT' ? '#f59e0b' : '#f43f5e',
                 shape: isBull ? 'arrowUp' : 'arrowDown',
-                text: `${tag} %${pct}`,
+                text: plainLabel,
               };
             });
           primary.setMarkers(sanitizeMarkers(mvMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (aux2 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
 
       if (panelType === 'NQ_DIVERGENCE_GRAPH') {
         const dg = computedOverlays.nqSuite.divergenceGraph.series;
-        const evs = computedOverlays.nqSuite.divergenceGraph.events;
         if (dg.length > 0) {
           (aux1 as ISeriesApi<'Line'>)?.setData(sanitizeLineData(dg.map((p) => ({ time: p.time as Time, value: p.cvdNorm * 100 }))));
           (primary as ISeriesApi<'Line'>).setData(sanitizeLineData(dg.map((p) => ({ time: p.time as Time, value: p.m * 100 }))));
@@ -4510,24 +5326,26 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             .map((p) => {
               const bull = p.eventKind!.includes('BULL');
               const isHidden = p.eventKind!.startsWith('HID');
-              const matchedEv = evs.find((e) => e.confirmedTime === p.time && e.kind === p.eventKind);
-              const pct = Math.max(62, Math.min(96, Math.round(matchedEv?.strength ?? 76)));
               const label = isHidden
                 ? bull
-                  ? 'GİZLİ AL'
-                  : 'GİZLİ SAT'
+                  ? 'Gizli Yükseliş'
+                  : 'Gizli Düşüş'
                 : bull
-                ? 'DİP AL'
-                : 'TEPE SAT';
+                ? 'Dip · Al'
+                : 'Tepe · Sat';
               return {
                 time: p.time as Time,
                 position: bull ? 'belowBar' : 'aboveBar',
                 color: isHidden ? '#f59e0b' : bull ? '#10b981' : '#f43f5e',
                 shape: bull ? 'arrowUp' : 'arrowDown',
-                text: `${label} %${pct}`,
+                text: label,
               };
             });
           primary.setMarkers(sanitizeMarkers(dgMarkers));
+        } else {
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4575,28 +5393,31 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             const cz = p.crowdingZ ?? 0;
             const oiD = p.oiDeltaLog ?? 0;
             if (cz <= -1.3 && oiD > 0) {
-              const pct = Math.max(60, Math.min(92, Math.round(64 + Math.abs(cz) * 10)));
               prMarkers.push({
                 time: p.time as Time,
                 position: 'belowBar',
                 color: '#10b981',
                 shape: 'arrowUp',
-                text: `DİP AL %${pct}`,
+                text: 'Dip · Al',
               });
               lastPrIdx = idx;
             } else if (cz >= 1.3 && oiD > 0) {
-              const pct = Math.max(60, Math.min(92, Math.round(64 + Math.abs(cz) * 10)));
               prMarkers.push({
                 time: p.time as Time,
                 position: 'aboveBar',
                 color: '#f43f5e',
                 shape: 'arrowDown',
-                text: `TEPE SAT %${pct}`,
+                text: 'Tepe · Sat',
               });
               lastPrIdx = idx;
             }
           });
           primary.setMarkers(sanitizeMarkers(prMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4630,16 +5451,29 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               const sig = p.signal!;
               const isBull = sig === 'PATLAMA AL' || sig === 'DİP AL';
               const isSqueeze = sig === 'SIKIŞMA';
-              const pct = Math.max(58, Math.min(96, Math.round(56 + Math.abs(p.composite) * 38)));
+              const plainLabel = isSqueeze
+                ? 'Sıkışma'
+                : sig === 'DİP AL'
+                ? 'Dip · Al'
+                : sig === 'PATLAMA AL'
+                ? 'Yukarı Kırılım'
+                : sig === 'TEPE SAT'
+                ? 'Tepe · Sat'
+                : 'Aşağı Kırılım';
               return {
                 time: p.time as Time,
                 position: isSqueeze ? 'inBar' : isBull ? 'belowBar' : 'aboveBar',
                 color: isSqueeze ? '#f59e0b' : sig === 'DİP AL' ? '#14b8a6' : isBull ? '#10b981' : '#f43f5e',
                 shape: isSqueeze ? 'circle' : isBull ? 'arrowUp' : 'arrowDown',
-                text: `${sig} %${pct}`,
+                text: plainLabel,
               };
             });
           primary.setMarkers(sanitizeMarkers(icMarkers));
+        } else {
+          hist?.setData([]);
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4678,11 +5512,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 position: isLong ? 'belowBar' : 'aboveBar',
                 color: isLong ? '#10b981' : '#f43f5e',
                 shape: isLong ? 'arrowUp' : 'arrowDown',
-                text: `${isLong ? 'AL' : 'SAT'} %${Math.round(p.pNetWin * 100)}`,
+                text: isLong ? 'Yükseliş' : 'Düşüş',
               });
             }
           });
           primary.setMarkers(sanitizeMarkers(pcMarkers));
+        } else {
+          (aux1 as ISeriesApi<'Line'>)?.setData(wsLine);
+          (primary as ISeriesApi<'Line'>).setData(wsLine);
+          primary.setMarkers([]);
         }
         return;
       }
@@ -4727,40 +5565,63 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
 
     const totalBars = safeCandles.length;
-    const nextViewportKey = `${symbol}:${timeframe}`;
+    const nextViewportKey = `${symbol}:${timeframe}:${barStepSec}`;
     const prevMeta = prevCandlesMetaRef.current;
-    const viewportChanged = viewportKeyRef.current !== nextViewportKey || !initialRangeAppliedRef.current;
-    const indicatorChanged = prevIndicatorSigRef.current !== indicatorSig;
     const prependedHistory =
-      !viewportChanged &&
       prevMeta !== null &&
       prevMeta.viewportKey === nextViewportKey &&
       safeCandles[0]?.time < prevMeta.firstTime;
+    const datasetReset =
+      prevMeta !== null &&
+      !prependedHistory &&
+      (prevMeta.viewportKey !== nextViewportKey ||
+        Math.abs((safeCandles[0]?.time ?? 0) - prevMeta.firstTime) > Math.max(barStepSec, expectedStepSec) * 4);
+    const viewportChanged =
+      viewportKeyRef.current !== nextViewportKey || datasetReset || !initialRangeAppliedRef.current;
+    const indicatorChanged = prevIndicatorSigRef.current !== indicatorSig;
 
     const applyRangeToAllCharts = (targetRange: LogicalRange | null, useFitContent: boolean) => {
       syncLockRef.current = true;
       lastRangeProgrammaticAtRef.current = Date.now();
+      const bounded = targetRange ? clampRangeBounds(targetRange, totalBars) : null;
+      if (bounded && !useFitContent) {
+        canonicalLogicalRangeRef.current = bounded;
+      }
+      markProgrammaticSync(mainChart, 500);
+      markProgrammaticSync(sub1Chart, 500);
+      markProgrammaticSync(sub2Chart, 500);
       try {
-        if (useFitContent || !targetRange) {
+        if (useFitContent || !bounded) {
           mainChart.timeScale().fitContent();
           sub1Chart?.timeScale().fitContent();
           sub2Chart?.timeScale().fitContent();
         } else {
-          mainChart.timeScale().setVisibleLogicalRange(targetRange);
-          sub1Chart?.timeScale().setVisibleLogicalRange(targetRange);
-          sub2Chart?.timeScale().setVisibleLogicalRange(targetRange);
+          mainChart.timeScale().setVisibleLogicalRange(bounded);
+          sub1Chart?.timeScale().setVisibleLogicalRange(bounded);
+          sub2Chart?.timeScale().setVisibleLogicalRange(bounded);
         }
+        if (sub1Chart && sub1ChartRef.current === sub1Chart) sub1ReadyRef.current = true;
+        if (sub2Chart && sub2ChartRef.current === sub2Chart) sub2ReadyRef.current = true;
       } catch {
         // Ignore transient range errors during rapid mount/unmount
       } finally {
         syncLockRef.current = false;
       }
       requestAnimationFrame(() => {
+        if (mainChartRef.current !== mainChart) return;
         lastRangeProgrammaticAtRef.current = Date.now();
+        syncPriceScaleWidths();
+        const resolved = useFitContent
+          ? mainChart.timeScale().getVisibleLogicalRange()
+          : (bounded ?? canonicalLogicalRangeRef.current);
+        if (resolved) {
+          canonicalLogicalRangeRef.current = resolved;
+        }
         if (sub1Chart && sub1ChartRef.current === sub1Chart) {
-          if (targetRange && !useFitContent) {
+          if (resolved) {
+            markProgrammaticSync(sub1Chart, 450);
             try {
-              sub1Chart.timeScale().setVisibleLogicalRange(targetRange);
+              sub1Chart.timeScale().setVisibleLogicalRange(resolved);
             } catch {
               // ignore
             }
@@ -4768,9 +5629,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           sub1ReadyRef.current = true;
         }
         if (sub2Chart && sub2ChartRef.current === sub2Chart) {
-          if (targetRange && !useFitContent) {
+          if (resolved) {
+            markProgrammaticSync(sub2Chart, 450);
             try {
-              sub2Chart.timeScale().setVisibleLogicalRange(targetRange);
+              sub2Chart.timeScale().setVisibleLogicalRange(resolved);
             } catch {
               // ignore
             }
@@ -4792,12 +5654,36 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       } catch {
         // ignore
       }
-      if (totalBars > 120) {
-        const range = { from: totalBars - 120, to: totalBars + 6 } as unknown as LogicalRange;
-        applyRangeToAllCharts(range, false);
-      } else {
-        applyRangeToAllCharts(null, true);
-      }
+      const visibleBars = Math.min(110, Math.max(45, totalBars));
+      const liveAnchorRange =
+        totalBars > visibleBars
+          ? ({ from: totalBars - visibleBars, to: totalBars + 6 } as unknown as LogicalRange)
+          : ({ from: -2, to: totalBars + 6 } as unknown as LogicalRange);
+      applyRangeToAllCharts(liveAnchorRange, false);
+
+      if (viewportSettleTimerRef.current) clearTimeout(viewportSettleTimerRef.current);
+      viewportSettleTimerRef.current = setTimeout(() => {
+        if (mainChartRef.current !== mainChart || userScrolledHistoryRef.current) return;
+        try {
+          const curRange = mainChart.timeScale().getVisibleLogicalRange();
+          if (!curRange || curRange.to < totalBars - 1) {
+            lastRangeProgrammaticAtRef.current = Date.now();
+            markProgrammaticSync(mainChart, 450);
+            markProgrammaticSync(sub1ChartRef.current, 450);
+            markProgrammaticSync(sub2ChartRef.current, 450);
+            mainChart.timeScale().setVisibleLogicalRange(liveAnchorRange);
+            if (sub1ChartRef.current && sub1ReadyRef.current) {
+              sub1ChartRef.current.timeScale().setVisibleLogicalRange(liveAnchorRange);
+            }
+            if (sub2ChartRef.current && sub2ReadyRef.current) {
+              sub2ChartRef.current.timeScale().setVisibleLogicalRange(liveAnchorRange);
+            }
+            setIsScrolledBack(false);
+          }
+        } catch {
+          // ignore settle re-anchor error
+        }
+      }, 75);
     } else if (prependedHistory && prevMeta) {
       const idxOfOldFirst = safeCandles.findIndex((c) => c.time === prevMeta.firstTime);
       const addedBars = idxOfOldFirst > 0 ? idxOfOldFirst : Math.max(0, totalBars - prevMeta.count);
@@ -4810,6 +5696,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         applyRangeToAllCharts(shiftedRange, false);
       }
     } else if (indicatorChanged) {
+      if (!manualYZoomRef.current) {
+        try {
+          mainChart.priceScale('right').applyOptions({ autoScale: true });
+        } catch {
+          // ignore
+        }
+      }
       const curRange = mainChart.timeScale().getVisibleLogicalRange();
       if (!userScrolledHistoryRef.current) {
         const curSpan = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 120;
@@ -4825,20 +5718,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     } else {
       const curRange = mainChart.timeScale().getVisibleLogicalRange();
       if (curRange && ((sub1Chart && !sub1ReadyRef.current) || (sub2Chart && !sub2ReadyRef.current))) {
-        syncLockRef.current = true;
-        lastRangeProgrammaticAtRef.current = Date.now();
-        try {
-          if (sub1Chart && !sub1ReadyRef.current) sub1Chart.timeScale().setVisibleLogicalRange(curRange);
-          if (sub2Chart && !sub2ReadyRef.current) sub2Chart.timeScale().setVisibleLogicalRange(curRange);
-        } catch {
-          // ignore
-        } finally {
-          syncLockRef.current = false;
-        }
-        requestAnimationFrame(() => {
-          if (sub1Chart && sub1ChartRef.current === sub1Chart) sub1ReadyRef.current = true;
-          if (sub2Chart && sub2ChartRef.current === sub2Chart) sub2ReadyRef.current = true;
-        });
+        applyRangeToAllCharts(curRange, false);
+      } else {
+        requestAnimationFrame(syncPriceScaleWidths);
       }
     }
 
@@ -4859,6 +5741,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       lastVolumeDataKeyRef.current = '';
       lastRenderedCandleTimeRef.current = -Infinity;
       lastRenderedFirstTimeRef.current = -Infinity;
+      try {
+        mainSeries.candle.setMarkers([]);
+        mainSeries.candle.setData(
+          safeCandles.map((c) => ({
+            time: c.time as Time,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+          }))
+        );
+      } catch {
+        // ignore secondary recovery error
+      }
       console.warn('[ChartWorkspace] chart sync recovery:', err);
     }
   }, [symbol, timeframe, safeCandles, computedOverlays, overlays, assessment, subPanel1, subPanel2, theme, priceAlerts, isCleanChart]);
@@ -4953,210 +5849,17 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const describeSubPanel = (panel: SubPanelType | null): { label: string; summary: string } => {
     if (!panel) return { label: '', summary: '' };
     const optLabel = SUB_PANEL_OPTIONS.find((o) => o.key === panel)?.label ?? panel;
-    if (!computedOverlays) return { label: optLabel, summary: '' };
-
-    switch (panel) {
-      case 'STC':
-        return {
-          label: optLabel,
-          summary: `${computedOverlays.stcSummary.zone} · STC ${computedOverlays.stcSummary.currentStc}`,
-        };
-      case 'QQE_MOD':
-        return {
-          label: optLabel,
-          summary: `${computedOverlays.qqeMod.zone} · QQE ${computedOverlays.qqeMod.currentQqeLine}`,
-        };
-      case 'COMPOSITE_REVERSAL':
-        return {
-          label: optLabel,
-          summary: `${computedOverlays.compositeReversal.zone} · Bileşik ${computedOverlays.compositeReversal.currentComposite}`,
-        };
-      case 'TDI_PRO':
-        return {
-          label: optLabel,
-          summary: assessment?.tdiPro
-            ? `PL ${assessment.tdiPro.currentPl.toFixed(1)} · TSL ${assessment.tdiPro.currentTsl.toFixed(1)} · ${assessment.tdiPro.stateLabel}`
-            : '',
-        };
-      case 'EARLY_PULSE':
-        return {
-          label: optLabel,
-          summary: assessment?.earlyPulse
-            ? `${assessment.earlyPulse.phase} · Skor ${assessment.earlyPulse.currentValue}`
-            : '',
-        };
-      case 'SMART_FLOW':
-        return {
-          label: optLabel,
-          summary: `${computedOverlays.smartFlow.phase} · CMF ${computedOverlays.smartFlow.currentCmf}`,
-        };
-      case 'QUANTUM_TREND':
-        return {
-          label: optLabel,
-          summary: `WT1 ${computedOverlays.quantumTrend.currentWt1} · ${computedOverlays.quantumTrend.phase}`,
-        };
-      case 'MARKET_REGIME': {
-        const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-        const chopText = lastMr
-          ? lastMr.chop > 61.8
-            ? 'Yatay'
-            : lastMr.chop <= 38.2 && lastMr.adx >= 25
-            ? 'Güçlü Trend'
-            : lastMr.chop <= 50 && lastMr.adx >= 25
-            ? 'Trend'
-            : lastMr.adx >= 25
-            ? 'Yorulan Trend'
-            : 'Karışık'
-          : '';
-        return {
-          label: optLabel,
-          summary: lastMr
-            ? `ADX ${lastMr.adx.toFixed(1)} · ${lastMr.diMinus > lastMr.diPlus + 2 ? 'DI- > DI+ (SAT)' : lastMr.diPlus > lastMr.diMinus + 2 ? 'DI+ > DI- (AL)' : 'DI Dengeli'} · CHOP ${lastMr.chop.toFixed(1)} (${chopText})`
-            : '',
-        };
-      }
-      case 'NQ_REVERSAL_MATRIX': {
-        const rm = computedOverlays.nqSuite.reversalMatrix;
-        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-        const biasHint =
-          rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
-            ? 'DİP BÖLGESİ (AL FIRSATI)'
-            : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
-            ? 'TEPE BÖLGESİ (SAT RİSKİ)'
-            : adxBear
-            ? 'SATIŞ BASKISI (SAT)'
-            : adxBull
-            ? 'YÜKSELİŞ TRENDİ (AL)'
-            : 'NÖTR';
-        return {
-          label: optLabel,
-          summary: `${biasHint} · Dip ${rm.currentBottomScore} · Tepe ${rm.currentTopScore}`,
-        };
-      }
-      case 'NQ_FLOW_PULSE': {
-        const fp = computedOverlays.nqSuite.flowPulse;
-        const fs = fp.currentFlowScore ?? 0;
-        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-        const validSig =
-          fp.lastFlowSignal &&
-          fp.lastFlowSignal.barsAgo <= 3 &&
-          !(fp.lastFlowSignal.type.includes('AL') && adxBear) &&
-          !(fp.lastFlowSignal.type.includes('SAT') && adxBull);
-        const flowHint = validSig
-          ? fp.lastFlowSignal!.type
-          : fs >= 25
-          ? 'ALICI BASKIN (AL)'
-          : fs <= -25
-          ? 'SATICI BASKIN (SAT)'
-          : 'DENGELİ';
-        return {
-          label: optLabel,
-          summary: `${flowHint} · Akış ${fs >= 0 ? '+' : ''}${fs} · RVOL ${fp.currentRvol.toFixed(2)}×`,
-        };
-      }
-      case 'NQ_MOMENTUM_VECTOR': {
-        const mv = computedOverlays.nqSuite.momentumVector;
-        const mPct = mv.currentM * 100;
-        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-        const dipReady = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
-        const topReady = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
-        const mvHint = dipReady
-          ? 'DİP DÖNÜŞÜ (AL)'
-          : topReady
-          ? 'TEPE DÖNÜŞÜ (SAT)'
-          : mPct > 12 && (!adxBear || mv.currentVelocity > 0.05)
-          ? 'YUKARI MOMENTUM (AL)'
-          : mPct < -12
-          ? 'AŞAĞI MOMENTUM (SAT)'
-          : 'NÖTR';
-        return {
-          label: optLabel,
-          summary: `${mvHint} · Güç ${mPct >= 0 ? '+' : ''}${mPct.toFixed(0)}`,
-        };
-      }
-      case 'NQ_DIVERGENCE_GRAPH': {
-        const ev = computedOverlays.nqSuite.divergenceGraph.lastEvent;
-        return {
-          label: optLabel,
-          summary: ev
-            ? `${ev.kind.includes('BULL') ? 'DİP UYUMSUZLUĞU (AL)' : 'TEPE UYUMSUZLUĞU (SAT)'} · ${ev.lagBars}m`
-            : 'Uyumsuzluk Bekleniyor',
-        };
-      }
-      case 'NQ_PRESSURE_RADAR':
-        return {
-          label: optLabel,
-          summary: `${computedOverlays.nqSuite.pressureRadar.oiPriceRegime} · Tamlık %${computedOverlays.nqSuite.pressureRadar.completenessPct}`,
-        };
-      case 'NQ_IMPULSE_COMPRESSION': {
-        const ic = computedOverlays.nqSuite.impulseCompression;
-        const score = Math.round(ic.currentComposite * 100);
-        const lastIc = ic.series[ic.series.length - 1];
-        const acc = lastIc?.acc ?? 0;
-        const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-        const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-        const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-        const dipReady = score <= -65 && acc > 0.3 && !adxBear;
-        const topReady = score >= 65 && acc < -0.3 && !adxBull;
-        const icHint =
-          ic.currentPhase === 'SIKIŞMA'
-            ? 'SIKIŞMA (KIRILIM BEKLE)'
-            : topReady
-            ? 'TEPE İVMESİ (SAT)'
-            : dipReady
-            ? 'DİP İVMESİ (AL)'
-            : score >= 25
-            ? 'YUKARI PATLAMA (AL)'
-            : score <= -25
-            ? 'AŞAĞI KIRILIM (SAT)'
-            : 'NÖTR';
-        return {
-          label: optLabel,
-          summary: `${icHint} · ${score >= 0 ? '+' : ''}${score}`,
-        };
-      }
-      case 'NQ_PROBABILITY_COMPASS':
-        return {
-          label: optLabel,
-          summary:
-            computedOverlays.nqSuite.probabilityCompass.isInsufficientSample ||
-            computedOverlays.nqSuite.probabilityCompass.currentPNetWin === null
-              ? computedOverlays.nqSuite.probabilityCompass.statusLabel
-              : `${(computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL' : 'SAT')} %${Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)} (N=${computedOverlays.nqSuite.probabilityCompass.similarSamples})`,
-        };
-      case 'NEXUS_POWER':
-      case 'BUB3':
-        return {
-          label: optLabel,
-          summary: assessment
-            ? `${assessment.bub3.stateLabel} ${assessment.bub3.currentValue}`
-            : '',
-        };
-      case 'RSI':
-      case 'STOCHRSI':
-      case 'MACD':
-      case 'OBV_CVD':
-      case 'WAVETREND':
-      case 'SQUEEZE':
-      case 'VOLUME': {
-        const res = computedOverlays.classicCombo?.[panel];
-        if (res) {
-          return {
-            label: optLabel,
-            summary: `${res.latestAction} %${res.latestStrengthPct} · ${res.latestDetail}`,
-          };
-        }
-        return { label: optLabel, summary: '' };
-      }
-      default:
-        return { label: optLabel, summary: '' };
-    }
+    const liveVerdict = resolveSubPanelLiveVerdict(
+      panel,
+      computedOverlays?.classicCombo ?? null,
+      computedOverlays,
+      assessment
+    );
+    if (!liveVerdict) return { label: optLabel, summary: '' };
+    return {
+      label: optLabel,
+      summary: `${liveVerdict.verdict} · ${liveVerdict.detail}`,
+    };
   };
 
   const sub1Verdict = resolveSubPanelLiveVerdict(
@@ -5184,20 +5887,19 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300';
     return (
       <span
-        className={`inline-flex items-center gap-1 font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded border tabular-nums shrink-0 ${toneCls}`}
+        className={`inline-flex items-center gap-1 font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded border shrink-0 ${toneCls}`}
         title={v.detail}
       >
         <span>{v.verdict}</span>
-        <span className="opacity-90">%{v.strengthPct}</span>
       </span>
     );
   };
 
   const enrichWithVerdict = (meta: { label: string; summary: string }, v: SubPanelLiveVerdict | null) => {
-    if (!v || meta.summary.includes(`%${v.strengthPct}`) || meta.summary.startsWith(v.verdict)) return meta;
+    if (!v || meta.summary.startsWith(v.verdict)) return meta;
     return {
       label: meta.label,
-      summary: meta.summary ? `${v.verdict} %${v.strengthPct} · ${meta.summary}` : `${v.verdict} %${v.strengthPct}`,
+      summary: meta.summary ? `${v.verdict} · ${meta.summary}` : v.verdict,
     };
   };
 
@@ -5250,7 +5952,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
     const touch = e.touches[0];
     const hostRect = mainContainerRef.current?.getBoundingClientRect();
-    if (hostRect && touch.clientX >= hostRect.right - 72) return;
+    const rightAxisGuard = Math.max(76, unifiedRightAxisWidthRef.current) + 8;
+    if (hostRect && touch.clientX >= hostRect.right - rightAxisGuard) return;
     touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     longPressTimerRef.current = setTimeout(() => {
@@ -6068,12 +6771,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             const isP2 = subPanel2 === opt.key;
             const isSelectedForTarget =
               (indicatorSlotTarget === 1 && isP1) || (indicatorSlotTarget === 2 && isP2);
-            const accTone =
-              opt.accuracyPct >= 75
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : opt.accuracyPct >= 62
-                ? 'text-sky-600 dark:text-sky-400'
-                : 'text-amber-600 dark:text-amber-400';
 
             return (
               <button
@@ -6090,9 +6787,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               >
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-center gap-1.5 text-xs sm:text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 leading-tight">
-                    <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
-                      #{opt.rank}
-                    </span>
                     <span className="truncate">{opt.label}</span>
                   </div>
                   {(isP1 || isP2) && (
@@ -6101,9 +6795,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                     </div>
                   )}
                 </div>
-                <span className={`font-mono text-[11px] font-extrabold tabular-nums shrink-0 ${accTone}`}>
-                  %{opt.accuracyPct}
-                </span>
+                {opt.rank <= 3 && (
+                  <span className="font-mono text-[10px] font-bold text-teal-600 dark:text-teal-400 shrink-0">
+                    ★ Önerilen
+                  </span>
+                )}
               </button>
             );
           })}
@@ -6182,6 +6878,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   return (
     <section
       ref={workspaceRef}
+      onMouseEnter={() => {
+        chartAreaHoveredRef.current = true;
+      }}
+      onMouseLeave={() => {
+        chartAreaHoveredRef.current = false;
+      }}
       className={
         captureMode
           ? 'fixed inset-0 z-[100] w-full max-w-[100vw] overflow-x-hidden overflow-y-auto overscroll-contain scroll-y-smooth bg-slate-50 dark:bg-[#090d16] px-2 sm:px-4 py-1.5 sm:py-2 space-y-1.5 pt-safe pb-safe px-safe'
@@ -6924,6 +7626,19 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                     </span>
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={handleToggleAutoOptimize}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10.5px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                    autoOptimizeByTf
+                      ? 'border-teal-500/55 bg-teal-500/15 text-teal-600 dark:text-teal-300'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:border-teal-500'
+                  }`}
+                  title="Zaman dilimi değiştikçe en yüksek verimlilikteki alt panelleri, indikatörleri ve formasyonu otomatik seç"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Oto En İyi</span>
+                </button>
               </>
             )}
             <button
@@ -7034,9 +7749,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               title="LuxAlgo Nadaraya-Watson Kanalı + UT Bot Alerts Birleşimi ve Çoklu İndikatör Teyidi"
             >
               <span>UT + Nadaraya</span>
-              <span className="font-mono text-[9px] opacity-85">
-                %{tfRankings.overlayMap.utNadaraya?.accuracyPct ?? 88}
-              </span>
             </button>
             {loadingHistory && <span className="text-sky-500">Geçmiş...</span>}
             <button
@@ -7081,17 +7793,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         <div className="flex-1 min-w-0 flex flex-col">
         <div
           ref={mainChartWrapperRef}
+          tabIndex={0}
           onContextMenu={handleChartContextMenu}
           onTouchStartCapture={handleChartTouchStartCapture}
           onTouchMoveCapture={handleChartTouchMoveCapture}
           onTouchEndCapture={cancelLongPressTimer}
           onTouchCancelCapture={cancelLongPressTimer}
-          className="relative w-full overflow-hidden rounded-b-none sm:rounded-b-xl"
+          className="relative w-full overflow-hidden rounded-b-none sm:rounded-b-xl outline-none"
         >
           <div ref={mainContainerRef} className="w-full touch-none" />
-          {/* Right Price-Axis Interactive Zoom Hint & One-Tap Oto / Live-Edge Reset */}
+          {/* Right Price-Axis Interactive Controls: Alerts / Oto / Son Mum / Fullscreen */}
           {!captureMode && (
-          <div className="pointer-events-none absolute top-2 right-[70px] z-20 flex items-center gap-1.5">
+          <div className="pointer-events-none absolute top-2 right-[82px] z-20 flex items-center gap-1.5">
             {symbolActiveAlerts.length > 0 && (
               <span
                 className="pointer-events-auto inline-flex items-center gap-1 px-2 h-7 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-300 font-mono text-[10px] font-bold shadow-sm"
@@ -7104,32 +7817,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             {isScrolledBack && (
               <button
                 type="button"
-                onClick={() => {
-                  const totalBars = safeCandles.length;
-                  if (totalBars === 0 || !mainChartRef.current) return;
-                  const curRange = mainChartRef.current.timeScale().getVisibleLogicalRange();
-                  const span = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 120;
-                  const targetRange = { from: Math.max(0, totalBars - span), to: totalBars + 6 } as unknown as LogicalRange;
-                  syncLockRef.current = true;
-                  lastRangeProgrammaticAtRef.current = Date.now();
-                  try {
-                    if (totalBars > span) {
-                      mainChartRef.current.timeScale().setVisibleLogicalRange(targetRange);
-                      sub1ChartRef.current?.timeScale().setVisibleLogicalRange(targetRange);
-                      sub2ChartRef.current?.timeScale().setVisibleLogicalRange(targetRange);
-                    } else {
-                      mainChartRef.current.timeScale().fitContent();
-                      sub1ChartRef.current?.timeScale().fitContent();
-                      sub2ChartRef.current?.timeScale().fitContent();
-                    }
-                  } finally {
-                    syncLockRef.current = false;
-                  }
-                  userScrolledHistoryRef.current = false;
-                  setIsScrolledBack(false);
-                }}
+                onClick={jumpToLatestCandle}
                 className="pointer-events-auto px-2 h-7 rounded-md bg-emerald-600/90 hover:bg-emerald-500 text-white font-mono text-[10px] font-bold shadow-sm cursor-pointer"
-                title="En güncel son muma git"
+                title="En güncel son muma git (End)"
               >
                 Son Mum →
               </button>
@@ -7143,7 +7833,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   setIsYZoomed(false);
                 }}
                 className="pointer-events-auto px-2 h-7 rounded-md bg-sky-600/90 hover:bg-sky-500 text-white font-mono text-[10px] font-bold shadow-sm cursor-pointer"
-                title="Dikey mum ölçeğini otomatiğe sıfırla"
+                title="Dikey mum ölçeğini otomatiğe sıfırla (Alt+R)"
               >
                 Oto
               </button>
@@ -7153,18 +7843,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               onClick={toggleFullscreen}
               aria-label={isFullscreenLayout ? 'Tam ekrandan çık' : 'Tam ekran grafik'}
               title={isFullscreenLayout ? 'Tam Ekrandan Çık' : 'Tam Ekran Grafik'}
-              className="pointer-events-auto w-7 h-7 flex items-center justify-center rounded-md bg-white/80 dark:bg-[#0f1626]/80 backdrop-blur-sm border border-slate-300/70 dark:border-slate-700/70 text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 shadow-sm transition-colors cursor-pointer"
+              className="pointer-events-auto w-8 h-8 sm:w-7 sm:h-7 flex items-center justify-center rounded-md bg-white/85 dark:bg-[#0f1626]/85 backdrop-blur-sm border border-slate-300/70 dark:border-slate-700/70 text-slate-600 dark:text-slate-300 hover:border-sky-500 hover:text-sky-500 shadow-sm transition-colors cursor-pointer"
             >
               {isFullscreenLayout ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
-          </div>
-          )}
-          {!captureMode && (
-          <div
-            className="pointer-events-none hidden sm:block absolute bottom-7 right-[72px] z-20 px-1 rounded bg-slate-900/45 dark:bg-slate-950/60 text-[9px] font-mono text-white/85 select-none"
-            title="Sağ fiyat eksenini yukarı/aşağı sürükleyerek mumları büyütüp küçültün · Sağ tıkla alarm kur"
-          >
-            ↕ Ölçek
           </div>
           )}
 
@@ -7427,10 +8109,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           const latestSig = combo.latestSignal;
           const alignedList = latestSig?.alignedIndicators ?? combo.alignedIndicators ?? [];
           return (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0d1424] px-3 py-1.5 text-[11px] font-mono tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0d1424] px-3 py-1.5 text-[11px] font-mono">
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <span className="font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap">
-                  UT + Nadaraya ({timeframe} %{tfRankings.overlayMap.utNadaraya?.accuracyPct ?? 88})
+                  UT + Nadaraya
                 </span>
                 <span className="text-slate-400">·</span>
                 <span
@@ -7442,7 +8124,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                       : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
-                  {combo.currentDirection} %{combo.strength}
+                  {combo.currentDirection === 'AL'
+                    ? 'Yükseliş (Al)'
+                    : combo.currentDirection === 'SAT'
+                    ? 'Düşüş (Sat)'
+                    : 'Nötr · Bekle'}
                 </span>
                 <span className="text-slate-400">·</span>
                 <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap">{combo.currentZone}</span>
@@ -7644,7 +8330,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               >
                 {sortedSubPanelOptions.map((opt) => (
                   <option key={opt.key} value={opt.key} className="bg-white dark:bg-[#0f1626]">
-                    %{opt.accuracyPct} · {opt.label}{opt.rank <= 3 ? ' ★' : ''}
+                    {opt.label}{opt.rank <= 3 ? ' ★' : ''}
                   </option>
                 ))}
               </select>
@@ -7654,7 +8340,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             <div className="flex items-center gap-2.5 shrink-0">
               {computedOverlays?.subPanelConfluence && (
                 <span
-                  className={`hidden md:inline-flex items-center gap-1 font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border tabular-nums ${
+                  className={`hidden md:inline-flex items-center gap-1 font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${
                     computedOverlays.subPanelConfluence.direction === 'AL'
                       ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                       : computedOverlays.subPanelConfluence.direction === 'SAT'
@@ -7664,44 +8350,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   title={computedOverlays.subPanelConfluence.summary}
                 >
                   <span>{computedOverlays.subPanelConfluence.consensus}</span>
-                  <span>
-                    · {computedOverlays.subPanelConfluence.alignedCount}/{computedOverlays.subPanelConfluence.totalCount}
-                  </span>
                   {!computedOverlays.subPanelConfluence.macroAligned && (
                     <span className="text-amber-500">· Makro Karşı</span>
-                  )}
-                </span>
-              )}
-              {subPanel1 === 'TDI_PRO' && assessment?.tdiPro && (
-                <span className="hidden sm:inline font-mono text-slate-500 dark:text-slate-400">
-                  {assessment.tdiPro.recentDivergence ? (
-                    <>
-                      Son Div:{' '}
-                      <strong
-                        className={
-                          assessment.tdiPro.recentDivergence.type.includes('BULL')
-                            ? 'text-emerald-500'
-                            : 'text-rose-500'
-                        }
-                      >
-                        {assessment.tdiPro.recentDivergence.type}
-                      </strong>{' '}
-                      ({assessment.tdiPro.recentDivergence.barsAgo}m)
-                    </>
-                  ) : assessment.tdiPro.lastSignal ? (
-                    <>
-                      Son:{' '}
-                      <strong
-                        className={
-                          assessment.tdiPro.lastSignal.type === 'DİP' ? 'text-sky-500' : 'text-amber-500'
-                        }
-                      >
-                        {assessment.tdiPro.lastSignal.type}
-                      </strong>{' '}
-                      ({assessment.tdiPro.lastSignal.barsAgo}m)
-                    </>
-                  ) : (
-                    'VB (1.618σ)'
                   )}
                 </span>
               )}
@@ -7743,548 +8393,65 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Timeframe-ranked top 4 panel quick selector with live accuracy % */}
+          {/* Timeframe-ranked top 4 panel quick selector */}
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             <span className="text-[9.5px] font-mono font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap shrink-0">
               {timeframe} En İyi:
             </span>
             {sortedSubPanelOptions.slice(0, 4).map((opt) => {
               const shortName = opt.label.split('·')[0].split('(')[0].trim();
-              const isAct = subPanel1 === opt.key;
+              const isP1 = subPanel1 === opt.key;
+              const isP2 = subPanel2 === opt.key;
               return (
                 <button
                   key={opt.key}
                   type="button"
                   onClick={() => onChangeSubPanel1(opt.key)}
                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[9.5px] font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                    isAct
+                    isP1
                       ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                      : isP2
+                      ? 'border-teal-500/60 bg-teal-500/12 text-teal-600 dark:text-teal-300'
                       : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-[#0b101b] text-slate-600 dark:text-slate-300 hover:border-sky-500/50'
                   }`}
-                  title={`${opt.label} · ${timeframe} doğruluk oranı: %${opt.accuracyPct}`}
+                  title={`${opt.label} · ${timeframe} Verimlilik %${opt.accuracyPct}`}
                 >
                   <span>{shortName}</span>
-                  <span className={opt.accuracyPct >= 75 ? 'text-emerald-500 font-bold' : 'text-sky-500 font-bold'}>
-                    %{opt.accuracyPct}
-                  </span>
+                  <span className="text-[9px] opacity-80">%{opt.accuracyPct}</span>
                 </button>
               );
             })}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5 font-mono text-[10.5px]">
-            {subPanel1 === 'STC' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.stcSummary.zone.includes('DİP') ||
-                      computedOverlays.stcSummary.zone.includes('YÜKSELİŞ')
-                        ? 'text-emerald-500'
-                        : computedOverlays.stcSummary.zone.includes('ALIM') ||
-                          computedOverlays.stcSummary.zone.includes('DÜŞÜŞ')
-                        ? 'text-rose-500'
-                        : 'text-slate-400'
-                    }
-                  >
-                    {computedOverlays.stcSummary.zone}
-                  </span>
-                  {' · '}
-                  <span className="text-teal-500">STC {computedOverlays.stcSummary.currentStc}</span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.stcSummary.lastSignal
-                    ? `Son: ${computedOverlays.stcSummary.lastSignal.type} %${computedOverlays.stcSummary.lastSignal.strength} (${computedOverlays.stcSummary.lastSignal.barsAgo}m)`
-                    : 'MACD(23,50) · Döngü(10)'}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'QQE_MOD' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.qqeMod.zone.includes('YUKARI')
-                        ? 'text-emerald-500'
-                        : computedOverlays.qqeMod.zone.includes('AŞAĞI')
-                        ? 'text-rose-500'
-                        : 'text-slate-400'
-                    }
-                  >
-                    {computedOverlays.qqeMod.zone}
-                  </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    QQE {computedOverlays.qqeMod.currentQqeLine >= 0 ? '+' : ''}
-                    {computedOverlays.qqeMod.currentQqeLine}
-                  </span>
-                  {' · '}
-                  <span className="text-amber-500">
-                    Hist {computedOverlays.qqeMod.currentHist >= 0 ? '+' : ''}
-                    {computedOverlays.qqeMod.currentHist}
-                  </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.qqeMod.lastSignal
-                    ? `Son: ${computedOverlays.qqeMod.lastSignal.type} %${computedOverlays.qqeMod.lastSignal.strength} (${computedOverlays.qqeMod.lastSignal.barsAgo}m)`
-                    : 'RSI(6,5)·ATR·BB(50)'}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'COMPOSITE_REVERSAL' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.compositeReversal.zone.includes('DİP') ||
-                      computedOverlays.compositeReversal.zone.includes('POZİTİF')
-                        ? 'text-emerald-500'
-                        : computedOverlays.compositeReversal.zone.includes('TEPE') ||
-                          computedOverlays.compositeReversal.zone.includes('NEGATİF')
-                        ? 'text-rose-500'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }
-                  >
-                    {computedOverlays.compositeReversal.zone}
-                  </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    Bileşik {computedOverlays.compositeReversal.currentComposite >= 0 ? '+' : ''}
-                    {computedOverlays.compositeReversal.currentComposite}
-                  </span>
-                  {' · '}
-                  <span className="text-amber-500">
-                    Sinyal {computedOverlays.compositeReversal.currentSignalLine >= 0 ? '+' : ''}
-                    {computedOverlays.compositeReversal.currentSignalLine}
-                  </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.compositeReversal.lastSignal
-                    ? `Son: ${computedOverlays.compositeReversal.lastSignal.type} %${computedOverlays.compositeReversal.lastSignal.strength} (${computedOverlays.compositeReversal.lastSignal.barsAgo}m)`
-                    : 'RSI·MACD·WT·OBV Birleşik'}
-                </span>
-              </>
-            )}
-            {(subPanel1 === 'NEXUS_POWER' || subPanel1 === 'BUB3') && assessment && (
-              <span
-                className={`font-bold ${
-                  assessment.bub3.stateLabel === 'AŞIRI ALIM'
-                    ? 'text-rose-500'
-                    : assessment.bub3.stateLabel === 'AŞIRI SATIM'
-                    ? 'text-emerald-500'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                {assessment.bub3.stateLabel} {assessment.bub3.currentValue}
-                {subPanel1 === 'NEXUS_POWER' &&
-                  ` · CVD ${assessment.keyMetrics.cvdDelta >= 0 ? '+' : ''}${assessment.keyMetrics.cvdDelta}`}
-              </span>
-            )}
-            {subPanel1 === 'TDI_PRO' && assessment?.tdiPro && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">PL {assessment.tdiPro.currentPl.toFixed(1)}</span>
-                  {' · '}
-                  <span className="text-rose-500">TSL {assessment.tdiPro.currentTsl.toFixed(1)}</span>
-                  {' · '}
-                  <span className="text-amber-500">MBL {assessment.tdiPro.currentMbl.toFixed(1)}</span>
-                  {typeof assessment.tdiPro.currentVbWidth === 'number' && (
-                    <>
-                      {' · '}
-                      <span
-                        className={
-                          assessment.tdiPro.vbVolatilityQuality === 'DÜŞÜK'
-                            ? 'text-slate-400'
-                            : 'text-sky-500'
-                        }
-                      >
-                        VB {assessment.tdiPro.currentVbWidth.toFixed(1)}
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span className="text-cyan-500 font-bold">
-                  {assessment.tdiPro.stateLabel}
-                  {assessment.tdiPro.recentDivergence
-                    ? ` · ${assessment.tdiPro.recentDivergence.type} (${assessment.tdiPro.recentDivergence.barsAgo}m)`
-                    : ''}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'EARLY_PULSE' && assessment?.earlyPulse && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      assessment.earlyPulse.phase.includes('YÜKSELİŞ') || assessment.earlyPulse.phase.includes('DİP')
-                        ? 'text-emerald-500'
-                        : assessment.earlyPulse.phase.includes('DÜŞÜŞ') || assessment.earlyPulse.phase.includes('TEPE')
-                        ? 'text-rose-500'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }
-                  >
-                    {assessment.earlyPulse.phase}
-                  </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    Skor {assessment.earlyPulse.currentValue >= 0 ? '+' : ''}
-                    {assessment.earlyPulse.currentValue}
-                  </span>
-                  {' · '}
-                  <span className="text-amber-500">
-                    İvme {assessment.earlyPulse.leadImpulse >= 0 ? '+' : ''}
-                    {assessment.earlyPulse.leadImpulse}
-                  </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400 truncate max-w-full">
-                  {assessment.earlyPulse.lastSignal
-                    ? `Son: ${assessment.earlyPulse.lastSignal.type} %${assessment.earlyPulse.lastSignal.strength} (${assessment.earlyPulse.lastSignal.barsAgo}m)`
-                    : assessment.earlyPulse.forecastText}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'SMART_FLOW' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.smartFlow.phase.includes('BİRİKİM')
-                        ? 'text-emerald-500'
-                        : computedOverlays.smartFlow.phase.includes('DAĞITIM')
-                        ? 'text-rose-500'
-                        : 'text-slate-400'
-                    }
-                  >
-                    {computedOverlays.smartFlow.phase}
-                  </span>
-                  {' · '}
-                  <span className="text-amber-500">CMF {computedOverlays.smartFlow.currentCmf >= 0 ? '+' : ''}{computedOverlays.smartFlow.currentCmf}</span>
-                  {' · '}
-                  <span className="text-purple-400">MFI {computedOverlays.smartFlow.currentMfi}</span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.smartFlow.lastSignal
-                    ? `Son: ${computedOverlays.smartFlow.lastSignal.type} %${computedOverlays.smartFlow.lastSignal.strength} (${computedOverlays.smartFlow.lastSignal.barsAgo}m)`
-                    : `Akış ${computedOverlays.smartFlow.currentFlow}`}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'QUANTUM_TREND' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">WT1 {computedOverlays.quantumTrend.currentWt1}</span>
-                  {' · '}
-                  <span className="text-rose-500">WT2 {computedOverlays.quantumTrend.currentWt2}</span>
-                  {' · '}
-                  <span className={computedOverlays.quantumTrend.squeezeActive ? 'text-amber-500' : 'text-sky-500'}>
-                    {computedOverlays.quantumTrend.phase}
-                  </span>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.quantumTrend.lastSignal
-                    ? `Son: ${computedOverlays.quantumTrend.lastSignal.type} (${computedOverlays.quantumTrend.lastSignal.barsAgo}m)`
-                    : 'Squeeze + WaveTrend + Fisher'}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'MARKET_REGIME' && computedOverlays && computedOverlays.marketRegimeSub.length > 0 && (() => {
-              const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-              const chopLabel =
-                lastMr.chop > 61.8
-                  ? 'Yatay / Sıkışma'
-                  : lastMr.chop <= 38.2 && lastMr.adx >= 25
-                  ? 'Güçlü Trend'
-                  : lastMr.chop <= 50 && lastMr.adx >= 25
-                  ? 'Trend'
-                  : lastMr.adx >= 25
-                  ? 'Yorulan Trend'
-                  : 'Karışık';
-              return (
-                <>
-                  <span className="font-bold text-slate-600 dark:text-slate-300">
-                    <span className="text-sky-500">ADX {lastMr.adx.toFixed(1)}</span>
-                    {' · '}
-                    <span className="text-emerald-500">DI+ {lastMr.diPlus.toFixed(1)}</span>
-                    {' · '}
-                    <span className="text-rose-500">DI- {lastMr.diMinus.toFixed(1)}</span>
-                  </span>
-                  <span className={lastMr.chop > 61.8 ? 'text-amber-500 font-bold' : 'text-slate-500 dark:text-slate-400'}>
-                    CHOP {lastMr.chop.toFixed(1)} ({chopLabel})
-                  </span>
-                </>
-              );
-            })()}
-            {subPanel1 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
-              const rm = computedOverlays.nqSuite.reversalMatrix;
-              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-              const verdict =
-                rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
-                  ? { text: 'DİP BÖLGESİ → AL FIRSATI', cls: 'text-emerald-500' }
-                  : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
-                  ? { text: 'TEPE BÖLGESİ → SAT RİSKİ', cls: 'text-rose-500' }
-                  : adxBear
-                  ? { text: 'SATIŞ BASKISI (SAT)', cls: 'text-rose-500' }
-                  : adxBull
-                  ? { text: 'YÜKSELİŞ TRENDİ (AL)', cls: 'text-emerald-500' }
-                  : { text: 'NÖTR (BEKLE)', cls: 'text-slate-500 dark:text-slate-400' };
-              return (
-                <>
-                  <span className="font-bold text-slate-600 dark:text-slate-300">
-                    <span className={verdict.cls}>{verdict.text}</span>
-                    {' · '}
-                    <span className="text-emerald-500">Dip {rm.currentBottomScore}</span>
-                    {' · '}
-                    <span className="text-rose-500">Tepe {rm.currentTopScore}</span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {rm.lastCandidate
-                      ? `Son: ${rm.lastCandidate.type} (${rm.lastCandidate.score})`
-                      : 'Eşik ≥ 65'}
-                  </span>
-                </>
-              );
-            })()}
-            {subPanel1 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
-              const fp = computedOverlays.nqSuite.flowPulse;
-              const fs = fp.currentFlowScore ?? 0;
-              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-              const validSig =
-                fp.lastFlowSignal &&
-                fp.lastFlowSignal.barsAgo <= 3 &&
-                !(fp.lastFlowSignal.type.includes('AL') && adxBear) &&
-                !(fp.lastFlowSignal.type.includes('SAT') && adxBull);
-              const verdict = validSig
-                ? {
-                    text: `${fp.lastFlowSignal!.type} SİNYALİ`,
-                    cls: fp.lastFlowSignal!.type.includes('AL') ? 'text-emerald-500' : 'text-rose-500',
+          {sub1Verdict && (
+            <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5 text-[11px]">
+              <span className="font-bold text-slate-600 dark:text-slate-300">
+                <span
+                  className={
+                    sub1Verdict.tone === 'BULL'
+                      ? 'text-emerald-500'
+                      : sub1Verdict.tone === 'BEAR'
+                      ? 'text-rose-500'
+                      : sub1Verdict.tone === 'WARN'
+                      ? 'text-amber-500'
+                      : 'text-slate-500 dark:text-slate-400'
                   }
-                : fs >= 22
-                ? { text: 'ALICI BASKIN (AL)', cls: 'text-emerald-500' }
-                : fs <= -22
-                ? { text: 'SATICI BASKIN (SAT)', cls: 'text-rose-500' }
-                : { text: 'DENGELİ AKIŞ', cls: 'text-slate-500 dark:text-slate-400' };
-              return (
-                <>
-                  <span className="font-bold text-slate-600 dark:text-slate-300">
-                    <span className={verdict.cls}>{verdict.text}</span>
-                    {' · '}
-                    <span className={fs >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                      Akış {fs >= 0 ? '+' : ''}{fs}
-                    </span>
-                    {' · '}
-                    <span className="text-sky-500">RVOL {fp.currentRvol.toFixed(2)}×</span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {fp.lastFlowSignal
-                      ? `Son: ${fp.lastFlowSignal.type} (${fp.lastFlowSignal.barsAgo}m)`
-                      : fp.hasRealTakerFlow
-                      ? 'Gerçek Taker Akışı'
-                      : 'Yaklaşık Akış'}
-                  </span>
-                </>
-              );
-            })()}
-            {subPanel1 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
-              const mv = computedOverlays.nqSuite.momentumVector;
-              const mPct = mv.currentM * 100;
-              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-              const dipTurn = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
-              const topTurn = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
-              const verdict = dipTurn
-                ? { text: 'DİP DÖNÜŞÜ (AL)', cls: 'text-emerald-500' }
-                : topTurn
-                ? { text: 'TEPE DÖNÜŞÜ (SAT)', cls: 'text-rose-500' }
-                : mPct >= 15 && (!adxBear || mv.currentVelocity > 0.05)
-                ? { text: 'YUKARI MOMENTUM (AL)', cls: 'text-emerald-500' }
-                : mPct <= -15
-                ? { text: 'AŞAĞI BASKI (SAT)', cls: 'text-rose-500' }
-                : { text: 'NÖTR BÖLGE', cls: 'text-slate-500 dark:text-slate-400' };
-              return (
-                <>
-                  <span className="font-bold text-slate-600 dark:text-slate-300">
-                    <span className={verdict.cls}>{verdict.text}</span>
-                    {' · '}
-                    <span className={mPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                      Güç {mPct >= 0 ? '+' : ''}{mPct.toFixed(0)}
-                    </span>
-                    {' · '}
-                    <span className="text-sky-500">
-                      Hız {(mv.currentVelocity * 100).toFixed(0)}
-                    </span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {mv.lastAction
-                      ? `Son: ${mv.lastAction.type} (${mv.lastAction.barsAgo}m)`
-                      : `${mv.validFeatureCount}/5 aile · ±50 Dip/Tepe`}
-                  </span>
-                </>
-              );
-            })()}
-            {subPanel1 === 'NQ_DIVERGENCE_GRAPH' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  {computedOverlays.nqSuite.divergenceGraph.lastEvent ? (
-                    <span
-                      className={
-                        computedOverlays.nqSuite.divergenceGraph.lastEvent.kind.includes('BULL')
-                          ? 'text-emerald-500'
-                          : 'text-rose-500'
-                      }
-                    >
-                      {computedOverlays.nqSuite.divergenceGraph.lastEvent.kind.includes('BULL')
-                        ? 'DİP UYUMSUZLUĞU → AL'
-                        : 'TEPE UYUMSUZLUĞU → SAT'}{' '}
-                      ({computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m)
-                    </span>
-                  ) : (
-                    <span className="text-slate-400">Onaylı dip/tepe uyumsuzluğu bekleniyor</span>
-                  )}
+                >
+                  {sub1Verdict.verdict}
                 </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  {computedOverlays.nqSuite.divergenceGraph.events.length} olay · Sıfır Lookahead
+                {' · '}
+                <span className="font-medium text-slate-600 dark:text-slate-300">{sub1Verdict.detail}</span>
+              </span>
+              {sub1Verdict.lastSignalText && (
+                <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                  Son sinyal: {sub1Verdict.lastSignalText}
                 </span>
-              </>
-            )}
-            {subPanel1 === 'NQ_PRESSURE_RADAR' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-amber-500">
-                    {computedOverlays.nqSuite.pressureRadar.oiPriceRegime}
-                  </span>
-                  {computedOverlays.nqSuite.pressureRadar.fundingRatePct !== null && (
-                    <>
-                      {' · '}
-                      <span className="text-sky-500">
-                        FR {computedOverlays.nqSuite.pressureRadar.fundingRatePct.toFixed(4)}%
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  Tamlık %{computedOverlays.nqSuite.pressureRadar.completenessPct}
-                  {computedOverlays.nqSuite.pressureRadar.missingFields.length > 0
-                    ? ` · Eksik: ${computedOverlays.nqSuite.pressureRadar.missingFields.join(', ')}`
-                    : ''}
-                </span>
-              </>
-            )}
-            {subPanel1 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
-              const ic = computedOverlays.nqSuite.impulseCompression;
-              const score = Math.round(ic.currentComposite * 100);
-              const lastIc = ic.series[ic.series.length - 1];
-              const acc = lastIc?.acc ?? 0;
-              const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-              const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-              const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-              const dipTurn = score <= -65 && acc > 0.3 && !adxBear;
-              const topTurn = score >= 65 && acc < -0.3 && !adxBull;
-              const verdict =
-                ic.currentPhase === 'SIKIŞMA'
-                  ? { text: 'SIKIŞMA (KIRILIM BEKLE)', cls: 'text-amber-500' }
-                  : topTurn
-                  ? { text: 'TEPE İVMESİ (SAT)', cls: 'text-rose-500' }
-                  : dipTurn
-                  ? { text: 'DİP İVMESİ (AL)', cls: 'text-emerald-500' }
-                  : score >= 25
-                  ? { text: 'YUKARI PATLAMA (AL)', cls: 'text-emerald-500' }
-                  : score <= -25
-                  ? { text: 'AŞAĞI KIRILIM (SAT)', cls: 'text-rose-500' }
-                  : { text: 'NÖTR (BEKLE)', cls: 'text-slate-500 dark:text-slate-400' };
-              return (
-                <>
-                  <span className="font-bold text-slate-600 dark:text-slate-300">
-                    <span className={verdict.cls}>{verdict.text}</span>
-                    {' · '}
-                    <span className="text-sky-500">
-                      Skor {score >= 0 ? '+' : ''}{score}
-                    </span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {ic.lastSignal
-                      ? `Son: ${ic.lastSignal.type} (${ic.lastSignal.barsAgo}m)`
-                      : computedOverlays.nqSuite.compressionCorridor.isSqueeze
-                      ? `Sıkışma (${computedOverlays.nqSuite.compressionCorridor.squeezeBars}m)`
-                      : '±35 Kırılım · ±65 Dip/Tepe'}
-                  </span>
-                </>
-              );
-            })()}
-            {subPanel1 === 'NQ_PROBABILITY_COMPASS' && computedOverlays && (
-              <>
-                <span className="font-bold text-slate-600 dark:text-slate-300">
-                  {computedOverlays.nqSuite.probabilityCompass.isInsufficientSample ||
-                  computedOverlays.nqSuite.probabilityCompass.currentPNetWin === null ? (
-                    <span className="text-amber-500">
-                      {computedOverlays.nqSuite.probabilityCompass.statusLabel}
-                    </span>
-                  ) : (
-                    <>
-                      <span
-                        className={
-                          computedOverlays.nqSuite.momentumVector.currentM >= 0
-                            ? 'text-emerald-500'
-                            : 'text-rose-500'
-                        }
-                      >
-                        {computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL OLASILIĞI' : 'SAT OLASILIĞI'} %
-                        {Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)}
-                      </span>
-                      {' · '}
-                      <span className="text-sky-500">
-                        N={computedOverlays.nqSuite.probabilityCompass.similarSamples}
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span className="text-slate-500 dark:text-slate-400">
-                  Benzer Geçmiş ({computedOverlays.nqSuite.probabilityCompass.regime}) · ≥%60 Güçlü
-                </span>
-              </>
-            )}
-            {(subPanel1 === 'RSI' ||
-              subPanel1 === 'STOCHRSI' ||
-              subPanel1 === 'MACD' ||
-              subPanel1 === 'OBV_CVD' ||
-              subPanel1 === 'WAVETREND' ||
-              subPanel1 === 'SQUEEZE' ||
-              subPanel1 === 'VOLUME') &&
-              computedOverlays?.classicCombo && (() => {
-                const combo = computedOverlays.classicCombo[subPanel1];
-                const toneCls =
-                  combo.latestTone === 'BULL'
-                    ? 'text-emerald-500'
-                    : combo.latestTone === 'BEAR'
-                    ? 'text-rose-500'
-                    : combo.latestTone === 'WARN'
-                    ? 'text-amber-500'
-                    : 'text-slate-500 dark:text-slate-400';
-                return (
-                  <>
-                    <span className="font-bold text-slate-600 dark:text-slate-300">
-                      <span className={toneCls}>
-                        {combo.latestAction} %{combo.latestStrengthPct}
-                      </span>
-                      {' · '}
-                      <span className="text-sky-500">{combo.latestDetail}</span>
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {combo.markers.length > 0 && combo.barsAgo !== null
-                        ? `Son: ${combo.markers[combo.markers.length - 1].text} (${combo.barsAgo}m)`
-                        : 'Çoklu Kombinasyon Aktif'}
-                    </span>
-                  </>
-                );
-              })()}
-          </div>
+              )}
+            </div>
+          )}
         </div>
         )}
-        <div ref={sub1ContainerRef} className="w-full" />
+        <div ref={sub1ContainerRef} className="w-full touch-pan-y" />
       </div>
 
       {/* Optional Stacked Sub-Panel 2 (Pro View Only / Hidden on TEMİZLE) */}
@@ -8317,341 +8484,43 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               >
                 {sortedSubPanelOptions.map((opt) => (
                   <option key={opt.key} value={opt.key} className="bg-white dark:bg-[#0f1626]">
-                    %{opt.accuracyPct} · {opt.label}{opt.rank <= 3 ? ' ★' : ''}
+                    {opt.label}{opt.rank <= 3 ? ' ★' : ''}
                   </option>
                 ))}
               </select>
+              {tfRankings.subPanelMap[subPanel2] && (
+                <span className="font-mono text-[9.5px] font-bold text-teal-600 dark:text-teal-400 shrink-0">
+                  %{tfRankings.subPanelMap[subPanel2].accuracyPct}
+                </span>
+              )}
               {renderMiniVerdictBadge(sub2Verdict)}
-              {subPanel2 === 'TDI_PRO' && assessment?.tdiPro && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">PL {assessment.tdiPro.currentPl.toFixed(1)}</span>
-                  {' · '}
-                  <span className="text-rose-500">TSL {assessment.tdiPro.currentTsl.toFixed(1)}</span>
-                  {' · '}
-                  <span className="text-amber-500">MBL {assessment.tdiPro.currentMbl.toFixed(1)}</span>
-                  {typeof assessment.tdiPro.currentVbWidth === 'number' && (
-                    <>
-                      {' · '}
-                      <span
-                        className={
-                          assessment.tdiPro.vbVolatilityQuality === 'DÜŞÜK'
-                            ? 'text-slate-400'
-                            : 'text-sky-500'
-                        }
-                      >
-                        VB {assessment.tdiPro.currentVbWidth.toFixed(1)} ({assessment.tdiPro.vbVolatilityQuality})
-                      </span>
-                    </>
-                  )}
-                  {' · '}
-                  <span className="text-cyan-500">{assessment.tdiPro.stateLabel}</span>
+              {sub2Verdict && (
+                <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300 truncate max-w-[260px] sm:max-w-[360px]">
+                  {sub2Verdict.detail}
                 </span>
               )}
-              {subPanel2 === 'STC' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.stcSummary.zone.includes('DİP') ||
-                      computedOverlays.stcSummary.zone.includes('YÜKSELİŞ')
-                        ? 'text-emerald-500'
-                        : 'text-rose-500'
-                    }
-                  >
-                    {computedOverlays.stcSummary.zone}
-                  </span>
-                  {' · '}
-                  <span className="text-teal-500">STC {computedOverlays.stcSummary.currentStc}</span>
-                </span>
-              )}
-              {subPanel2 === 'QQE_MOD' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      computedOverlays.qqeMod.zone.includes('YUKARI')
-                        ? 'text-emerald-500'
-                        : computedOverlays.qqeMod.zone.includes('AŞAĞI')
-                        ? 'text-rose-500'
-                        : 'text-slate-400'
-                    }
-                  >
-                    {computedOverlays.qqeMod.zone}
-                  </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    QQE {computedOverlays.qqeMod.currentQqeLine >= 0 ? '+' : ''}
-                    {computedOverlays.qqeMod.currentQqeLine}
-                  </span>
-                </span>
-              )}
-              {subPanel2 === 'COMPOSITE_REVERSAL' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-sky-500">
-                    Bileşik {computedOverlays.compositeReversal.currentComposite >= 0 ? '+' : ''}
-                    {computedOverlays.compositeReversal.currentComposite}
-                  </span>
-                  {' · '}
-                  <span className="text-amber-500">{computedOverlays.compositeReversal.zone}</span>
-                </span>
-              )}
-              {(subPanel2 === 'NEXUS_POWER' || subPanel2 === 'BUB3') && assessment && (
-                <span className="font-mono font-bold text-slate-500 dark:text-slate-400">
-                  {assessment.bub3.stateLabel} {assessment.bub3.currentValue}
-                </span>
-              )}
-              {subPanel2 === 'EARLY_PULSE' && assessment?.earlyPulse && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span
-                    className={
-                      assessment.earlyPulse.phase.includes('YÜKSELİŞ') || assessment.earlyPulse.phase.includes('DİP')
-                        ? 'text-emerald-500'
-                        : assessment.earlyPulse.phase.includes('DÜŞÜŞ') || assessment.earlyPulse.phase.includes('TEPE')
-                        ? 'text-rose-500'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }
-                  >
-                    {assessment.earlyPulse.phase}
-                  </span>
-                  {' · '}
-                  <span className="text-sky-500">
-                    {assessment.earlyPulse.currentValue >= 0 ? '+' : ''}
-                    {assessment.earlyPulse.currentValue}
-                  </span>
-                </span>
-              )}
-              {subPanel2 === 'SMART_FLOW' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">{computedOverlays.smartFlow.phase}</span>
-                  {' · '}
-                  <span className="text-amber-500">CMF {computedOverlays.smartFlow.currentCmf >= 0 ? '+' : ''}{computedOverlays.smartFlow.currentCmf}</span>
-                </span>
-              )}
-              {subPanel2 === 'QUANTUM_TREND' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-emerald-500">WT1 {computedOverlays.quantumTrend.currentWt1}</span>
-                  {' · '}
-                  <span className="text-amber-500">{computedOverlays.quantumTrend.phase}</span>
-                </span>
-              )}
-              {subPanel2 === 'MARKET_REGIME' && computedOverlays && computedOverlays.marketRegimeSub.length > 0 && (() => {
-                const lastMr = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-                const chopLabel =
-                  lastMr.chop > 61.8
-                    ? 'Yatay'
-                    : lastMr.chop <= 38.2 && lastMr.adx >= 25
-                    ? 'Güçlü'
-                    : lastMr.adx >= 25
-                    ? 'Trend'
-                    : 'Karışık';
-                return (
-                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className="text-sky-500">ADX {lastMr.adx.toFixed(1)}</span>
-                    {' · '}
-                    <span className={lastMr.diMinus > lastMr.diPlus ? 'text-rose-500' : 'text-emerald-500'}>
-                      {lastMr.diMinus > lastMr.diPlus ? `DI- ${lastMr.diMinus.toFixed(1)}` : `DI+ ${lastMr.diPlus.toFixed(1)}`}
-                    </span>
-                    {' · '}
-                    <span className="text-amber-500">CHOP {lastMr.chop.toFixed(1)} ({chopLabel})</span>
-                  </span>
-                );
-              })()}
-              {subPanel2 === 'NQ_REVERSAL_MATRIX' && computedOverlays && (() => {
-                const rm = computedOverlays.nqSuite.reversalMatrix;
-                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-                const hint =
-                  rm.currentBottomScore >= 65 && (!adxBear || rm.currentBottomScore >= 76)
-                    ? 'DİP AL'
-                    : rm.currentTopScore >= 65 && (!adxBull || rm.currentTopScore >= 76)
-                    ? 'TEPE SAT'
-                    : adxBear
-                    ? 'SAT'
-                    : adxBull
-                    ? 'AL'
-                    : 'NÖTR';
-                return (
-                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
-                    {' · '}
-                    <span className="text-emerald-500">Dip {rm.currentBottomScore}</span>
-                    {' · '}
-                    <span className="text-rose-500">Tepe {rm.currentTopScore}</span>
-                  </span>
-                );
-              })()}
-              {subPanel2 === 'NQ_FLOW_PULSE' && computedOverlays && (() => {
-                const fp = computedOverlays.nqSuite.flowPulse;
-                const fs = fp.currentFlowScore ?? 0;
-                const hint = fs >= 22 ? 'ALICI BASKIN (AL)' : fs <= -22 ? 'SATICI BASKIN (SAT)' : 'DENGELİ';
-                return (
-                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={fs >= 22 ? 'text-emerald-500' : fs <= -22 ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
-                    {' · '}
-                    <span className={fs >= 0 ? 'text-emerald-500' : 'text-rose-500'}>Akış {fs >= 0 ? '+' : ''}{fs}</span>
-                    {' · '}
-                    <span className="text-sky-500">RVOL {fp.currentRvol.toFixed(2)}×</span>
-                  </span>
-                );
-              })()}
-              {subPanel2 === 'NQ_MOMENTUM_VECTOR' && computedOverlays && (() => {
-                const mv = computedOverlays.nqSuite.momentumVector;
-                const mPct = mv.currentM * 100;
-                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-                const dipTurn = mPct <= -45 && mv.currentVelocity > 0.04 && mv.currentAccel > 0 && !adxBear;
-                const topTurn = mPct >= 45 && mv.currentVelocity < -0.04 && mv.currentAccel < 0 && !adxBull;
-                const hint = dipTurn
-                  ? 'DİP AL'
-                  : topTurn
-                  ? 'TEPE SAT'
-                  : mPct >= 15 && (!adxBear || mv.currentVelocity > 0.05)
-                  ? 'AL'
-                  : mPct <= -15
-                  ? 'SAT'
-                  : 'NÖTR';
-                return (
-                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-slate-400'}>{hint}</span>
-                    {' · '}
-                    <span className="text-sky-500">Güç {mPct >= 0 ? '+' : ''}{mPct.toFixed(0)}</span>
-                  </span>
-                );
-              })()}
-              {subPanel2 === 'NQ_DIVERGENCE_GRAPH' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  {computedOverlays.nqSuite.divergenceGraph.lastEvent
-                    ? `${computedOverlays.nqSuite.divergenceGraph.lastEvent.kind.includes('BULL') ? 'DİP AL' : 'TEPE SAT'} (${computedOverlays.nqSuite.divergenceGraph.lastEvent.lagBars}m)`
-                    : 'Uyumsuzluk Bekleniyor'}
-                </span>
-              )}
-              {subPanel2 === 'NQ_PRESSURE_RADAR' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  <span className="text-amber-500">{computedOverlays.nqSuite.pressureRadar.oiPriceRegime}</span>
-                  {' · '}
-                  <span className="text-slate-400">%{computedOverlays.nqSuite.pressureRadar.completenessPct}</span>
-                </span>
-              )}
-              {subPanel2 === 'NQ_IMPULSE_COMPRESSION' && computedOverlays && (() => {
-                const ic = computedOverlays.nqSuite.impulseCompression;
-                const score = Math.round(ic.currentComposite * 100);
-                const lastIc = ic.series[ic.series.length - 1];
-                const acc = lastIc?.acc ?? 0;
-                const mrLast = computedOverlays.marketRegimeSub[computedOverlays.marketRegimeSub.length - 1];
-                const adxBear = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diMinus > mrLast.diPlus * 1.25);
-                const adxBull = Boolean(mrLast && mrLast.adx >= 24 && mrLast.diPlus > mrLast.diMinus * 1.25);
-                const dipTurn = score <= -65 && acc > 0.3 && !adxBear;
-                const topTurn = score >= 65 && acc < -0.3 && !adxBull;
-                const hint =
-                  ic.currentPhase === 'SIKIŞMA'
-                    ? 'SIKIŞMA'
-                    : topTurn
-                    ? 'TEPE SAT'
-                    : dipTurn
-                    ? 'DİP AL'
-                    : score >= 25
-                    ? 'PATLAMA AL'
-                    : score <= -25
-                    ? 'KIRILIM SAT'
-                    : 'NÖTR';
-                return (
-                  <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                    <span className={hint.includes('AL') ? 'text-emerald-500' : hint.includes('SAT') ? 'text-rose-500' : 'text-amber-500'}>{hint}</span>
-                    {' · '}
-                    <span className="text-sky-500">{score >= 0 ? '+' : ''}{score}</span>
-                  </span>
-                );
-              })()}
-              {subPanel2 === 'NQ_PROBABILITY_COMPASS' && computedOverlays && (
-                <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                  {computedOverlays.nqSuite.probabilityCompass.isInsufficientSample ||
-                  computedOverlays.nqSuite.probabilityCompass.currentPNetWin === null ? (
-                    <span className="text-amber-500">YETERSİZ ÖRNEKLEM</span>
-                  ) : (
-                    <span className={computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
-                      {computedOverlays.nqSuite.momentumVector.currentM >= 0 ? 'AL' : 'SAT'} %
-                      {Math.round(computedOverlays.nqSuite.probabilityCompass.currentPNetWin * 100)} (N=
-                      {computedOverlays.nqSuite.probabilityCompass.similarSamples})
-                    </span>
-                  )}
-                </span>
-              )}
-              {(subPanel2 === 'RSI' ||
-                subPanel2 === 'STOCHRSI' ||
-                subPanel2 === 'MACD' ||
-                subPanel2 === 'OBV_CVD' ||
-                subPanel2 === 'WAVETREND' ||
-                subPanel2 === 'SQUEEZE' ||
-                subPanel2 === 'VOLUME') &&
-                computedOverlays?.classicCombo && (() => {
-                  const combo = computedOverlays.classicCombo[subPanel2];
-                  return (
-                    <span className="font-mono font-bold text-slate-600 dark:text-slate-300">
-                      <span className="text-sky-500">{combo.latestDetail}</span>
-                      {combo.markers.length > 0 && combo.barsAgo !== null && (
-                        <>
-                          {' · '}
-                          <span className="text-slate-400">
-                            Son: {combo.markers[combo.markers.length - 1].text} ({combo.barsAgo}m)
-                          </span>
-                        </>
-                      )}
-                    </span>
-                  );
-                })()}
             </div>
             <div className="flex items-center gap-3">
-              {subPanel2 === 'EARLY_PULSE' && assessment?.earlyPulse && (
-                <span className="font-mono text-slate-500 dark:text-slate-400 truncate max-w-[320px]">
-                  {assessment.earlyPulse.lastSignal
-                    ? `Son: ${assessment.earlyPulse.lastSignal.type} %${assessment.earlyPulse.lastSignal.strength} (${assessment.earlyPulse.lastSignal.barsAgo}m önce)`
-                    : assessment.earlyPulse.forecastText}
-                </span>
-              )}
-              {subPanel2 === 'TDI_PRO' && assessment?.tdiPro && (
-                <span className="font-mono text-slate-500 dark:text-slate-400">
-                  {assessment.tdiPro.recentDivergence ? (
-                    <>
-                      Son Div:{' '}
-                      <strong
-                        className={
-                          assessment.tdiPro.recentDivergence.type.includes('BULL')
-                            ? 'text-emerald-500'
-                            : 'text-rose-500'
-                        }
-                      >
-                        {assessment.tdiPro.recentDivergence.type}
-                      </strong>{' '}
-                      ({assessment.tdiPro.recentDivergence.barsAgo}m önce)
-                    </>
-                  ) : assessment.tdiPro.lastSignal ? (
-                    <>
-                      Son:{' '}
-                      <strong
-                        className={
-                          assessment.tdiPro.lastSignal.type === 'DİP' ? 'text-sky-500' : 'text-amber-500'
-                        }
-                      >
-                        {assessment.tdiPro.lastSignal.type}
-                      </strong>{' '}
-                      ({assessment.tdiPro.lastSignal.barsAgo}m önce)
-                    </>
-                  ) : (
-                    'VB (1.618σ) · Sıfır Repaint'
-                  )}
+              {sub2Verdict?.lastSignalText && (
+                <span className="hidden sm:inline text-[10.5px] text-slate-500 dark:text-slate-400">
+                  Son: {sub2Verdict.lastSignalText}
                 </span>
               )}
               <button
                 type="button"
-                onClick={() => onChangeSubPanel2(null)}
+                onClick={() => {
+                  userClosedSub2ForKeyRef.current = `${symbol}|${timeframe}`;
+                  onChangeSubPanel2(null);
+                }}
                 className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                aria-label="İkinci indikatör panelini kapat"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
           )}
-          <div ref={sub2ContainerRef} className="w-full" />
+          <div ref={sub2ContainerRef} className="w-full touch-pan-y" />
         </div>
       )}
 

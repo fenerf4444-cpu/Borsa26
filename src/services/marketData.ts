@@ -368,12 +368,25 @@ export function validateAndNormalizeCandles(rawCandles: Candle[], tf: Timeframe)
       !Number.isFinite(c.close) ||
       !Number.isFinite(c.volume) ||
       c.open <= 0 ||
+      c.high <= 0 ||
+      c.low <= 0 ||
       c.close <= 0
     ) {
       continue;
     }
+    const fixedHigh = Math.max(c.open, c.high, c.close);
+    const fixedLow = Math.min(c.open, c.low, c.close);
+    if (!(fixedHigh > 0 && fixedLow > 0 && fixedHigh >= fixedLow)) {
+      continue;
+    }
     const isClosed = c.time + intervalSec <= nowSec;
-    map.set(c.time, { ...c, isClosed });
+    map.set(c.time, {
+      ...c,
+      high: fixedHigh,
+      low: fixedLow,
+      volume: Math.max(0, c.volume),
+      isClosed,
+    });
   }
 
   return Array.from(map.values()).sort((a, b) => a.time - b.time);
@@ -1708,15 +1721,35 @@ export function subscribeLiveKlineStream(
       if (streamName.includes('@kline_')) {
         const k = msg?.data?.k;
         if (!k) return;
+        const t = Math.floor(Number(k.t) / 1000);
+        const o = Number(k.o);
+        const h = Number(k.h);
+        const l = Number(k.l);
+        const c = Number(k.c);
+        const v = Number(k.v);
+        if (
+          !Number.isFinite(t) ||
+          !Number.isFinite(o) ||
+          !Number.isFinite(h) ||
+          !Number.isFinite(l) ||
+          !Number.isFinite(c) ||
+          !Number.isFinite(v) ||
+          o <= 0 ||
+          h <= 0 ||
+          l <= 0 ||
+          c <= 0
+        ) {
+          return;
+        }
         reportFeedHealth('binanceWsKline', 'LIVE', 1, `${symbol} (${tf}) canlı mum`);
         const takerBuy = Number(k.V);
         cb.onCandle(symbol, tf, {
-          time: Math.floor(Number(k.t) / 1000),
-          open: Number(k.o),
-          high: Number(k.h),
-          low: Number(k.l),
-          close: Number(k.c),
-          volume: Number(k.v),
+          time: t,
+          open: o,
+          high: Math.max(o, h, c),
+          low: Math.min(o, l, c),
+          close: c,
+          volume: Math.max(0, v),
           quoteVolume: Number(k.q),
           takerBuyBaseVolume: Number.isFinite(takerBuy) ? takerBuy : undefined,
           hasRealTakerFlow: Number.isFinite(takerBuy),

@@ -61,17 +61,29 @@ function sanitizeMacroCandles(raw: Candle[]): Candle[] {
         Number.isFinite(c.open) &&
         Number.isFinite(c.high) &&
         Number.isFinite(c.low) &&
-        Number.isFinite(c.close)
+        Number.isFinite(c.close) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0
     )
     .sort((a, b) => a.time - b.time);
   const out: Candle[] = [];
   let prevTime = -Infinity;
   for (const c of valid) {
-    if (c.time > prevTime) {
-      out.push(c);
-      prevTime = c.time;
-    } else if (c.time === prevTime && out.length > 0) {
-      out[out.length - 1] = c;
+    const fixedHigh = Math.max(c.open, c.high, c.low, c.close);
+    const fixedLow = Math.min(c.open, c.high, c.low, c.close);
+    const normalized: Candle = {
+      ...c,
+      high: fixedHigh,
+      low: fixedLow,
+      volume: Number.isFinite(c.volume) ? Math.max(0, c.volume) : 0,
+    };
+    if (normalized.time > prevTime) {
+      out.push(normalized);
+      prevTime = normalized.time;
+    } else if (normalized.time === prevTime && out.length > 0) {
+      out[out.length - 1] = normalized;
     }
   }
   return out;
@@ -291,6 +303,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
   const [showEma, setShowEma] = useState(true);
   const [showNw, setShowNw] = useState(true);
   const [macroSubPanel, setMacroSubPanel] = useState<'BUB3' | 'TDI_PRO' | 'SMART_FLOW'>('BUB3');
+  const [macroWindowDays, setMacroWindowDays] = useState<'ALL' | 7 | 14 | 30>('ALL');
   const [macroFullscreen, setMacroFullscreen] = useState(false);
   const [isMacroYZoomed, setIsMacroYZoomed] = useState(false);
   const [showOthersPanel, setShowOthersPanel] = useState(true);
@@ -487,6 +500,16 @@ export const MacroView: React.FC<MacroViewProps> = ({
         axisDoubleClickReset: { time: true, price: true },
       },
       rightPriceScale: { minimumWidth: 64 },
+      localization: {
+        timeFormatter: (timeVal: number) => {
+          const d = new Date(Number(timeVal) * 1000);
+          const dd = String(d.getUTCDate()).padStart(2, '0');
+          const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+          const hh = String(d.getUTCHours()).padStart(2, '0');
+          const mi = String(d.getUTCMinutes()).padStart(2, '0');
+          return `${dd}.${mm} ${hh}:${mi} UTC`;
+        },
+      },
     };
 
     const { mainH, subH } = getMacroHeights();
@@ -500,7 +523,16 @@ export const MacroView: React.FC<MacroViewProps> = ({
       ...commonOpts,
       width: bubChartRef.current.clientWidth || 360,
       height: subH,
-      timeScale: { visible: true, timeVisible: true },
+      timeScale: {
+        visible: true,
+        timeVisible: true,
+        tickMarkFormatter: (timeVal: number) => {
+          const d = new Date(Number(timeVal) * 1000);
+          const dd = String(d.getUTCDate()).padStart(2, '0');
+          const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+          return `${dd}.${mm}`;
+        },
+      },
     });
     c1Ref.current = c1;
     c2Ref.current = c2;
@@ -514,6 +546,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
       wickDownColor: '#ef4444',
       priceFormat: { type: 'price', precision, minMove },
     });
+    cs.setMarkers([]);
     cs.setData(
       activeCandles.map((c) => ({
         time: c.time as Time,
@@ -536,9 +569,12 @@ export const MacroView: React.FC<MacroViewProps> = ({
         title: 'EMA21',
       });
       e21Line.setData(
-        activeCandles
-          .map((c, idx) => (Number.isFinite(ema21[idx]) ? { time: c.time as Time, value: ema21[idx] } : null))
-          .filter((p): p is { time: Time; value: number } => p !== null)
+        sanitizeMacroLine(
+          activeCandles.map((c, idx) => ({
+            time: c.time,
+            value: Number.isFinite(ema21[idx]) && ema21[idx] > 0 ? ema21[idx] : Number.NaN,
+          }))
+        )
       );
 
       const e50Line = c1.addLineSeries({
@@ -549,9 +585,12 @@ export const MacroView: React.FC<MacroViewProps> = ({
         title: 'EMA50',
       });
       e50Line.setData(
-        activeCandles
-          .map((c, idx) => (Number.isFinite(ema50[idx]) ? { time: c.time as Time, value: ema50[idx] } : null))
-          .filter((p): p is { time: Time; value: number } => p !== null)
+        sanitizeMacroLine(
+          activeCandles.map((c, idx) => ({
+            time: c.time,
+            value: Number.isFinite(ema50[idx]) && ema50[idx] > 0 ? ema50[idx] : Number.NaN,
+          }))
+        )
       );
     }
 
@@ -565,9 +604,12 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lastValueVisible: false,
       });
       nwUp.setData(
-        activeCandles
-          .map((c, idx) => (Number.isFinite(nw.upper[idx]) ? { time: c.time as Time, value: nw.upper[idx] } : null))
-          .filter((p): p is { time: Time; value: number } => p !== null)
+        sanitizeMacroLine(
+          activeCandles.map((c, idx) => ({
+            time: c.time,
+            value: Number.isFinite(nw.upper[idx]) && nw.upper[idx] > 0 ? nw.upper[idx] : Number.NaN,
+          }))
+        )
       );
 
       const nwLo = c1.addLineSeries({
@@ -578,9 +620,12 @@ export const MacroView: React.FC<MacroViewProps> = ({
         lastValueVisible: false,
       });
       nwLo.setData(
-        activeCandles
-          .map((c, idx) => (Number.isFinite(nw.lower[idx]) ? { time: c.time as Time, value: nw.lower[idx] } : null))
-          .filter((p): p is { time: Time; value: number } => p !== null)
+        sanitizeMacroLine(
+          activeCandles.map((c, idx) => ({
+            time: c.time,
+            value: Number.isFinite(nw.lower[idx]) && nw.lower[idx] > 0 ? nw.lower[idx] : Number.NaN,
+          }))
+        )
       );
     }
 
@@ -759,8 +804,21 @@ export const MacroView: React.FC<MacroViewProps> = ({
       bLine.setMarkers(sanitizeMacroMarkers(bubMarkers));
     }
 
-    c1.timeScale().fitContent();
-    c2.timeScale().fitContent();
+    if (macroWindowDays !== 'ALL' && activeCandles.length > 5) {
+      const lastT = activeCandles[activeCandles.length - 1].time;
+      const firstT = activeCandles[0].time;
+      const fromT = Math.max(firstT, lastT - macroWindowDays * 86400);
+      if (lastT > fromT) {
+        c1.timeScale().setVisibleRange({ from: fromT as Time, to: lastT as Time });
+        c2.timeScale().setVisibleRange({ from: fromT as Time, to: lastT as Time });
+      } else {
+        c1.timeScale().fitContent();
+        c2.timeScale().fitContent();
+      }
+    } else {
+      c1.timeScale().fitContent();
+      c2.timeScale().fitContent();
+    }
     setIsMacroYZoomed(false);
 
     let isDisposed = false;
@@ -875,7 +933,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
       safeRemove(c1 as unknown as ISeriesApi<'Line'> & { remove: () => void });
       safeRemove(c2 as unknown as ISeriesApi<'Line'> & { remove: () => void });
     };
-  }, [activeCandles, chartComputations, theme, selectedAsset, showSupertrend, showUtBot, showEma, showNw, macroSubPanel]);
+  }, [activeCandles, chartComputations, theme, selectedAsset, showSupertrend, showUtBot, showEma, showNw, macroSubPanel, macroWindowDays]);
 
   useEffect(() => {
     const { mainH, subH } = getMacroHeights();
@@ -960,6 +1018,7 @@ export const MacroView: React.FC<MacroViewProps> = ({
       wickDownColor: '#ef4444',
       priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
     });
+    cs.setMarkers([]);
     cs.setData(
       othersCandles.map((c) => ({
         time: c.time as Time,
@@ -976,16 +1035,22 @@ export const MacroView: React.FC<MacroViewProps> = ({
       oc1
         .addLineSeries({ color: '#f59e0b', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: 'EMA21' })
         .setData(
-          othersCandles
-            .map((c, idx) => (Number.isFinite(ema21[idx]) ? { time: c.time as Time, value: ema21[idx] } : null))
-            .filter((p): p is { time: Time; value: number } => p !== null)
+          sanitizeMacroLine(
+            othersCandles.map((c, idx) => ({
+              time: c.time,
+              value: Number.isFinite(ema21[idx]) && ema21[idx] > 0 ? ema21[idx] : Number.NaN,
+            }))
+          )
         );
       oc1
         .addLineSeries({ color: '#8b5cf6', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: 'EMA50' })
         .setData(
-          othersCandles
-            .map((c, idx) => (Number.isFinite(ema50[idx]) ? { time: c.time as Time, value: ema50[idx] } : null))
-            .filter((p): p is { time: Time; value: number } => p !== null)
+          sanitizeMacroLine(
+            othersCandles.map((c, idx) => ({
+              time: c.time,
+              value: Number.isFinite(ema50[idx]) && ema50[idx] > 0 ? ema50[idx] : Number.NaN,
+            }))
+          )
         );
     }
 
@@ -993,16 +1058,22 @@ export const MacroView: React.FC<MacroViewProps> = ({
       oc1
         .addLineSeries({ color: 'rgba(244,63,94,0.65)', lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false })
         .setData(
-          othersCandles
-            .map((c, idx) => (Number.isFinite(nw.upper[idx]) ? { time: c.time as Time, value: nw.upper[idx] } : null))
-            .filter((p): p is { time: Time; value: number } => p !== null)
+          sanitizeMacroLine(
+            othersCandles.map((c, idx) => ({
+              time: c.time,
+              value: Number.isFinite(nw.upper[idx]) && nw.upper[idx] > 0 ? nw.upper[idx] : Number.NaN,
+            }))
+          )
         );
       oc1
         .addLineSeries({ color: 'rgba(16,185,129,0.65)', lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false })
         .setData(
-          othersCandles
-            .map((c, idx) => (Number.isFinite(nw.lower[idx]) ? { time: c.time as Time, value: nw.lower[idx] } : null))
-            .filter((p): p is { time: Time; value: number } => p !== null)
+          sanitizeMacroLine(
+            othersCandles.map((c, idx) => ({
+              time: c.time,
+              value: Number.isFinite(nw.lower[idx]) && nw.lower[idx] > 0 ? nw.lower[idx] : Number.NaN,
+            }))
+          )
         );
     }
 
@@ -1646,7 +1717,18 @@ export const MacroView: React.FC<MacroViewProps> = ({
 
                 <div className="text-[10px] font-mono tabular-nums text-slate-500 flex items-center justify-between gap-1 pt-0.5 border-t border-slate-200/60 dark:border-slate-800/70">
                   <span className="truncate">
-                    {tech ? `7g: ${tech.changePct7d >= 0 ? '+' : ''}${tech.changePct7d}%` : tab.desc}
+                    {tech
+                      ? (() => {
+                          const winPct =
+                            macroWindowDays === 14
+                              ? tech.changePct14d ?? tech.changePct7d
+                              : macroWindowDays === 30
+                              ? tech.changePct30d ?? tech.changePct7d
+                              : tech.changePct7d;
+                          const winLabel = macroWindowDays === 'ALL' ? '7g' : `${macroWindowDays}g`;
+                          return `${winLabel}: ${winPct >= 0 ? '+' : ''}${winPct}%`;
+                        })()
+                      : tab.desc}
                   </span>
                   {tech && (
                     <span className="whitespace-nowrap shrink-0">
@@ -1706,6 +1788,26 @@ export const MacroView: React.FC<MacroViewProps> = ({
             </div>
 
             <div className="flex items-center gap-1 text-[10.5px] font-mono overflow-x-auto no-scrollbar max-w-full">
+              <div className="flex items-center rounded border border-slate-200 dark:border-slate-700 p-0.5 mr-0.5 shrink-0">
+                {(['7', '14', '30', 'ALL'] as const).map((w) => {
+                  const val: 'ALL' | 7 | 14 | 30 = w === 'ALL' ? 'ALL' : (Number(w) as 7 | 14 | 30);
+                  const activeW = macroWindowDays === val;
+                  return (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => setMacroWindowDays(val)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer whitespace-nowrap ${
+                        activeW
+                          ? 'bg-sky-600 text-white'
+                          : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {val === 'ALL' ? 'Tümü' : `${val}g`}
+                    </button>
+                  );
+                })}
+              </div>
               {[
                 ['Supertrend', showSupertrend, () => setShowSupertrend((v) => !v)],
                 ['UT Bot', showUtBot, () => setShowUtBot((v) => !v)],

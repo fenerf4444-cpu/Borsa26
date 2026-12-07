@@ -2,7 +2,7 @@ import { fetchAuxiliarySeries, fetchNormalizedCandlesFromProvider } from '../dat
 import { Candle, DataBrainCandle, MacroData } from '../../src/types/nexus';
 
 export interface HorizonDiagnosis {
-  horizon: '1D' | '1W' | '1M';
+  horizon: '4H' | '1D' | '1W' | '1M';
   status: 'CONFIRMED' | 'INSUFFICIENT_DATA';
   barCount: number;
   requiredBars: number;
@@ -28,6 +28,7 @@ export interface SharedMacroContext {
   rotationState: 'BTC_LEADERSHIP' | 'SELECTIVE_ALT' | 'BROAD_ALT_ROTATION' | 'RISK_OFF' | 'MIXED' | 'DATA_LIMITED';
   marketTone: 'RISK_ON' | 'NEUTRAL' | 'RISK_OFF';
   horizons: {
+    fourHour?: HorizonDiagnosis;
     daily: HorizonDiagnosis;
     weekly: HorizonDiagnosis;
     monthly: HorizonDiagnosis;
@@ -50,6 +51,16 @@ function toCandles(items: DataBrainCandle[]): Candle[] {
     volume: c.baseVolume ?? 0,
     isClosed: c.closed ?? true,
   }));
+}
+
+function calcSimpleEma(values: number[], period: number): number[] {
+  if (values.length === 0) return [];
+  const k = 2 / (period + 1);
+  const out: number[] = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
 }
 
 function aggregateMonthlyClosedCandles(dailyCandles: Candle[]): Candle[] {
@@ -85,8 +96,11 @@ function aggregateMonthlyClosedCandles(dailyCandles: Candle[]): Candle[] {
   return out;
 }
 
-function diagnoseHorizon(horizon: '1D' | '1W' | '1M', candles: Candle[], requiredBars: number): HorizonDiagnosis {
+function diagnoseHorizon(horizon: '4H' | '1D' | '1W' | '1M', candles: Candle[], requiredBars: number): HorizonDiagnosis {
   const closed = candles.filter((c) => c.isClosed !== false);
+  const horizonLabel =
+    horizon === '4H' ? '4 saatlik' : horizon === '1D' ? 'Günlük' : horizon === '1W' ? 'Haftalık' : 'Aylık';
+
   if (closed.length < requiredBars) {
     return {
       horizon,
@@ -97,23 +111,61 @@ function diagnoseHorizon(horizon: '1D' | '1W' | '1M', candles: Candle[], require
       returnPct: null,
       volatilityPct: null,
       lastClosedAt: closed.length > 0 ? new Date(closed[closed.length - 1].time * 1000).toISOString() : null,
-      note: `${horizon} için en az ${requiredBars} kapanmış bar gerekir; mevcut ${closed.length} bar.`,
+      note: `${horizonLabel} yönü net okumak için henüz yeterli geçmiş mum yok.`,
     };
   }
 
+  const closes = closed.map((c) => c.close);
   const latest = closed[closed.length - 1];
-  const lookback = closed[Math.max(0, closed.length - Math.min(closed.length, 14))];
+  const lookbackCount = Math.min(closed.length, horizon === '1M' ? 6 : 14);
+  const lookback = closed[Math.max(0, closed.length - lookbackCount)];
   const retPct = lookback.close > 0 ? ((latest.close - lookback.close) / lookback.close) * 100 : 0;
 
-  // Simple EMA20 slope check
-  const slice = closed.slice(-20);
-  const sma20 = slice.reduce((a, b) => a + b.close, 0) / slice.length;
-  const volSlice = closed.slice(-14).map((c) => (c.high - c.low) / Math.max(c.close, 1e-9) * 100);
+  const ema20Arr = calcSimpleEma(closes, Math.min(20, closes.length));
+  const ema50Arr = calcSimpleEma(closes, Math.min(50, closes.length));
+  const ema20 = ema20Arr[ema20Arr.length - 1];
+  const ema50 = ema50Arr[ema50Arr.length - 1];
+  const ema20Prev = ema20Arr[Math.max(0, ema20Arr.length - 4)];
+  const emaRising = ema20 > ema20Prev * 1.002;
+  const emaFalling = ema20 < ema20Prev * 0.998;
+
+  // Structure check: compare recent half highs/lows vs prior half
+  const structWindow = closed.slice(-Math.min(closed.length, 16));
+  const mid = Math.floor(structWindow.length / 2);
+  const priorHalf = structWindow.slice(0, mid);
+  const recentHalf = structWindow.slice(mid);
+  const priorHigh = priorHalf.length > 0 ? Math.max(...priorHalf.map((c) => c.high)) : latest.high;
+  const recentHigh = recentHalf.length > 0 ? Math.max(...recentHalf.map((c) => c.high)) : latest.high;
+  const priorLow = priorHalf.length > 0 ? Math.min(...priorHalf.map((c) => c.low)) : latest.low;
+  const recentLow = recentHalf.length > 0 ? Math.min(...recentHalf.map((c) => c.low)) : latest.low;
+
+  const higherStructure = recentHigh > priorHigh && recentLow >= priorLow * 0.995;
+  const lowerStructure = recentLow < priorLow && recentHigh <= priorHigh * 1.005;
+
+  const volSlice = closed.slice(-14).map((c) => ((c.high - c.low) / Math.max(c.close, 1e-9)) * 100);
   const avgVol = volSlice.reduce((a, b) => a + b, 0) / volSlice.length;
 
+  let bullPoints = 0;
+  let bearPoints = 0;
+  if (latest.close > ema20 * 1.008) bullPoints += 1;
+  else if (latest.close < ema20 * 0.992) bearPoints += 1;
+  if (ema20 > ema50 * 1.005) bullPoints += 1;
+  else if (ema20 < ema50 * 0.995) bearPoints += 1;
+  if (emaRising && retPct > 1.2) bullPoints += 1;
+  else if (emaFalling && retPct < -1.2) bearPoints += 1;
+  if (higherStructure) bullPoints += 1;
+  if (lowerStructure) bearPoints += 1;
+
   let direction: HorizonDiagnosis['direction'] = 'YATAY';
-  if (latest.close > sma20 * 1.015 && retPct > 1.5) direction = 'YUKARI';
-  else if (latest.close < sma20 * 0.985 && retPct < -1.5) direction = 'AŞAĞI';
+  if (bullPoints >= 2 && bullPoints > bearPoints) direction = 'YUKARI';
+  else if (bearPoints >= 2 && bearPoints > bullPoints) direction = 'AŞAĞI';
+
+  const note =
+    direction === 'YUKARI'
+      ? `${horizonLabel} grafikte fiyat gücünü koruyor, alıcılar önde.`
+      : direction === 'AŞAĞI'
+      ? `${horizonLabel} grafikte zayıflık sürüyor, satıcılar baskın.`
+      : `${horizonLabel} grafikte belirgin bir yön yok, fiyat yatay seyrediyor.`;
 
   return {
     horizon,
@@ -124,7 +176,7 @@ function diagnoseHorizon(horizon: '1D' | '1W' | '1M', candles: Candle[], require
     returnPct: Number(retPct.toFixed(2)),
     volatilityPct: Number(avgVol.toFixed(2)),
     lastClosedAt: new Date(latest.time * 1000).toISOString(),
-    note: `Son fiyat $${latest.close.toFixed(2)}, 20-bar ortalama $${sma20.toFixed(2)} (${direction}).`,
+    note,
   };
 }
 
@@ -133,10 +185,11 @@ async function computeSharedMacroContext(): Promise<SharedMacroContext> {
   const missing: string[] = [];
   const sources: string[] = [];
 
-  const [fngRes, globalRes, stableRes, btcDailyRes, btcWeeklyRes, ethBtcRes, btcdomRes] = await Promise.allSettled([
+  const [fngRes, globalRes, stableRes, btc4hRes, btcDailyRes, btcWeeklyRes, ethBtcRes, btcdomRes] = await Promise.allSettled([
     fetchAuxiliarySeries('fear_greed'),
     fetchAuxiliarySeries('global_market'),
     fetchAuxiliarySeries('stablecoins'),
+    fetchNormalizedCandlesFromProvider('binance_spot', 'BTCUSDT', '4h', 120),
     fetchNormalizedCandlesFromProvider('binance_spot', 'BTCUSDT', '1d', 400),
     fetchNormalizedCandlesFromProvider('binance_spot', 'BTCUSDT', '1w', 60),
     fetchNormalizedCandlesFromProvider('binance_spot', 'ETHBTC', '1d', 30),
@@ -150,7 +203,7 @@ async function computeSharedMacroContext(): Promise<SharedMacroContext> {
   if (fngRes.status === 'fulfilled' && fngRes.value.points.length > 0) {
     const pt = fngRes.value.points[fngRes.value.points.length - 1];
     fearGreedValue = Number(pt.value);
-    fearGreedLabel = fearGreedValue >= 65 ? 'Açgözlülük' : fearGreedValue <= 35 ? 'Korku' : 'Nötr';
+    fearGreedLabel = fearGreedValue >= 65 ? 'İştah Yüksek' : fearGreedValue <= 35 ? 'Tedirgin' : 'Dengeli';
     sources.push('alternative.me/fng');
   } else {
     missing.push('fear_greed');
@@ -191,12 +244,14 @@ async function computeSharedMacroContext(): Promise<SharedMacroContext> {
       : null;
   if (btcDomFuturesIndex !== null) sources.push('binance_btcdom_index');
 
+  const btc4h = btc4hRes.status === 'fulfilled' ? toCandles(btc4hRes.value.candles) : [];
   const btcDaily = btcDailyRes.status === 'fulfilled' ? toCandles(btcDailyRes.value.candles) : [];
   const btcWeekly = btcWeeklyRes.status === 'fulfilled' ? toCandles(btcWeeklyRes.value.candles) : [];
   const btcMonthly = aggregateMonthlyClosedCandles(btcDaily);
 
   if (btcDaily.length > 0) sources.push('binance_spot_btcusdt_1d');
 
+  const fourHour = diagnoseHorizon('4H', btc4h, 20);
   const daily = diagnoseHorizon('1D', btcDaily, 20);
   const weekly = diagnoseHorizon('1W', btcWeekly, 20);
   const monthly = diagnoseHorizon('1M', btcMonthly, 6);
@@ -214,9 +269,11 @@ async function computeSharedMacroContext(): Promise<SharedMacroContext> {
   }
 
   const marketTone: SharedMacroContext['marketTone'] =
-    fearGreedValue !== null && fearGreedValue <= 30 && daily.direction === 'AŞAĞI'
+    (fearGreedValue !== null && fearGreedValue <= 30 && daily.direction === 'AŞAĞI') ||
+    (daily.direction === 'AŞAĞI' && fourHour.direction === 'AŞAĞI')
       ? 'RISK_OFF'
-      : fearGreedValue !== null && fearGreedValue >= 55 && daily.direction === 'YUKARI'
+      : (fearGreedValue !== null && fearGreedValue >= 55 && daily.direction === 'YUKARI') ||
+        (daily.direction === 'YUKARI' && weekly.direction === 'YUKARI' && fourHour.direction !== 'AŞAĞI')
       ? 'RISK_ON'
       : 'NEUTRAL';
 
@@ -256,10 +313,10 @@ async function computeSharedMacroContext(): Promise<SharedMacroContext> {
     totalMarketCapUsd,
     ethBtcPrice,
     ethBtcChange7dPct,
-    altcoinBreadthPct: null, // Computed during universe scan when available
+    altcoinBreadthPct: null,
     rotationState,
     marketTone,
-    horizons: { daily, weekly, monthly },
+    horizons: { fourHour, daily, weekly, monthly },
     missing,
     sources,
     macroDataForEngine,

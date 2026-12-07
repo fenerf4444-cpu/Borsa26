@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import { fetchNormalizedCandlesFromProvider } from '../dataBrain';
 import { evaluateSignalEngine } from '../../src/engine/signalEngine';
+import { candlesToArrays } from '../../src/engine/indicators';
+import { computeUtNadarayaCombo } from '../../src/engine/utNadarayaCombo';
 import { DEFAULT_SETTINGS, DEFAULT_WEIGHTS } from '../../src/utils/storage';
 import { NEXUS_CONFIG } from '../../src/config/nexusConfig';
 import { Candle, DataBrainCandle, DerivativesData, SignalAssessment, Timeframe } from '../../src/types/nexus';
 import { getSharedMacroContext, SharedMacroContext } from './marketContext';
+import { getActiveCalibrationProfile } from './calibrator';
 
 export type EvidenceFamily =
   | 'Trend'
@@ -76,6 +79,15 @@ export interface VerifiedTradePlan {
   expiry: string;
 }
 
+export interface UtNadarayaSnapshotSummary {
+  direction: 'AL' | 'SAT' | 'NÖTR';
+  zone: string;
+  strength: number;
+  headline: string;
+  reason: string;
+  alignedCount: number;
+}
+
 export interface DecisionSnapshot {
   id: string;
   hash: string;
@@ -102,6 +114,7 @@ export interface DecisionSnapshot {
   derivatives: DerivativesTelemetry;
   macroContext: SharedMacroContext;
   assessment: SignalAssessment;
+  utNadaraya?: UtNadarayaSnapshotSummary;
 }
 
 const snapshotStore = new Map<string, DecisionSnapshot>();
@@ -129,12 +142,10 @@ export function tfDurationMs(tf: Timeframe): number {
 
 export function expectedLastClosedBarCloseMs(nowMs: number, tf: Timeframe): number {
   if (tf === '1w') {
-    // Binance 1w candles open Monday 00:00 UTC
     const d = new Date(nowMs);
-    const day = d.getUTCDay(); // 0=Sun, 1=Mon
+    const day = d.getUTCDay();
     const diffToMon = (day + 6) % 7;
-    const mondayUtcMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMon);
-    return mondayUtcMs;
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMon);
   }
   const dur = tfDurationMs(tf);
   return Math.floor(nowMs / dur) * dur;
@@ -167,6 +178,44 @@ export function computeClosedRvol(candles: Candle[]): { closedRvol: number | nul
     openPreview = Number((lastRaw.volume / median).toFixed(2));
   }
   return { closedRvol, openPreview };
+}
+
+function formatPricePlain(p: number | null | undefined): string {
+  if (p === null || p === undefined || !Number.isFinite(p) || p <= 0) return '—';
+  if (p >= 1000) return `$${p.toFixed(2)}`;
+  if (p >= 10) return `$${p.toFixed(3)}`;
+  if (p >= 1) return `$${p.toFixed(4)}`;
+  if (p >= 0.01) return `$${p.toFixed(5)}`;
+  return `$${p.toFixed(6)}`;
+}
+
+function simplifyGateVeto(name: string, detail: string): string {
+  const up = `${name} ${detail}`.toUpperCase();
+  if (up.includes('RVOL') || up.includes('HACİM')) {
+    return 'İşlem hacmi şu an çok zayıf; alıcı ve satıcı ilgisi yeterli değil.';
+  }
+  if (up.includes('CHOP') || up.includes('YATAY') || up.includes('SIKIŞ')) {
+    return 'Piyasa kararsız ve yatay hareket ediyor; net bir yön oluşmadan işlem yapmak riskli.';
+  }
+  if (up.includes('SPREAD') || up.includes('MAKAS')) {
+    return 'Alış ile satış fiyatı arasındaki fark açılmış; işlem maliyeti yüksek.';
+  }
+  if (up.includes('FUNDING') || up.includes('KALABALIK')) {
+    return 'Vadeli tarafta herkes aynı yöne yığılmış; ani ters hareket riski yüksek.';
+  }
+  if (up.includes('CHASING') || up.includes('AŞIRI')) {
+    return 'Fiyat çok hızlı hareket etmiş; bu noktadan peşinden girmek riskli.';
+  }
+  if (up.includes('MAKRO') || up.includes('EVENT') || up.includes('HABER')) {
+    return 'Önemli bir ekonomik veri açıklamasına çok yakın; ani dalgalanma riski var.';
+  }
+  if (up.includes('CONFIDENCE') || up.includes('SKOR') || up.includes('GÜVEN')) {
+    return 'Göstergeler arasında güçlü bir fikir birliği henüz oluşmadı.';
+  }
+  if (up.includes('KALİTE') || up.includes('VERİ')) {
+    return 'Piyasa verisi şu an eksik veya gecikmeli olduğu için temkinli kalınıyor.';
+  }
+  return 'Risk koruma filtresi şu an beklemeyi daha güvenli görüyor.';
 }
 
 async function fetchVenueTickerAndBook(
@@ -355,7 +404,6 @@ export async function buildDecisionSnapshot(
   const lastClosed = closedCandles[closedCandles.length - 1];
   const price = tickerInfo.lastPrice ?? lastClosed?.close ?? candles[candles.length - 1]?.close ?? 0;
 
-  // Build safe DerivativesData for engine ONLY when key metrics exist; never inject fake 0/1 into telemetry
   const engineDerivatives: DerivativesData | null =
     marketType === 'PERP_RESEARCH' && derivatives.fundingRate !== null && derivatives.openInterest !== null
       ? ({
@@ -380,6 +428,8 @@ export async function buildDecisionSnapshot(
         } as unknown as DerivativesData)
       : null;
 
+  const activeCalibration = getActiveCalibrationProfile();
+
   const assessment = evaluateSignalEngine({
     symbol,
     timeframe,
@@ -387,14 +437,32 @@ export async function buildDecisionSnapshot(
     candles4H,
     derivatives: engineDerivatives,
     macro: macroContext.macroDataForEngine,
-    weights: DEFAULT_WEIGHTS,
-    params: DEFAULT_SETTINGS.indicatorParams,
-    confidenceThreshold: DEFAULT_SETTINGS.confidenceThreshold,
+    weights: activeCalibration.weights || DEFAULT_WEIGHTS,
+    params: activeCalibration.indicatorParams || DEFAULT_SETTINGS.indicatorParams,
+    confidenceThreshold: activeCalibration.confidenceThreshold || DEFAULT_SETTINGS.confidenceThreshold,
     aggressiveness: DEFAULT_SETTINGS.aggressiveness,
     accountBalanceUsdt: 0,
     riskPerTradePct: 0.5,
     featureFlags: NEXUS_CONFIG.featureFlags,
   });
+
+  // Causal closed-bar UT Bot + Nadaraya-Watson precision check
+  let utNadaraya: UtNadarayaSnapshotSummary | undefined;
+  if (closedCandles.length >= 30) {
+    const combo = computeUtNadarayaCombo({
+      candles: closedCandles,
+      arr: candlesToArrays(closedCandles),
+      derivatives: engineDerivatives,
+    });
+    utNadaraya = {
+      direction: combo.currentDirection,
+      zone: combo.currentZone,
+      strength: combo.strength,
+      headline: combo.headline,
+      reason: combo.reason,
+      alignedCount: combo.fusionCount ?? 0,
+    };
+  }
 
   const now = Date.now();
   const fetchedAt = new Date(now).toISOString();
@@ -418,29 +486,29 @@ export async function buildDecisionSnapshot(
   }
 
   if (closedCandles.length < 60) {
-    vetoes.push(`INSUFFICIENT_CANDLES: Kapanmış mum sayısı (${closedCandles.length}) 60 altında.`);
+    vetoes.push('Grafikte henüz güvenli bir karar vermek için yeterli geçmiş fiyat verisi yok.');
   }
   if (barLagSec > maxAllowedLagSec) {
-    vetoes.push(`DATA_STALE: Son kapanmış ${timeframe} mum ${barLagSec} sn gecikmeli.`);
+    vetoes.push('Fiyat verisi güncel görünmüyor; güncel veri gelene kadar yeni işlem önerilmiyor.');
   }
   if (timeframe === '1m' || timeframe === '5m') {
     if (tickerInfo.spreadBps === null) {
       missing.push('live_spread_bps');
-      vetoes.push('MISSING_SPREAD_SCALP_VETO: Scalp için canlı bid/ask spread verisi yok.');
+      vetoes.push('Hızlı al-sat için canlı alış/satış makası bilgisi alınamadı; beklemede kalmak daha güvenli.');
     } else if (tickerInfo.spreadBps > 10) {
-      vetoes.push(`WIDE_SPREAD_VETO: Spread ${tickerInfo.spreadBps} bps (>10 bps).`);
+      vetoes.push('Alış ve satış fiyatı arasındaki fark şu an hızlı işlem için fazla geniş (maliyet yüksek).');
     }
   }
 
   for (const g of assessment.gates || []) {
     if (g.veto && !g.passed) {
-      // Do not duplicate RVOL veto with open candle if closed RVOL passed
       if (g.name.includes('RVOL') && closedRvol !== null && closedRvol >= 0.4) continue;
-      vetoes.push(`${g.name}: ${g.detail}`);
+      const simpleMsg = simplifyGateVeto(g.name, g.detail);
+      if (!vetoes.includes(simpleMsg)) vetoes.push(simpleMsg);
     }
   }
 
-  // Independent Net R/R calculation (T10: single cost deduction, never raw RR)
+  // Independent Net R/R calculation (single cost deduction)
   const tp = assessment.tradePlan;
   const takerBps = marketType === 'SPOT' ? 10 : 5;
   const slippageBps = NEXUS_CONFIG.costs.baseSlippageBps + (tickerInfo.spreadBps ? tickerInfo.spreadBps * 0.5 : 2);
@@ -459,9 +527,23 @@ export async function buildDecisionSnapshot(
     netRR = netRisk > 0 ? Number((netReward / netRisk).toFixed(2)) : null;
   }
 
+  // Cross-filter conflict guard: avoid buying right into upper channel exhaustion or shorting right into bottom bounce
+  if (hasRawPlan && tp && utNadaraya) {
+    if (tp.direction === 'LONG' && utNadaraya.direction === 'SAT' && utNadaraya.zone === 'ÜST BANT TEPESİ' && utNadaraya.strength >= 72) {
+      vetoes.push('Fiyat tepe bölgesine çok yaklaştı ve yorgunluk sinyali veriyor; buradan alım yapmak riskli.');
+    } else if (
+      tp.direction === 'SHORT' &&
+      utNadaraya.direction === 'AL' &&
+      utNadaraya.zone === 'ALT BANT DİBİ' &&
+      utNadaraya.strength >= 72
+    ) {
+      vetoes.push('Fiyat dip bölgesine indi ve tepki yükselişi sinyali veriyor; buradan düşüş beklemek riskli.');
+    }
+  }
+
   const minRR = timeframe === '1m' || timeframe === '5m' ? 1.3 : 1.5;
   if (hasRawPlan && netRR !== null && netRR < minRR) {
-    vetoes.push(`LOW_NET_RR_VETO: Maliyet sonrası Net R/R (${netRR}) eşik (${minRR}) altında (Brüt R/R: ${grossRR}).`);
+    vetoes.push(`Komisyon düştükten sonra beklenen kazanç, alınan riske göre düşük kalıyor (${netRR} kat).`);
   }
 
   const direction: 'LONG' | 'SHORT' | 'NO_TRADE' =
@@ -471,10 +553,12 @@ export async function buildDecisionSnapshot(
       ? 'LONG'
       : 'SHORT';
 
-  // Volatility/structure-based entry band using ATR or spread
   const atrVal = assessment.keyMetrics?.atr || price * 0.002;
   const halfBand = Math.max(price * 0.0005, Math.min(atrVal * 0.25, price * 0.004));
   const entryRef = tp?.entry || price;
+
+  const stopFmt = formatPricePlain(tp?.stopLoss);
+  const costPct = Number((totalRoundTripBps / 100).toFixed(2));
 
   const plan: VerifiedTradePlan = {
     direction,
@@ -482,26 +566,27 @@ export async function buildDecisionSnapshot(
     entryHigh: direction === 'NO_TRADE' ? null : Number((entryRef + halfBand).toFixed(6)),
     trigger:
       direction === 'NO_TRADE'
-        ? 'Doğrulanmış giriş tetikleyicisi yok; kapanmış mum teyidi ve veto çözümü beklenmeli.'
-        : `${timeframe} kapanmış mum onayı + ${assessment.regime} rejimi (${assessment.finalClass})`,
+        ? 'Şu an güvenli bir giriş şartı oluşmadı; piyasanın sakinleşip net yön vermesini beklemek en doğrusu.'
+        : direction === 'LONG'
+        ? `Fiyat ${formatPricePlain(entryRef - halfBand)} - ${formatPricePlain(entryRef + halfBand)} aralığında tutunup alıcılar önde kalırsa kademeli alım düşünülebilir.`
+        : `Fiyat ${formatPricePlain(entryRef - halfBand)} - ${formatPricePlain(entryRef + halfBand)} bölgesini aşamazsa düşüş yönlü hareket izlenebilir.`,
     stop: direction === 'NO_TRADE' ? null : tp?.stopLoss ?? null,
     tp1: direction === 'NO_TRADE' ? null : tp?.tp1 ?? null,
     tp2: direction === 'NO_TRADE' ? null : tp?.tp2 ?? null,
     tp3: direction === 'NO_TRADE' ? null : tp?.tp3 ?? null,
     grossRR,
     netRR,
-    expectedValueR: null, // Uncalibrated -> null (T11)
-    probabilityInterval: null, // Uncalibrated -> null (T11)
+    expectedValueR: null,
+    probabilityInterval: null,
     calibrationStatus: 'UNCALIBRATED',
     invalidation:
       direction === 'NO_TRADE'
-        ? 'Aktif işlem planı yok.'
-        : `Fiyat ${tp?.stopLoss ?? 'stop'} seviyesinin ötesinde ${timeframe} kapanış yaparsa tez geçersiz olur.`,
-    costBreakdown: `${marketType === 'SPOT' ? 'Spot' : 'Perp'} taker ~${takerBps * 2} bps + tahmini spread/slippage ~${slippageBps.toFixed(1)} bps (toplam ${totalRoundTripBps.toFixed(1)} bps)`,
+        ? 'Aktif bir işlem planı yok; koşullar olgunlaşana kadar izlemede kalın.'
+        : `Fiyat ${stopFmt} koruma sınırının ${direction === 'LONG' ? 'altında' : 'üstünde'} kalıcı kapanış yaparsa bu fikir geçersiz sayılır.`,
+    costBreakdown: `Alış-satış komisyonu ve makas toplamı tahmini %${costPct} civarında hesaplandı.`,
     expiry: expiresAt,
   };
 
-  // Measured data quality (T05 / Section 2)
   const completenessScore = Math.max(0.2, 1 - missing.length * 0.08);
   const freshnessScore = barLagSec <= maxAllowedLagSec ? 1 : 0.4;
   const dataQualityScore = Number((completenessScore * 0.5 + freshnessScore * 0.5).toFixed(2));
@@ -511,11 +596,18 @@ export async function buildDecisionSnapshot(
       ? 'DATA_MISSING'
       : vetoes.length > 0 || direction === 'NO_TRADE'
       ? 'VETOED'
-      : 'WATCH'; // Uncalibrated -> WATCH (never fake ACTIONABLE_RESEARCH without OOS calibration!)
+      : 'WATCH';
 
   const configHash = crypto
     .createHash('sha256')
-    .update(JSON.stringify({ strategyVersion: NEXUS_CONFIG.strategyVersion, marketType, timeframe }))
+    .update(
+      JSON.stringify({
+        strategyVersion: NEXUS_CONFIG.strategyVersion,
+        marketType,
+        timeframe,
+        calibrationVersion: activeCalibration.version,
+      })
+    )
     .digest('hex')
     .slice(0, 10);
 
@@ -533,46 +625,90 @@ export async function buildDecisionSnapshot(
     configHash,
   };
 
+  const stDir = assessment.supertrendSignal?.direction || 'NÖTR';
+  const utDir = assessment.utBotSignal?.direction || 'NÖTR';
+  const nwDir = utNadaraya?.direction || 'NÖTR';
+
+  const trendText =
+    stDir === 'AL' && nwDir === 'AL'
+      ? 'Kısa ve orta vadeli yön göstergeleri yükselişi destekliyor.'
+      : stDir === 'SAT' && nwDir === 'SAT'
+      ? 'Yön göstergeleri satış baskısının sürdüğünü gösteriyor.'
+      : 'Yön göstergeleri arasında tam bir uyum yok; karar aşamasında.';
+
+  const momDir = assessment.keyMetrics?.rsiDivergence5P?.direction || nwDir;
+  const momText =
+    assessment.keyMetrics?.rsiDivergence5P?.type && assessment.keyMetrics.rsiDivergence5P.type !== 'YOK'
+      ? assessment.keyMetrics.rsiDivergence5P.detail || 'Fiyat hareketinde dönüş işareti var.'
+      : utNadaraya
+      ? `Fiyat kanalın "${utNadaraya.zone.toLowerCase()}" bölgesinde hareket ediyor.`
+      : 'Fiyat gücü normal seviyede ilerliyor.';
+
+  const flowDir =
+    closedRvol !== null && closedRvol >= 1.15 ? (stDir === 'AL' || stDir === 'SAT' ? stDir : 'NÖTR') : 'NÖTR';
+  const flowText =
+    closedRvol === null
+      ? 'İşlem hacmi karşılaştırması için yeterli kapanmış veri yok.'
+      : closedRvol >= 1.4
+      ? `İşlem hacmi son günlerin ortalamasının ${closedRvol} katına çıkmış; piyasada belirgin ilgi var.`
+      : closedRvol <= 0.65
+      ? 'İşlem hacmi normalin oldukça altında; hareketler zayıf kalabilir.'
+      : `İşlem hacmi normal seviyede (ortalamanın ${closedRvol} katı).`;
+
+  const volText =
+    assessment.regime === 'CHOP'
+      ? 'Fiyat kararsız ve yatay bir aralıkta gidip geliyor, net bir trend henüz yok.'
+      : assessment.regime === 'EXPANSION'
+      ? 'Fiyat hareketleri normalden daha sert ve hızlı; dikkatli olunmalı.'
+      : 'Fiyat düzenli bir eğilim içinde hareket ediyor.';
+
+  const derivText =
+    marketType === 'SPOT'
+      ? 'Spot işlemde kaldıraç veya fonlama maliyeti bulunmaz.'
+      : derivatives.fundingZScore !== null && Math.abs(derivatives.fundingZScore) > 2
+      ? 'Vadeli piyasada tek yöne aşırı yığılma var; ani ters dalga riski yüksek.'
+      : 'Vadeli piyasa dengeli görünüyor; aşırı kalabalık bir yığılma yok.';
+
   const evidence: SnapshotEvidence[] = [
     {
       ...baseEv,
       id: 'ev_trend',
       family: 'Trend',
-      metric: 'supertrend_ut_ema',
+      metric: 'Genel Fiyat Yönü',
       field: 'trend_direction',
-      value: `Supertrend=${assessment.supertrendSignal?.direction || 'NÖTR'}, UTBOT=${assessment.utBotSignal?.direction || 'NÖTR'}`,
-      direction: assessment.supertrendSignal?.direction || 'NÖTR',
+      value: stDir === 'AL' ? 'Yukarı eğilimli' : stDir === 'SAT' ? 'Aşağı eğilimli' : 'Kararsız / Yatay',
+      direction: stDir,
       freshness: barLagSec <= maxAllowedLagSec ? 'LIVE' : 'STALE',
       status: barLagSec <= maxAllowedLagSec ? 'LIVE' : 'STALE',
       source: provider,
       isProxy: false,
       quality: freshnessScore,
       sampleSize: closedCandles.length,
-      interpretation: `HTF uyumu: ${assessment.htfAlignmentLabel || 'Bilinmiyor'}`,
+      interpretation: `${trendText} (${assessment.htfAlignmentLabel || 'Büyük resim incelendi'})`,
     },
     {
       ...baseEv,
       id: 'ev_momentum',
       family: 'Momentum',
-      metric: 'rsi_divergence_oscillators',
+      metric: 'Alıcı / Satıcı Gücü',
       field: 'momentum_state',
-      value: `RSI=${assessment.keyMetrics?.rsi?.toFixed(1) ?? '—'}, 5P Div=${assessment.keyMetrics?.rsiDivergence5P?.type || 'YOK'}`,
-      direction: assessment.keyMetrics?.rsiDivergence5P?.direction || 'NÖTR',
+      value: momDir === 'AL' ? 'Alıcılar güçleniyor' : momDir === 'SAT' ? 'Satıcılar baskın' : 'Dengeli',
+      direction: momDir,
       freshness: 'LIVE',
       status: 'LIVE',
       source: 'nexus_momentum_engine',
       isProxy: false,
       quality: freshnessScore,
       sampleSize: closedCandles.length,
-      interpretation: assessment.keyMetrics?.rsiDivergence5P?.detail || 'Kapanmış mum momentum durumu.',
+      interpretation: momText,
     },
     {
       ...baseEv,
       id: 'ev_structure',
       family: 'Structure',
-      metric: 'smc_sr_plan',
+      metric: 'Risk ve Kazanç Dengesi',
       field: 'structure_levels',
-      value: tp ? `Giriş $${tp.entry} | SL $${tp.stopLoss} | TP1 $${tp.tp1}` : null,
+      value: tp && direction !== 'NO_TRADE' ? `Giriş ${formatPricePlain(tp.entry)} · Koruma ${stopFmt} · Hedef ${formatPricePlain(tp.tp1)}` : 'Aktif plan yok',
       direction: direction === 'LONG' ? 'AL' : direction === 'SHORT' ? 'SAT' : 'NÖTR',
       freshness: 'LIVE',
       status: 'LIVE',
@@ -580,31 +716,34 @@ export async function buildDecisionSnapshot(
       isProxy: false,
       quality: freshnessScore,
       sampleSize: closedCandles.length,
-      interpretation: `Brüt R/R=${grossRR ?? '—'}, Net R/R=${netRR ?? '—'}`,
+      interpretation:
+        netRR !== null
+          ? `Masraflar düşüldükten sonra olası kazanç, göze alınan riskin ${netRR} katı.`
+          : 'Şu an risk-kazanç dengesi uygun görünmüyor.',
     },
     {
       ...baseEv,
       id: 'ev_flow',
       family: 'Flow',
-      metric: 'closed_rvol_spread',
+      metric: 'İşlem Hacmi ve Canlılık',
       field: 'flow_liquidity',
-      value: `Kapalı RVOL=${closedRvol ?? '—'}x${openPreview !== null ? ` (Açık önizleme: ${openPreview}x)` : ''}, Spread=${tickerInfo.spreadBps ?? '—'} bps`,
-      direction: closedRvol !== null && closedRvol >= 1.2 ? (assessment.supertrendSignal?.direction || 'NÖTR') : 'NÖTR',
+      value: closedRvol !== null ? `Ortalamanın ${closedRvol} katı` : 'Veri bekleniyor',
+      direction: flowDir,
       freshness: tickerInfo.spreadBps !== null ? 'LIVE' : 'DEGRADED',
       status: tickerInfo.spreadBps !== null ? 'LIVE' : 'DEGRADED',
       source: provider,
       isProxy: false,
       quality: tickerInfo.spreadBps !== null ? 0.95 : 0.6,
       sampleSize: 20,
-      interpretation: 'RVOL yalnızca kapanmış mumlardan hesaplanır; açık mum önizlemesi teyit sayılmaz.',
+      interpretation: flowText,
     },
     {
       ...baseEv,
       id: 'ev_volatility',
       family: 'Volatility',
-      metric: 'regime_adx_chop',
+      metric: 'Piyasa Sakinliği / Dalgalanma',
       field: 'volatility_regime',
-      value: `Rejim=${assessment.regime}, ADX=${assessment.keyMetrics?.adx?.toFixed(1) ?? '—'}, Chop=${assessment.keyMetrics?.choppiness?.toFixed(1) ?? '—'}`,
+      value: assessment.regime === 'CHOP' ? 'Yatay / Kararsız' : assessment.regime === 'EXPANSION' ? 'Hızlı Dalgalı' : 'Düzenli Akış',
       direction: 'NÖTR',
       freshness: 'LIVE',
       status: 'LIVE',
@@ -612,18 +751,22 @@ export async function buildDecisionSnapshot(
       isProxy: false,
       quality: freshnessScore,
       sampleSize: closedCandles.length,
-      interpretation: assessment.regimeModeNote || 'Volatilite ve trend sıkışma durumu.',
+      interpretation: volText,
     },
     {
       ...baseEv,
       id: 'ev_derivatives',
       family: 'Derivatives',
-      metric: 'funding_oi_ls_taker',
+      metric: 'Piyasa Yoğunluğu',
       field: 'derivatives_crowding',
       value:
         marketType === 'SPOT'
           ? null
-          : `FundingZ=${derivatives.fundingZScore ?? 'MISSING'}, OIΔ=${derivatives.openInterestDeltaPct ?? 'MISSING'}%, L/S=${derivatives.longShortRatio ?? 'MISSING'}, Taker=${derivatives.takerBuySellRatio ?? 'MISSING'}`,
+          : derivatives.fundingZScore === null
+          ? null
+          : Math.abs(derivatives.fundingZScore) > 2
+          ? 'Aşırı tek yönlü yığılma'
+          : 'Dengeli seyir',
       direction:
         marketType === 'SPOT' || derivatives.fundingZScore === null
           ? 'MISSING'
@@ -638,19 +781,16 @@ export async function buildDecisionSnapshot(
       isProxy: false,
       quality: marketType === 'SPOT' ? 0 : Math.max(0.2, 1 - derivatives.missing.length * 0.2),
       sampleSize: derivatives.fundingSampleSize || null,
-      interpretation:
-        marketType === 'SPOT'
-          ? 'Spot piyasada vadeli türev metrikleri uygulanmaz (NOT_APPLICABLE).'
-          : 'Gerçek tarihsel funding/OI/LS/taker örneklemi; eksik alanlar null/MISSING bırakılır.',
+      interpretation: derivText,
       missingReason: marketType === 'SPOT' ? 'NOT_APPLICABLE_SPOT' : derivatives.missing.join(', ') || undefined,
     },
     {
       ...baseEv,
       id: 'ev_macro',
       family: 'Macro',
-      metric: 'shared_macro_context',
+      metric: 'Genel Piyasa Havası',
       field: 'macro_regime',
-      value: `BTC.D=${macroContext.btcDominancePct ?? '—'}%, BTCDOM=${macroContext.btcDomFuturesIndex ?? '—'} puan, F&G=${macroContext.fearGreedValue ?? '—'}, Rotasyon=${macroContext.rotationState}`,
+      value: `Hava: ${macroContext.fearGreedLabel} (${macroContext.fearGreedValue ?? '—'}/100) · BTC Payı: ${macroContext.btcDominancePct ?? '—'}%`,
       direction: macroContext.marketTone === 'RISK_ON' ? 'AL' : macroContext.marketTone === 'RISK_OFF' ? 'SAT' : 'NÖTR',
       freshness: macroContext.sources.length > 0 ? 'LIVE' : 'OFFLINE',
       status: macroContext.sources.length > 0 ? 'LIVE' : 'OFFLINE',
@@ -658,15 +798,15 @@ export async function buildDecisionSnapshot(
       isProxy: false,
       quality: macroContext.missing.length === 0 ? 0.95 : 0.7,
       sampleSize: macroContext.horizons.daily.barCount || null,
-      interpretation: `1D: ${macroContext.horizons.daily.direction}, 1W: ${macroContext.horizons.weekly.direction}, 1M: ${macroContext.horizons.monthly.direction}`,
+      interpretation: `4 Saatlik: ${macroContext.horizons.fourHour?.direction || '—'} · Günlük: ${macroContext.horizons.daily.direction} · Haftalık: ${macroContext.horizons.weekly.direction}`,
     },
     {
       ...baseEv,
       id: 'ev_quant',
       family: 'Quant',
-      metric: 'calibration_and_score',
+      metric: 'Genel Uyum Puanı',
       field: 'quant_validation',
-      value: `Gösterge Skoru=${assessment.unifiedScore}/100 (${assessment.finalClass}) · Kalibrasyon=YOK`,
+      value: `${assessment.unifiedScore}/100 (${assessment.finalClass})`,
       direction: assessment.finalClass.includes('AL') ? 'AL' : assessment.finalClass.includes('SAT') ? 'SAT' : 'NÖTR',
       freshness: 'LIVE',
       status: 'LIVE',
@@ -674,7 +814,7 @@ export async function buildDecisionSnapshot(
       isProxy: false,
       quality: 0.5,
       sampleSize: 0,
-      interpretation: 'Ham gösterge skoru olasılık değildir; OOS kalibrasyon olmadan kazanma yüzdesi üretilmez.',
+      interpretation: 'Bu puan göstergelerin şu anki uyumunu ölçer; geleceği kesin olarak garanti etmez.',
     },
   ];
 
@@ -722,6 +862,7 @@ export async function buildDecisionSnapshot(
     derivatives,
     macroContext,
     assessment,
+    utNadaraya,
   };
 
   if (snapshotStore.size > 120) {

@@ -1,0 +1,134 @@
+[
+  {
+    "id": "pos_mx92dsj9_og9l",
+    "symbol": "ETHUSDT",
+    "marketType": "SPOT",
+    "side": "LONG",
+    "mode": "MANUAL",
+    "status": "OPEN",
+    "initialQuantity": 1,
+    "remainingQuantity": 1,
+    "avgEntryPrice": 3000,
+    "totalEntryFeeUsdt": 0,
+    "realizedPnlUsdt": 0,
+    "stopLoss": null,
+    "tp1": null,
+    "tp2": null,
+    "note": "",
+    "snapshotId": null,
+    "createdAt": "2026-12-04T14:13:45.525Z",
+    "updatedAt": "2026-12-04T14:13:45.525Z",
+    "closedAt": null,
+    "auditLog": [
+      {
+        "at": "2026-12-04T14:13:45.525Z",
+        "action": "CREATED",
+        "detail": "1 adet, alış $3000"
+      }
+    ]
+  },
+  {
+    "id": "pos_mx92ds5c_noea",
+    "symbol": "BTCUSDT",
+    "marketType": "SPOT",
+    "side": "LONG",
+    "mode": "PAPER",
+    "status": "OPEN",
+    "initialQuantity": 2,
+    "remainingQuantity": 1,
+    "avgEntryPrice": 50000,
+    "totalEntryFeeUsdt": 0,
+    "realizedPnlUsdt": 5000,
+    "stopLoss": 48000,
+    "tp1": 55000,
+    "tp2": 60000,
+    "note": "unit test",
+    "snapshotId": null,
+    "createdAt": "2026-12-04T14:13:45.024Z",
+    "updatedAt": "2026-12-04T14:13:45.024Z",
+    "closedAt": null,
+    "auditLog": [
+      {
+        "at": "2026-12-04T14:13:45.024Z",
+        "action": "CREATED",
+        "detail": "2 adet, alış $50000"
+      },
+      {
+        "at": "2026-12-04T14:13:45.024Z",
+        "action": "PARTIAL_OR_FULL_CLOSE",
+        "detail": "1 adet $55000 fiyatından kapatıldı (Net sonuç: $5000.00)"
+      }
+    ]
+  },
+  {
+    "id": "pos_mx8zhk3n_qzk7",
+    "symbol": "ETHUSDT",
+    "marketType": "SPOT",
+    "side": "LONG",
+    "mode": "MANUAL",
+    "status": "CLOSED",
+    "initialQuantity": 1,
+    "remainingQuantity": 0,
+    "avgEntryPrice": 3000,
+    "totalEntryFeeUsdt": 0,
+    "realizedPnlUsdt": 48981.4,
+    "stopLoss": null,
+    "tp1": null,
+    "tp2": null,
+    "note": "",
+    "snapshotId": null,
+    "createdAt": "2026-12-04T12:52:42.371Z",
+    "updatedAt": "2026-12-04T14:02:36.850Z",
+    "closedAt": "2026-12-04T14:02:36.850Z",
+    "auditLog": [
+      {
+        "at": "2026-12-04T12:52:42.371Z",
+        "action": "CREATED",
+        "detail": "1 adet, alış $3000"
+      },
+      {
+        "at": "2026-12-04T14:02:36.850Z",
+        "action": "PARTIAL_OR_FULL_CLOSE",
+        "detail": "1 adet $51981.4 fiyatından kapatıldı (Net sonuç: $48981.40)"
+      }
+    ]
+  },
+  {
+    "id": "pos_mx8zhjmm_nwki",
+    "symbol": "BTCUSDT",
+    "marketType": "SPOT",
+    "side": "LONG",
+    "mode": "PAPER",
+    "status": "CLOSED",
+    "initialQuantity": 2,
+    "remainingQuantity": 0,
+    "avgEntryPrice": 50000,
+    "totalEntryFeeUsdt": 0,
+    "realizedPnlUsdt": 6981.4,
+    "stopLoss": 48000,
+    "tp1": 55000,
+    "tp2": 60000,
+    "note": "unit test",
+    "snapshotId": null,
+    "createdAt": "2026-12-04T12:52:41.758Z",
+    "updatedAt": "2026-12-04T14:02:38.505Z",
+    "closedAt": "2026-12-04T14:02:38.505Z",
+    "auditLog": [
+      {
+        "at": "2026-12-04T12:52:41.758Z",
+        "action": "CREATED",
+        "detail": "2 adet, alış $50000"
+      },
+      {
+        "at": "2026-12-04T12:52:41.758Z",
+        "action": "PARTIAL_OR_FULL_CLOSE",
+        "detail": "1 adet $55000 fiyatından kapatıldı (Net sonuç: $5000.00)"
+      },
+      {
+        "at": "2026-12-04T14:02:38.505Z",
+        "action": "PARTIAL_OR_FULL_CLOSE",
+        "detail": "1 adet $51981.4 fiyatından kapatıldı (Net sonuç: $1981.40)"
+      }
+    ]
+  }
+]

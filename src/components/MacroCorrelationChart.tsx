@@ -4,6 +4,7 @@ import { Candle, MacroCorrelationSummary } from '../types/nexus';
 
 type CorrelationWindowDays = 7 | 14 | 30;
 type CorrelationPairKey = 'BTCD_USDTD' | 'BTC_USDTD' | 'BTCD_OTHERSD' | 'BTC_DXY';
+type ChartViewMode = 'CURVES' | 'SPREAD';
 
 interface MacroCorrelationChartProps {
   btcdomCandles?: Candle[];
@@ -23,6 +24,9 @@ interface AlignedPoint {
   bRaw: number;
   aPct: number;
   bPct: number;
+  spreadPct: number;
+  spreadEmaPct: number;
+  bExact: boolean;
 }
 
 const PAIR_META: Record<
@@ -59,25 +63,44 @@ const PAIR_META: Record<
   },
 };
 
-function interpolateValueAtTime(candles: Candle[], targetTime: number): number | null {
-  if (candles.length === 0) return null;
-  if (targetTime <= candles[0].time) return candles[0].close;
-  if (targetTime >= candles[candles.length - 1].time) return candles[candles.length - 1].close;
+function toUtcDayStart(tsSec: number): number {
+  return Math.floor(tsSec / 86400) * 86400;
+}
 
-  let lo = 0;
-  let hi = candles.length - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (candles[mid].time <= targetTime) lo = mid;
-    else hi = mid;
+function getMedianIntervalSec(candles: Candle[]): number {
+  if (candles.length < 3) return 86400;
+  const diffs: number[] = [];
+  for (let i = 1; i < Math.min(candles.length, 40); i++) {
+    const d = candles[i].time - candles[i - 1].time;
+    if (d > 0) diffs.push(d);
   }
+  if (diffs.length === 0) return 86400;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)];
+}
 
-  const c0 = candles[lo];
-  const c1 = candles[hi];
-  const dt = c1.time - c0.time;
-  if (dt <= 0) return c0.close;
-  const ratio = (targetTime - c0.time) / dt;
-  return c0.close + (c1.close - c0.close) * ratio;
+function getCloseAtUtcBucket(
+  candles: Candle[],
+  bucketStartSec: number,
+  bucketSpanSec: number
+): { close: number; exact: boolean } | null {
+  if (!candles || candles.length === 0) return null;
+  const bucketEnd = bucketStartSec + bucketSpanSec - 1;
+  let bestSame: Candle | null = null;
+  let latestPrior: Candle | null = null;
+  for (const c of candles) {
+    if (c.time <= bucketEnd) {
+      latestPrior = c;
+      if (c.time >= bucketStartSec) {
+        bestSame = c;
+      }
+    } else {
+      break;
+    }
+  }
+  if (bestSame) return { close: bestSame.close, exact: true };
+  if (latestPrior) return { close: latestPrior.close, exact: false };
+  return null;
 }
 
 function pearsonCorrelation(xs: number[], ys: number[]): number {
@@ -105,6 +128,9 @@ function pearsonCorrelation(xs: number[], ys: number[]): number {
   return den > 1e-12 ? num / den : 0;
 }
 
+const formatUtcShort = d3.utcFormat('%d.%m');
+const formatUtcFull = d3.utcFormat('%d.%m.%Y UTC');
+
 export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
   btcdomCandles,
   usdtdCandles,
@@ -121,6 +147,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
   const [hovered, setHovered] = useState<AlignedPoint | null>(null);
   const [windowDays, setWindowDays] = useState<CorrelationWindowDays>(14);
   const [pairKey, setPairKey] = useState<CorrelationPairKey>('BTCD_USDTD');
+  const [viewMode, setViewMode] = useState<ChartViewMode>('CURVES');
 
   useEffect(() => {
     const el = containerRef.current;
@@ -144,64 +171,93 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
   }, [pairKey, btcdomCandles, usdtdCandles, btcCandles, othersdCandles, dxyCandles]);
 
   const analysis = useMemo(() => {
-    if (!seriesA || !seriesB || seriesA.length < 8 || seriesB.length < 6) {
+    if (!seriesA || !seriesB || seriesA.length < 6 || seriesB.length < 5) {
       return null;
     }
 
     const sortedA = [...seriesA].sort((a, b) => a.time - b.time);
     const sortedB = [...seriesB].sort((a, b) => a.time - b.time);
 
-    const endTs = Math.min(
-      sortedA[sortedA.length - 1].time,
-      sortedB[sortedB.length - 1].time + 86400
+    const medDtA = getMedianIntervalSec(sortedA);
+    const medDtB = getMedianIntervalSec(sortedB);
+    const hasDailySeries = medDtA >= 43200 || medDtB >= 43200;
+    // Use clean UTC daily buckets whenever either series is daily OR window is 14g/30g; 4H only for pure 4H intraday 7g pair
+    const stepSec = !hasDailySeries && windowDays === 7 ? 14400 : 86400;
+
+    const endA = sortedA[sortedA.length - 1].time;
+    const endB = sortedB[sortedB.length - 1].time;
+    const anchorEndRaw = Math.min(endA, endB + (hasDailySeries ? 3 * 86400 : 86400));
+    const anchorEnd = stepSec === 86400 ? toUtcDayStart(anchorEndRaw) : Math.floor(anchorEndRaw / stepSec) * stepSec;
+    const earliestAvailable = Math.max(
+      toUtcDayStart(sortedA[0].time),
+      toUtcDayStart(sortedB[0].time)
     );
-    const startTs = endTs - windowDays * 86400;
+    const desiredStart = anchorEnd - windowDays * 86400;
+    const startTs = Math.max(desiredStart, earliestAvailable);
 
-    let windowBars = sortedA.filter((c) => c.time >= startTs && c.time <= endTs);
-    if (windowBars.length < 6) {
-      windowBars = sortedA.slice(-Math.min(sortedA.length, 24));
+    const rawBuckets: { time: number; aRaw: number; bRaw: number; bExact: boolean }[] = [];
+    for (let ts = startTs; ts <= anchorEnd; ts += stepSec) {
+      const aRes = getCloseAtUtcBucket(sortedA, ts, stepSec);
+      const bRes = getCloseAtUtcBucket(sortedB, ts, stepSec);
+      if (aRes && bRes && aRes.close > 0 && bRes.close > 0) {
+        rawBuckets.push({
+          time: ts,
+          aRaw: aRes.close,
+          bRaw: bRes.close,
+          bExact: bRes.exact,
+        });
+      }
     }
-    if (windowBars.length < 5) return null;
 
-    const baseA = windowBars[0].close;
-    const baseB = interpolateValueAtTime(sortedB, windowBars[0].time);
-    if (!baseA || !baseB || baseA <= 0 || baseB <= 0) return null;
+    if (rawBuckets.length < 5) return null;
+
+    const baseA = rawBuckets[0].aRaw;
+    const baseB = rawBuckets[0].bRaw;
+    if (baseA <= 0 || baseB <= 0) return null;
 
     const points: AlignedPoint[] = [];
-    for (const bar of windowBars) {
-      const bVal = interpolateValueAtTime(sortedB, bar.time);
-      if (bVal === null || !Number.isFinite(bVal)) continue;
-      points.push({
-        time: bar.time,
-        date: new Date(bar.time * 1000),
-        aRaw: bar.close,
-        bRaw: bVal,
-        aPct: Number((((bar.close - baseA) / baseA) * 100).toFixed(2)),
-        bPct: Number((((bVal - baseB) / baseB) * 100).toFixed(2)),
-      });
-    }
+    let emaSpread = 0;
+    const alpha = 2 / (5 + 1);
 
-    if (points.length < 5) return null;
+    rawBuckets.forEach((b, idx) => {
+      const aPct = Number((((b.aRaw - baseA) / baseA) * 100).toFixed(2));
+      const bPct = Number((((b.bRaw - baseB) / baseB) * 100).toFixed(2));
+      const spreadPct = Number((aPct - bPct).toFixed(2));
+      emaSpread = idx === 0 ? spreadPct : alpha * spreadPct + (1 - alpha) * emaSpread;
+      points.push({
+        time: b.time,
+        date: new Date(b.time * 1000),
+        aRaw: b.aRaw,
+        bRaw: b.bRaw,
+        aPct,
+        bPct,
+        spreadPct,
+        spreadEmaPct: Number(emaSpread.toFixed(2)),
+        bExact: b.bExact,
+      });
+    });
 
     const logA: number[] = [];
     const logB: number[] = [];
     for (let i = 1; i < points.length; i++) {
-      const a0 = points[i - 1].aRaw;
-      const a1 = points[i].aRaw;
-      const b0 = points[i - 1].bRaw;
-      const b1 = points[i].bRaw;
-      if (a0 > 0 && a1 > 0 && b0 > 0 && b1 > 0) {
-        logA.push(Math.log(a1 / a0));
-        logB.push(Math.log(b1 / b0));
+      const p0 = points[i - 1];
+      const p1 = points[i];
+      // Skip zero-change carry-forward weekend days (DXY) for unbiased log-return correlation
+      if (!p1.bExact && Math.abs(p1.bRaw - p0.bRaw) < 1e-12) continue;
+      if (p0.aRaw > 0 && p1.aRaw > 0 && p0.bRaw > 0 && p1.bRaw > 0) {
+        logA.push(Math.log(p1.aRaw / p0.aRaw));
+        logB.push(Math.log(p1.bRaw / p0.bRaw));
       }
     }
     if (logA.length < 4) return null;
+
     const sampleCount = logA.length;
     const corr = Number(pearsonCorrelation(logA, logB).toFixed(2));
-
     const last = points[points.length - 1];
     const aChg = last.aPct;
     const bChg = last.bPct;
+    const actualSpanDays = Math.max(1, Math.round((last.time - points[0].time) / 86400));
+    const dateSpanLabel = `${formatUtcShort(points[0].date)} – ${formatUtcShort(last.date)} UTC · ${actualSpanDays} Gün`;
 
     let suitability: {
       badge: string;
@@ -214,31 +270,31 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         suitability = {
           badge: 'ALTCOİN RALLİSİNE UYGUN',
           tone: 'BULL',
-          explanation: `${windowDays}g r=${corr >= 0 ? '+' : ''}${corr}: Hem BTC.D (%${aChg}) hem USDT.D (%${bChg}) düşüyor — stablecoin nakdi doğrudan altcoinlere akıyor.`,
+          explanation: `${actualSpanDays}g r=${corr >= 0 ? '+' : ''}${corr}: Hem BTC.D (%${aChg}) hem USDT.D (%${bChg}) düşüyor — stablecoin nakdi doğrudan altcoinlere akıyor.`,
         };
       } else if (bChg <= -0.25 && aChg <= 0.5) {
         suitability = {
           badge: 'ALTCOİN ROTASYONU AKTİF',
           tone: 'ROTATION',
-          explanation: `${windowDays}g r=${corr >= 0 ? '+' : ''}${corr}: Stablecoin payı geriliyor (USDT.D %${bChg}) — seçili güçlü altcoinlerde AL fırsatları öne çıkıyor.`,
+          explanation: `${actualSpanDays}g r=${corr >= 0 ? '+' : ''}${corr}: Stablecoin payı geriliyor (USDT.D %${bChg}) — seçili güçlü altcoinlerde AL fırsatları öne çıkıyor.`,
         };
       } else if (bChg >= 0.35 && aChg >= 0.35) {
         suitability = {
           badge: 'RİSK-OFF · NAKDE KAÇIŞ',
           tone: 'BEAR',
-          explanation: `${windowDays}g r=${corr >= 0 ? '+' : ''}${corr}: Hem BTC.D (+%${aChg}) hem USDT.D (+%${bChg}) yükseliyor — altcoinlerden nakde çıkış baskısı hakim.`,
+          explanation: `${actualSpanDays}g r=${corr >= 0 ? '+' : ''}${corr}: Hem BTC.D (+%${aChg}) hem USDT.D (+%${bChg}) yükseliyor — altcoinlerden nakde çıkış baskısı hakim.`,
         };
       } else if (aChg > 0.55 && bChg < 0.25) {
         suitability = {
           badge: 'BTC LİDERLİĞİ',
           tone: 'NEUTRAL',
-          explanation: `${windowDays}g r=${corr >= 0 ? '+' : ''}${corr}: BTC.D güçlenirken (+%${aChg}) USDT.D zayıflıyor (%${bChg}) — yükselişi Bitcoin domine ediyor.`,
+          explanation: `${actualSpanDays}g r=${corr >= 0 ? '+' : ''}${corr}: BTC.D güçlenirken (+%${aChg}) USDT.D zayıflıyor (%${bChg}) — yükselişi Bitcoin domine ediyor.`,
         };
       } else {
         suitability = {
           badge: 'DENGE / BEKLEME REJİMİ',
           tone: 'NEUTRAL',
-          explanation: `${windowDays}g r=${corr >= 0 ? '+' : ''}${corr}: BTC.D (%${aChg >= 0 ? '+' : ''}${aChg}) ve USDT.D (%${bChg >= 0 ? '+' : ''}${bChg}) dengede — yön teyidi izleniyor.`,
+          explanation: `${actualSpanDays}g r=${corr >= 0 ? '+' : ''}${corr}: BTC.D (%${aChg >= 0 ? '+' : ''}${aChg}) ve USDT.D (%${bChg >= 0 ? '+' : ''}${bChg}) dengede — yön teyidi izleniyor.`,
         };
       }
     } else if (pairKey === 'BTC_USDTD') {
@@ -246,19 +302,19 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         suitability = {
           badge: 'SAĞLIKLI BTC RALLİSİ',
           tone: 'BULL',
-          explanation: `${windowDays}g ters korelasyon r=${corr}: BTC yükselirken (+%${aChg}) USDT.D düşüyor (%${bChg}) — gerçek spot/nakit girişi teyitli.`,
+          explanation: `${actualSpanDays}g ters korelasyon r=${corr}: BTC yükselirken (+%${aChg}) USDT.D düşüyor (%${bChg}) — gerçek spot/nakit girişi teyitli.`,
         };
       } else if (aChg < -0.5 && bChg > 0.3) {
         suitability = {
           badge: 'TEYİTLİ RİSK-OFF DÜŞÜŞÜ',
           tone: 'BEAR',
-          explanation: `${windowDays}g r=${corr}: BTC geri çekilirken (%${aChg}) USDT.D tırmanıyor (+%${bChg}) — piyasa savunmada, SAT sinyalleri öncelikli.`,
+          explanation: `${actualSpanDays}g r=${corr}: BTC geri çekilirken (%${aChg}) USDT.D tırmanıyor (+%${bChg}) — piyasa savunmada, SAT sinyalleri öncelikli.`,
         };
       } else {
         suitability = {
           badge: 'KISMİ AYRIŞMA',
           tone: 'NEUTRAL',
-          explanation: `${windowDays}g r=${corr}: BTC (%${aChg >= 0 ? '+' : ''}${aChg}) ile USDT.D (%${bChg >= 0 ? '+' : ''}${bChg}) arasındaki ters ilişki izleniyor.`,
+          explanation: `${actualSpanDays}g r=${corr}: BTC (%${aChg >= 0 ? '+' : ''}${aChg}) ile USDT.D (%${bChg >= 0 ? '+' : ''}${bChg}) arasındaki ters ilişki izleniyor.`,
         };
       }
     } else if (pairKey === 'BTCD_OTHERSD') {
@@ -266,19 +322,19 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         suitability = {
           badge: 'OTHERS.D ALTCOİN ÇIKIŞI',
           tone: 'BULL',
-          explanation: `${windowDays}g r=${corr}: OTHERS.D (+%${bChg}) yükselirken BTC.D (%${aChg}) gevşiyor — sermaye doğrudan altcoin sepetine kayıyor.`,
+          explanation: `${actualSpanDays}g r=${corr}: OTHERS.D (+%${bChg}) yükselirken BTC.D (%${aChg}) gevşiyor — sermaye doğrudan altcoin sepetine kayıyor.`,
         };
       } else if (aChg > 0.4 && bChg < -0.4) {
         suitability = {
           badge: 'ALTCOİNLERDE BASKI (BTC.D↑)',
           tone: 'BEAR',
-          explanation: `${windowDays}g r=${corr}: BTC.D (+%${aChg}) tırmanırken OTHERS.D (%${bChg}) eriyor — altcoin long pozisyonlarda sıkı stop şart.`,
+          explanation: `${actualSpanDays}g r=${corr}: BTC.D (+%${aChg}) tırmanırken OTHERS.D (%${bChg}) eriyor — altcoin long pozisyonlarda sıkı stop şart.`,
         };
       } else {
         suitability = {
           badge: 'SEKTÖREL DENGE',
           tone: 'NEUTRAL',
-          explanation: `${windowDays}g r=${corr}: BTC.D (%${aChg >= 0 ? '+' : ''}${aChg}) vs OTHERS.D (%${bChg >= 0 ? '+' : ''}${bChg}) sermaye dağılımı yatay.`,
+          explanation: `${actualSpanDays}g r=${corr}: BTC.D (%${aChg >= 0 ? '+' : ''}${aChg}) vs OTHERS.D (%${bChg >= 0 ? '+' : ''}${bChg}) sermaye dağılımı yatay.`,
         };
       }
     } else {
@@ -286,24 +342,24 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         suitability = {
           badge: 'DXY DESTEKLİ YÜKSELİŞ',
           tone: 'BULL',
-          explanation: `${windowDays}g r=${corr}: Dolar Endeksi DXY (%${bChg}) gevşerken BTC (+%${aChg}) güçleniyor — makro likidite rüzgarı arkada.`,
+          explanation: `${actualSpanDays}g r=${corr}: Dolar Endeksi DXY (%${bChg}) gevşerken BTC (+%${aChg}) güçleniyor — makro likidite rüzgarı arkada.`,
         };
       } else if (bChg > 0.25 && aChg < -0.3) {
         suitability = {
           badge: 'DXY MAKRO BASKISI',
           tone: 'BEAR',
-          explanation: `${windowDays}g r=${corr}: DXY (+%${bChg}) yükselirken BTC (%${aChg}) baskılanıyor — küresel dolar sıkılaşması risk-off üretiyor.`,
+          explanation: `${actualSpanDays}g r=${corr}: DXY (+%${bChg}) yükselirken BTC (%${aChg}) baskılanıyor — küresel dolar sıkılaşması risk-off üretiyor.`,
         };
       } else {
         suitability = {
           badge: 'MAKRO NÖTR',
           tone: 'NEUTRAL',
-          explanation: `${windowDays}g r=${corr}: BTC (%${aChg >= 0 ? '+' : ''}${aChg}) ile DXY (%${bChg >= 0 ? '+' : ''}${bChg}) paralel konsolidasyonda.`,
+          explanation: `${actualSpanDays}g r=${corr}: BTC (%${aChg >= 0 ? '+' : ''}${aChg}) ile DXY (%${bChg >= 0 ? '+' : ''}${bChg}) paralel konsolidasyonda.`,
         };
       }
     }
 
-    return { points, corr, sampleCount, aChg, bChg, suitability };
+    return { points, corr, sampleCount, aChg, bChg, dateSpanLabel, actualSpanDays, suitability };
   }, [seriesA, seriesB, windowDays, pairKey]);
 
   useEffect(() => {
@@ -312,8 +368,8 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
 
     const { points } = analysis;
     const isDark = theme === 'dark';
-    const height = 220;
-    const margin = { top: 14, right: 14, bottom: 26, left: 44 };
+    const height = 228;
+    const margin = { top: 14, right: 16, bottom: 28, left: 46 };
     const innerW = Math.max(180, width - margin.left - margin.right);
     const innerH = height - margin.top - margin.bottom;
 
@@ -323,9 +379,13 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
     const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
 
     const xExtent = d3.extent(points, (d) => d.date) as [Date, Date];
-    const xScale = d3.scaleTime().domain(xExtent).range([0, innerW]);
+    const xScale = d3.scaleUtc().domain(xExtent).range([0, innerW]);
 
-    const allVals = points.flatMap((d) => [d.aPct, d.bPct, 0]);
+    const allVals =
+      viewMode === 'SPREAD'
+        ? points.flatMap((d) => [d.spreadPct, d.spreadEmaPct, 0])
+        : points.flatMap((d) => [d.aPct, d.bPct, 0]);
+
     const minVal = d3.min(allVals) ?? -2;
     const maxVal = d3.max(allVals) ?? 2;
     const pad = Math.max((maxVal - minVal) * 0.16, 0.4);
@@ -342,14 +402,14 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         .attr('y', zeroY)
         .attr('width', innerW)
         .attr('height', innerH - zeroY)
-        .attr('fill', isDark ? 'rgba(16,185,129,0.05)' : 'rgba(16,185,129,0.06)');
+        .attr('fill', isDark ? 'rgba(16,185,129,0.045)' : 'rgba(16,185,129,0.055)');
 
       g.append('rect')
         .attr('x', 0)
         .attr('y', 0)
         .attr('width', innerW)
         .attr('height', zeroY)
-        .attr('fill', isDark ? 'rgba(244,63,94,0.04)' : 'rgba(244,63,94,0.04)');
+        .attr('fill', isDark ? 'rgba(244,63,94,0.035)' : 'rgba(244,63,94,0.04)');
     }
 
     const yTicks = yScale.ticks(5);
@@ -364,6 +424,32 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
       .attr('stroke', isDark ? 'rgba(148,163,184,0.1)' : 'rgba(15,23,42,0.08)')
       .attr('stroke-width', 1);
 
+    // Unique UTC day ticks so dates never duplicate or shift across browser timezones
+    const uniqueDayDates: Date[] = [];
+    const seenLabels = new Set<string>();
+    for (const pt of points) {
+      const lbl = formatUtcShort(pt.date);
+      if (!seenLabels.has(lbl)) {
+        seenLabels.add(lbl);
+        uniqueDayDates.push(new Date(toUtcDayStart(pt.time) * 1000));
+      }
+    }
+    const maxTicks = width < 460 ? 5 : 8;
+    const tickStride = Math.max(1, Math.ceil(uniqueDayDates.length / maxTicks));
+    const chosenTicks = uniqueDayDates.filter((_, i) => i % tickStride === 0 || i === uniqueDayDates.length - 1);
+
+    // Vertical grid lines matching chosen UTC days
+    g.selectAll('.v-grid')
+      .data(chosenTicks)
+      .enter()
+      .append('line')
+      .attr('x1', (d) => xScale(d))
+      .attr('x2', (d) => xScale(d))
+      .attr('y1', 0)
+      .attr('y2', innerH)
+      .attr('stroke', isDark ? 'rgba(148,163,184,0.06)' : 'rgba(15,23,42,0.05)')
+      .attr('stroke-width', 1);
+
     g.append('line')
       .attr('x1', 0)
       .attr('x2', innerW)
@@ -375,8 +461,8 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
 
     const xAxis = d3
       .axisBottom<Date>(xScale)
-      .ticks(width < 460 ? 4 : 7)
-      .tickFormat(d3.timeFormat('%d.%m'));
+      .tickValues(chosenTicks)
+      .tickFormat(formatUtcShort);
 
     const yAxis = d3
       .axisLeft<number>(yScale)
@@ -407,56 +493,118 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
           .style('font-size', '10px')
       );
 
-    const aArea = d3
-      .area<AlignedPoint>()
-      .x((d) => xScale(d.date))
-      .y0(zeroY)
-      .y1((d) => yScale(d.aPct))
-      .curve(d3.curveMonotoneX);
+    if (viewMode === 'SPREAD') {
+      const spreadArea = d3
+        .area<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y0(zeroY)
+        .y1((d) => yScale(d.spreadPct))
+        .curve(d3.curveMonotoneX);
 
-    g.append('path')
-      .datum(points)
-      .attr('fill', `${meta.aColor}1f`)
-      .attr('d', aArea);
+      g.append('path')
+        .datum(points)
+        .attr('fill', 'rgba(56,189,248,0.16)')
+        .attr('d', spreadArea);
 
-    const aLine = d3
-      .line<AlignedPoint>()
-      .x((d) => xScale(d.date))
-      .y((d) => yScale(d.aPct))
-      .curve(d3.curveMonotoneX);
+      const spreadLine = d3
+        .line<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y((d) => yScale(d.spreadPct))
+        .curve(d3.curveMonotoneX);
 
-    g.append('path')
-      .datum(points)
-      .attr('fill', 'none')
-      .attr('stroke', meta.aColor)
-      .attr('stroke-width', 2.2)
-      .attr('d', aLine);
+      g.append('path')
+        .datum(points)
+        .attr('fill', 'none')
+        .attr('stroke', '#38bdf8')
+        .attr('stroke-width', 2.3)
+        .attr('d', spreadLine);
 
-    const bLine = d3
-      .line<AlignedPoint>()
-      .x((d) => xScale(d.date))
-      .y((d) => yScale(d.bPct))
-      .curve(d3.curveMonotoneX);
+      const emaLine = d3
+        .line<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y((d) => yScale(d.spreadEmaPct))
+        .curve(d3.curveMonotoneX);
 
-    g.append('path')
-      .datum(points)
-      .attr('fill', 'none')
-      .attr('stroke', meta.bColor)
-      .attr('stroke-width', 2.2)
-      .attr('d', bLine);
+      g.append('path')
+        .datum(points)
+        .attr('fill', 'none')
+        .attr('stroke', '#f59e0b')
+        .attr('stroke-dasharray', '4 3')
+        .attr('stroke-width', 1.6)
+        .attr('d', emaLine);
+    } else {
+      // Divergence ribbon between A and B
+      const ribbon = d3
+        .area<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y0((d) => yScale(d.aPct))
+        .y1((d) => yScale(d.bPct))
+        .curve(d3.curveMonotoneX);
+
+      g.append('path')
+        .datum(points)
+        .attr('fill', isDark ? 'rgba(56,189,248,0.08)' : 'rgba(14,165,233,0.08)')
+        .attr('d', ribbon);
+
+      const aArea = d3
+        .area<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y0(zeroY)
+        .y1((d) => yScale(d.aPct))
+        .curve(d3.curveMonotoneX);
+
+      g.append('path')
+        .datum(points)
+        .attr('fill', `${meta.aColor}1c`)
+        .attr('d', aArea);
+
+      const aLine = d3
+        .line<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y((d) => yScale(d.aPct))
+        .curve(d3.curveMonotoneX);
+
+      g.append('path')
+        .datum(points)
+        .attr('fill', 'none')
+        .attr('stroke', meta.aColor)
+        .attr('stroke-width', 2.2)
+        .attr('d', aLine);
+
+      const bLine = d3
+        .line<AlignedPoint>()
+        .x((d) => xScale(d.date))
+        .y((d) => yScale(d.bPct))
+        .curve(d3.curveMonotoneX);
+
+      g.append('path')
+        .datum(points)
+        .attr('fill', 'none')
+        .attr('stroke', meta.bColor)
+        .attr('stroke-width', 2.2)
+        .attr('d', bLine);
+    }
 
     const lastPt = points[points.length - 1];
-    g.append('circle')
-      .attr('cx', xScale(lastPt.date))
-      .attr('cy', yScale(lastPt.aPct))
-      .attr('r', 3.5)
-      .attr('fill', meta.aColor);
+    if (viewMode === 'SPREAD') {
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yScale(lastPt.spreadPct))
+        .attr('r', 3.5)
+        .attr('fill', '#38bdf8');
+    } else {
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yScale(lastPt.aPct))
+        .attr('r', 3.5)
+        .attr('fill', meta.aColor);
 
-    g.append('circle')
-      .attr('cx', xScale(lastPt.date))
-      .attr('cy', yScale(lastPt.bPct))
-      .attr('r', 3.5)
-      .attr('fill', meta.bColor);
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yScale(lastPt.bPct))
+        .attr('r', 3.5)
+        .attr('fill', meta.bColor);
+    }
 
     const focusGroup = g.append('g').style('display', 'none');
     const focusLine = focusGroup
@@ -466,8 +614,18 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
       .attr('stroke', isDark ? 'rgba(226,232,240,0.35)' : 'rgba(15,23,42,0.3)')
       .attr('stroke-dasharray', '3 3');
 
-    const focusADot = focusGroup.append('circle').attr('r', 4).attr('fill', meta.aColor).attr('stroke', '#fff').attr('stroke-width', 1.2);
-    const focusBDot = focusGroup.append('circle').attr('r', 4).attr('fill', meta.bColor).attr('stroke', '#fff').attr('stroke-width', 1.2);
+    const focusADot = focusGroup
+      .append('circle')
+      .attr('r', 4)
+      .attr('fill', viewMode === 'SPREAD' ? '#38bdf8' : meta.aColor)
+      .attr('stroke', '#fff')
+      .attr('stroke-width', 1.2);
+    const focusBDot = focusGroup
+      .append('circle')
+      .attr('r', 4)
+      .attr('fill', viewMode === 'SPREAD' ? '#f59e0b' : meta.bColor)
+      .attr('stroke', '#fff')
+      .attr('stroke-width', 1.2);
 
     const bisectDate = d3.bisector<AlignedPoint, Date>((d) => d.date).center;
 
@@ -509,8 +667,8 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         const idx = Math.max(0, Math.min(points.length - 1, bisectDate(points, targetDate)));
         const pt = points[idx];
         const px = xScale(pt.date);
-        const pyA = yScale(pt.aPct);
-        const pyB = yScale(pt.bPct);
+        const pyA = yScale(viewMode === 'SPREAD' ? pt.spreadPct : pt.aPct);
+        const pyB = yScale(viewMode === 'SPREAD' ? pt.spreadEmaPct : pt.bPct);
         if (!Number.isFinite(px) || !Number.isFinite(pyA) || !Number.isFinite(pyB)) return;
 
         focusGroup.style('display', null);
@@ -519,7 +677,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         focusBDot.attr('cx', px).attr('cy', pyB);
         setHovered(pt);
       });
-  }, [analysis, width, theme, meta]);
+  }, [analysis, width, theme, meta, viewMode]);
 
   const badgeToneClass =
     analysis?.suitability.tone === 'BULL' || analysis?.suitability.tone === 'ROTATION'
@@ -536,11 +694,16 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         <div className="space-y-1 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-xs font-bold tracking-wide text-slate-900 dark:text-white">
-              ZAMANSAL ÇAPRAZ MAKRO KORELASYON (D3.js)
+              ZAMANSAL ÇAPRAZ MAKRO KORELASYON
             </h3>
             {analysis && (
               <span className={`px-2 py-0.5 rounded border font-mono text-[10px] font-bold ${badgeToneClass}`}>
                 {analysis.suitability.badge}
+              </span>
+            )}
+            {analysis && (
+              <span className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                {analysis.dateSpanLabel}
               </span>
             )}
           </div>
@@ -551,7 +714,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
           )}
         </div>
 
-        {/* Pair & Window Switchers */}
+        {/* Pair, Mode & Window Switchers */}
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-[10px] font-mono">
             {(Object.keys(PAIR_META) as CorrelationPairKey[]).map((k) => (
@@ -559,7 +722,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
                 key={k}
                 type="button"
                 onClick={() => setPairKey(k)}
-                className={`px-2 py-1 rounded cursor-pointer font-semibold transition-colors ${
+                className={`px-2 py-1 rounded cursor-pointer font-semibold transition-colors whitespace-nowrap ${
                   pairKey === k
                     ? 'bg-sky-600 text-white'
                     : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -570,6 +733,30 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
             ))}
           </div>
           <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-[10px] font-mono">
+            <button
+              type="button"
+              onClick={() => setViewMode('CURVES')}
+              className={`px-2 py-1 rounded cursor-pointer font-semibold whitespace-nowrap ${
+                viewMode === 'CURVES'
+                  ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              Eğriler
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('SPREAD')}
+              className={`px-2 py-1 rounded cursor-pointer font-semibold whitespace-nowrap ${
+                viewMode === 'SPREAD'
+                  ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              Ayrışma
+            </button>
+          </div>
+          <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-[10px] font-mono">
             {([7, 14, 30] as CorrelationWindowDays[]).map((d) => (
               <button
                 key={d}
@@ -577,7 +764,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
                 onClick={() => setWindowDays(d)}
                 className={`px-2 py-1 rounded cursor-pointer font-semibold ${
                   windowDays === d
-                    ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                    ? 'bg-sky-600 text-white'
                     : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
@@ -592,24 +779,47 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
       {analysis && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums border-y border-slate-100 dark:border-slate-800/70 py-1.5">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: meta.aColor }} />
-              {meta.aLabel}:{' '}
-              <strong>
-                {analysis.aChg >= 0 ? '+' : ''}
-                {analysis.aChg}%
-              </strong>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: meta.bColor }} />
-              {meta.bLabel}:{' '}
-              <strong>
-                {analysis.bChg >= 0 ? '+' : ''}
-                {analysis.bChg}%
-              </strong>
-            </span>
+            {viewMode === 'SPREAD' ? (
+              <>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block bg-sky-400" />
+                  Fark ({meta.aLabel} − {meta.bLabel}):{' '}
+                  <strong>
+                    {(analysis.points[analysis.points.length - 1]?.spreadPct ?? 0) >= 0 ? '+' : ''}
+                    {analysis.points[analysis.points.length - 1]?.spreadPct ?? 0}%
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-400" />
+                  5g EMA Trend:{' '}
+                  <strong>
+                    {(analysis.points[analysis.points.length - 1]?.spreadEmaPct ?? 0) >= 0 ? '+' : ''}
+                    {analysis.points[analysis.points.length - 1]?.spreadEmaPct ?? 0}%
+                  </strong>
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: meta.aColor }} />
+                  {meta.aLabel}:{' '}
+                  <strong>
+                    {analysis.aChg >= 0 ? '+' : ''}
+                    {analysis.aChg}%
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: meta.bColor }} />
+                  {meta.bLabel}:{' '}
+                  <strong>
+                    {analysis.bChg >= 0 ? '+' : ''}
+                    {analysis.bChg}%
+                  </strong>
+                </span>
+              </>
+            )}
             <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold">
-              r ({windowDays}g · n={analysis.sampleCount} log-getiri) = {analysis.corr >= 0 ? `+${analysis.corr}` : analysis.corr}
+              r ({analysis.actualSpanDays}g · n={analysis.sampleCount}) = {analysis.corr >= 0 ? `+${analysis.corr}` : analysis.corr}
             </span>
           </div>
           {correlations && (
@@ -629,17 +839,17 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         </div>
       ) : (
         <div ref={containerRef} className="w-full space-y-1.5">
-          <svg ref={svgRef} width={width} height={220} className="w-full block overflow-visible" />
+          <svg ref={svgRef} width={width} height={228} className="w-full block overflow-visible" />
           {activePt && (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800/70 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800/70 pt-2">
               <span>
-                Tarih: {d3.timeFormat('%d.%m %H:%M')(activePt.date)}
+                Tarih: {formatUtcFull(activePt.date)}
                 {correlations?.leadLagNote ? ` · ${correlations.leadLagNote}` : ''}
               </span>
               <span>
                 {meta.aLabel}: {activePt.aRaw.toFixed(2)} ({activePt.aPct >= 0 ? '+' : ''}
                 {activePt.aPct}%) · {meta.bLabel}: {activePt.bRaw.toFixed(2)} ({activePt.bPct >= 0 ? '+' : ''}
-                {activePt.bPct}%)
+                {activePt.bPct}%) · Fark: {activePt.spreadPct >= 0 ? '+' : ''}{activePt.spreadPct}%
               </span>
             </div>
           )}

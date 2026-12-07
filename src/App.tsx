@@ -43,8 +43,10 @@ import {
 import { FALLBACK_TOP_200_SYMBOLS } from './services/universe';
 import {
   computeSignalConfigHash,
+  getSettingsUpdatedAt,
   loadAiReports,
   loadCalibrationModel,
+  loadGlobalCalibration,
   loadPriceAlerts,
   loadScannerCache,
   loadScannerFilters,
@@ -55,6 +57,7 @@ import {
   loadWatchlist,
   saveAiReports,
   saveCalibrationModel,
+  saveGlobalCalibration,
   savePriceAlerts,
   saveScannerCache,
   saveScannerFilters,
@@ -91,7 +94,7 @@ import { MacroView } from './components/MacroView';
 import { AnalysisView } from './components/AnalysisView';
 import { AiAnalysisView } from './components/AiAnalysisView';
 import { AiCommanderView } from './components/ai/AiCommanderView';
-import { fetchAuthSession } from './services/aiCommander';
+import { fetchAiCalibration, fetchAuthSession } from './services/aiCommander';
 import { QuantIntelligenceView } from './components/QuantIntelligenceView';
 import { SettingsView } from './components/SettingsView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
@@ -126,6 +129,29 @@ export default function App() {
         if (s.weakPasswordWarning) setWeakPasswordWarning(true);
       })
       .catch(() => {});
+
+    // Hydrate real active AI/Global calibration profile from server if newer than local settings
+    fetchAiCalibration()
+      .then((res) => {
+        const prof = res?.profile;
+        if (!prof || prof.source === 'DEFAULT') return;
+        const serverTs = Date.parse(prof.updatedAt || '');
+        const localTs = getSettingsUpdatedAt();
+        if (!Number.isFinite(serverTs)) return;
+        if (localTs === 0 || serverTs > localTs + 1500) {
+          setSettings((prev) => {
+            const next: AppSettings = {
+              ...prev,
+              weights: prof.weights,
+              indicatorParams: prof.indicatorParams,
+              confidenceThreshold: prof.confidenceThreshold,
+            };
+            saveSettings(next, serverTs);
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
   }, []);
   const [activeTab, setActiveTab] = useState<TabKey>('GRAFİK');
   const [macroFocusAsset, setMacroFocusAsset] = useState<MacroAssetKey>('BTCDOM');
@@ -145,6 +171,9 @@ export default function App() {
   const [derivatives, setDerivatives] = useState<DerivativesData | null>(null);
   const [liveDepth, setLiveDepth] = useState<OrderBookDepthSnapshot | null>(null);
   const lastDepthUpdateRef = useRef<number>(0);
+  const activeChartReqIdRef = useRef<number>(0);
+  const activePairKeyRef = useRef<string>(`${symbol}|${timeframe}`);
+  activePairKeyRef.current = `${symbol}|${timeframe}`;
   const [liqTotals, setLiqTotals] = useState<{ symbol: string; buyUsd: number; sellUsd: number }>({
     symbol: 'BTCUSDT',
     buyUsd: 0,
@@ -244,6 +273,9 @@ export default function App() {
 
   const initialCache = useMemo(() => loadScannerCache(), []);
   const [scannerRows, setScannerRows] = useState<ScannerCoinRow[]>(initialCache.rows);
+  const scannerRowsRef = useRef<ScannerCoinRow[]>(initialCache.rows);
+  scannerRowsRef.current = scannerRows;
+  const scannerConfigHashRef = useRef<string>('');
   const [settledScannerRows, setSettledScannerRows] = useState<ScannerCoinRow[]>(initialCache.rows);
   const [lastScanAt, setLastScanAt] = useState<number | null>(initialCache.updatedAt);
   const [scanProgress, setScanProgress] = useState({
@@ -732,10 +764,15 @@ export default function App() {
 
   // Load Active Symbol & Timeframe Chart + HTF Context + Derivatives (12s max timeout)
   const loadActiveChart = useCallback(async () => {
+    const reqId = ++activeChartReqIdRef.current;
+    const reqPair = `${symbol}|${timeframe}`;
     setChartLoading(true);
     setChartError(null);
+    setLoadingHistory(false);
     const timeoutGuard = setTimeout(() => {
-      setChartLoading(false);
+      if (activeChartReqIdRef.current === reqId) {
+        setChartLoading(false);
+      }
     }, 12000);
 
     try {
@@ -748,6 +785,10 @@ export default function App() {
         symbol === 'BTCUSDT' ? Promise.resolve(null) : fetchFuturesKlines('BTCUSDT', timeframe, btcLimit),
         fetchDerivativesData(symbol),
       ]);
+
+      if (activeChartReqIdRef.current !== reqId || activePairKeyRef.current !== reqPair) {
+        return;
+      }
 
       if (mainRes.status === 'fulfilled') {
         setCandles(mainRes.value.candles);
@@ -768,10 +809,14 @@ export default function App() {
       if (derivRes.status === 'fulfilled') setDerivatives(derivRes.value);
       setHtfSettledKey(`${symbol}_${timeframe}`);
     } catch (err) {
-      setChartError(err instanceof Error ? err.message : 'Grafik yükleme zaman aşımı');
+      if (activeChartReqIdRef.current === reqId && activePairKeyRef.current === reqPair) {
+        setChartError(err instanceof Error ? err.message : 'Grafik yükleme zaman aşımı');
+      }
     } finally {
       clearTimeout(timeoutGuard);
-      setChartLoading(false);
+      if (activeChartReqIdRef.current === reqId) {
+        setChartLoading(false);
+      }
     }
   }, [symbol, timeframe]);
 
@@ -782,18 +827,46 @@ export default function App() {
 
   // Lazy Load Older Candles when scrolling left
   const handleLoadMoreHistory = useCallback(async () => {
+    const reqPair = `${symbol}|${timeframe}`;
     if (loadingHistory || candles.length === 0) return;
+    const expectedStepSec =
+      timeframe === '1m' ? 60 :
+      timeframe === '5m' ? 300 :
+      timeframe === '15m' ? 900 :
+      timeframe === '30m' ? 1800 :
+      timeframe === '1h' ? 3600 :
+      timeframe === '4h' ? 14400 :
+      timeframe === '1d' ? 86400 : 604800;
+    const curN = candles.length;
+    if (curN >= 2) {
+      const curStep = Math.round(candles[curN - 1].time - candles[curN - 2].time);
+      if (Math.abs(curStep - expectedStepSec) > Math.max(10, expectedStepSec * 0.45)) {
+        return;
+      }
+    }
     setLoadingHistory(true);
     try {
       const earliestMs = candles[0].time * 1000 - 1;
       const older = await fetchFuturesKlines(symbol, timeframe, 500, earliestMs);
+      if (activePairKeyRef.current !== reqPair) return;
       if (older.candles.length > 0) {
-        setCandles((prev) => validateAndNormalizeCandles([...older.candles, ...prev], timeframe));
+        setCandles((prev) => {
+          if (activePairKeyRef.current !== reqPair || prev.length === 0) return prev;
+          if (prev.length >= 2) {
+            const prevStep = Math.round(prev[prev.length - 1].time - prev[prev.length - 2].time);
+            if (Math.abs(prevStep - expectedStepSec) > Math.max(10, expectedStepSec * 0.45)) {
+              return prev;
+            }
+          }
+          return validateAndNormalizeCandles([...older.candles, ...prev], timeframe);
+        });
       }
     } catch {
       // ignore lazy load errors
     } finally {
-      setLoadingHistory(false);
+      if (activePairKeyRef.current === reqPair) {
+        setLoadingHistory(false);
+      }
     }
   }, [candles, loadingHistory, symbol, timeframe]);
 
@@ -806,12 +879,32 @@ export default function App() {
 
   // Real-time WebSocket stream (kline + depth20 + forceOrder) + 5s REST fallback polling
   useEffect(() => {
-    const flushLiveCandle = (liveCandle: Candle) => {
+    const flushLiveCandle = (rawLiveCandle: Candle) => {
+      if (
+        !Number.isFinite(rawLiveCandle.time) ||
+        !Number.isFinite(rawLiveCandle.open) ||
+        !Number.isFinite(rawLiveCandle.high) ||
+        !Number.isFinite(rawLiveCandle.low) ||
+        !Number.isFinite(rawLiveCandle.close) ||
+        rawLiveCandle.open <= 0 ||
+        rawLiveCandle.high <= 0 ||
+        rawLiveCandle.low <= 0 ||
+        rawLiveCandle.close <= 0
+      ) {
+        return;
+      }
+      const liveCandle: Candle = {
+        ...rawLiveCandle,
+        high: Math.max(rawLiveCandle.open, rawLiveCandle.high, rawLiveCandle.close),
+        low: Math.min(rawLiveCandle.open, rawLiveCandle.low, rawLiveCandle.close),
+        volume: Number.isFinite(rawLiveCandle.volume) ? Math.max(0, rawLiveCandle.volume) : 0,
+      };
       setCandles((prev) => {
         if (prev.length === 0) return prev;
         const last = prev[prev.length - 1];
         if (liveCandle.time === last.time) {
           if (
+            last.open === liveCandle.open &&
             last.close === liveCandle.close &&
             last.high === liveCandle.high &&
             last.low === liveCandle.low &&
@@ -852,6 +945,9 @@ export default function App() {
         });
       },
       onCandle: (wsSym, wsTf, liveCandle) => {
+        if (wsSym !== symbol || wsTf !== timeframe || activePairKeyRef.current !== `${symbol}|${timeframe}`) {
+          return;
+        }
         const snapshot = candlesRef.current;
         const prevLast = snapshot[snapshot.length - 1];
         if (snapshot.length >= 23 && prevLast) {
@@ -902,7 +998,9 @@ export default function App() {
               candleFlushTimerRef.current = null;
               const queued = pendingLiveCandleRef.current;
               pendingLiveCandleRef.current = null;
-              if (queued) flushLiveCandle(queued);
+              if (queued && activePairKeyRef.current === `${symbol}|${timeframe}`) {
+                flushLiveCandle(queued);
+              }
             }, 120);
           }
         }
@@ -911,10 +1009,15 @@ export default function App() {
 
     const pollInterval = setInterval(async () => {
       if (wsConnectedRef.current) return;
+      const reqPair = `${symbol}|${timeframe}`;
       try {
         const latest = await fetchFuturesKlines(symbol, timeframe, 5);
+        if (activePairKeyRef.current !== reqPair) return;
         if (latest.candles.length > 0) {
-          setCandles((prev) => validateAndNormalizeCandles([...prev, ...latest.candles], timeframe));
+          setCandles((prev) => {
+            if (activePairKeyRef.current !== reqPair || prev.length === 0) return prev;
+            return validateAndNormalizeCandles([...prev, ...latest.candles], timeframe);
+          });
         }
       } catch {
         // ignore polling blip
@@ -1406,12 +1509,17 @@ export default function App() {
     dispatchPushAndVibrate,
   ]);
 
-  // 200-Coin × 6-TF Background Scanner
+  // 200-Coin × 6-TF Background Scanner (Closed-Bar Deterministic & Hysteresis Locked)
   const runFullScanner = useCallback(async () => {
     if (scanRunningRef.current) return;
     scanRunningRef.current = true;
     const targetList = universe.slice(0, 200);
     setScanProgress({ running: true, done: 0, total: targetList.length, currentSymbol: targetList[0] || '' });
+
+    const prevRowsMap = new Map<string, ScannerCoinRow>(scannerRowsRef.current.map((r) => [r.symbol, r]));
+    const scanConfigHash = computeSignalConfigHash(settings);
+    const sameConfig =
+      scannerConfigHashRef.current !== '' && scannerConfigHashRef.current === scanConfigHash;
 
     const collected: ScannerCoinRow[] = [];
     const batchSize = 4;
@@ -1459,6 +1567,27 @@ export default function App() {
               accountBalanceUsdt: settings.accountBalanceUsdt,
               riskPerTradePct: settings.riskPerTradePct,
             });
+
+            const closedBarTime = mainAssess.timestamp;
+            const t24 = tickers.get(sym);
+            const prevRow = prevRowsMap.get(sym);
+
+            // Closed-bar lock: if the 1h closed bar and calibration config are identical, hold exact locked verdict to prevent churn
+            if (
+              prevRow &&
+              prevRow.closedBarTime === closedBarTime &&
+              sameConfig &&
+              prevRow.tfCells &&
+              Object.keys(prevRow.tfCells).length === 6
+            ) {
+              return {
+                ...prevRow,
+                price: t24?.lastPrice || mainAssess.price || prevRow.price,
+                change24h: t24?.priceChangePercent ?? prevRow.change24h,
+                stabilityTag: 'KİLİTLİ' as const,
+                updatedAt: Date.now(),
+              };
+            }
 
             const tfWeights: Record<'15m' | '30m' | '1h' | '4h' | '1d' | '1w', number> = {
               '1w': 1,
@@ -1518,22 +1647,89 @@ export default function App() {
             });
 
             const tfAlignmentScore = alignDen > 0 ? Math.round((alignNum / alignDen) * 100) : 0;
-            const t24 = tickers.get(sym);
-            const isConfirmed =
-              mainAssess.finalClass === 'AL' ||
-              mainAssess.finalClass === 'GÜÇLÜ AL' ||
-              mainAssess.finalClass === 'SAT' ||
-              mainAssess.finalClass === 'GÜÇLÜ SAT';
-            const isEarly = mainAssess.finalClass === 'ERKEN AL' || mainAssess.finalClass === 'ERKEN SAT';
+
+            // Multi-pillar metadata: active formations, AutoFib status, temporal indicator consensus
+            const topFormation =
+              mainAssess.formations && mainAssess.formations.length > 0
+                ? [...mainAssess.formations].sort((a, b) => b.confidence - a.confidence)[0]
+                : null;
+            const formationLabel = topFormation
+              ? `${topFormation.name} (${topFormation.predictedDirection === 'YUKARI' ? 'AL' : topFormation.predictedDirection === 'AŞAĞI' ? 'SAT' : 'NÖTR'})`
+              : mainAssess.keyMetrics.pattern4H?.name || mainAssess.keyMetrics.pattern1D?.name || '—';
+
+            const fibVote = mainAssess.votes.find((v) => v.name.includes('AutoFib'))?.vote ?? 'NÖTR';
+            const fibStatus: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR' =
+              mainDir > 0
+                ? fibVote === 'AL'
+                  ? 'TEYİT'
+                  : fibVote === 'SAT'
+                  ? 'ÇELİŞKİ'
+                  : 'NÖTR'
+                : mainDir < 0
+                ? fibVote === 'SAT'
+                  ? 'TEYİT'
+                  : fibVote === 'AL'
+                  ? 'ÇELİŞKİ'
+                  : 'NÖTR'
+                : 'NÖTR';
+
+            const temporalList = mainAssess.temporalTopIndicators ?? [];
+            let temporalSupportPct = 0;
+            if (temporalList.length > 0 && mainDir !== 0) {
+              const totalAcc = temporalList.reduce((acc, t) => acc + Math.max(1, t.accuracyPct), 0);
+              const matchAcc = temporalList.reduce((acc, t) => {
+                const match = (mainDir > 0 && t.vote === 'AL') || (mainDir < 0 && t.vote === 'SAT');
+                return acc + (match ? Math.max(1, t.accuracyPct) : 0);
+              }, 0);
+              temporalSupportPct = totalAcc > 0 ? Math.round((matchAcc / totalAcc) * 100) : 0;
+            }
+
+            // Direction hysteresis guard across consecutive closed bars (prevents AL <-> SAT whipsaws)
+            let finalClass = mainAssess.finalClass;
+            let primaryScore = mainAssess.unifiedScore;
+            let isConfirmed =
+              finalClass === 'AL' ||
+              finalClass === 'GÜÇLÜ AL' ||
+              finalClass === 'SAT' ||
+              finalClass === 'GÜÇLÜ SAT';
+            let isEarly = finalClass === 'ERKEN AL' || finalClass === 'ERKEN SAT';
+            let stabilityTag: 'STABİL' | 'YENİ' | 'KİLİTLİ' = 'YENİ';
+
+            const prevDir = prevRow
+              ? prevRow.signalClass.includes('AL')
+                ? 1
+                : prevRow.signalClass.includes('SAT')
+                ? -1
+                : 0
+              : 0;
+            const newDir = finalClass.includes('AL') ? 1 : finalClass.includes('SAT') ? -1 : 0;
+
+            if (prevRow && prevDir !== 0 && newDir !== 0 && prevDir !== newDir) {
+              const scoreSwing = Math.abs(primaryScore - prevRow.primaryScore);
+              const strongOverride =
+                scoreSwing >= 10 &&
+                ((tfAlignmentScore >= 65 && mainAssess.htfAligned) || mainAssess.confidence >= 74);
+              if (!strongOverride) {
+                finalClass = 'NÖTR';
+                primaryScore = 50;
+                isConfirmed = false;
+                isEarly = false;
+                stabilityTag = 'STABİL';
+              } else {
+                stabilityTag = 'YENİ';
+              }
+            } else if (prevRow && prevDir === newDir && prevDir !== 0) {
+              stabilityTag = 'STABİL';
+            }
 
             if (
               settings.notificationsEnabled &&
               watchlist.includes(sym) &&
-              (mainAssess.finalClass === 'GÜÇLÜ AL' || mainAssess.finalClass === 'GÜÇLÜ SAT')
+              (finalClass === 'GÜÇLÜ AL' || finalClass === 'GÜÇLÜ SAT')
             ) {
               if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
                 new Notification(`NEXUS QE · ${sym}`, {
-                  body: `${mainAssess.finalClass} (Güven %${mainAssess.confidence}) · ${mainAssess.reasons[0] || ''}`,
+                  body: `${finalClass} (Güven %${mainAssess.confidence}) · ${mainAssess.reasons[0] || ''}`,
                 });
               }
               navigator.vibrate?.(120);
@@ -1569,8 +1765,8 @@ export default function App() {
             const dir1d = tfCells['1d']?.direction;
             const dir1w = tfCells['1w']?.direction;
             const isLongTermAligned =
-              (mainAssess.unifiedScore >= 55 && dir4h === 'AL' && (dir1d === 'AL' || dir1w === 'AL')) ||
-              (mainAssess.unifiedScore <= 45 && dir4h === 'SAT' && (dir1d === 'SAT' || dir1w === 'SAT')) ||
+              (primaryScore >= 55 && dir4h === 'AL' && (dir1d === 'AL' || dir1w === 'AL')) ||
+              (primaryScore <= 45 && dir4h === 'SAT' && (dir1d === 'SAT' || dir1w === 'SAT')) ||
               tfAlignmentScore >= 75;
             const tradeHorizon: 'KISA SÜRELİ' | 'UZUN SÜRELİ' = isLongTermAligned ? 'UZUN SÜRELİ' : 'KISA SÜRELİ';
             const tradeHorizonLabel = isLongTermAligned
@@ -1584,9 +1780,9 @@ export default function App() {
               tfCells,
               tfAlignmentScore,
               isHtfAligned: tfAlignmentScore >= 70 && mainAssess.htfAligned,
-              primaryScore: mainAssess.unifiedScore,
+              primaryScore,
               confidence: mainAssess.confidence,
-              signalClass: mainAssess.finalClass,
+              signalClass: finalClass,
               isConfirmed,
               isEarly,
               regime: mainAssess.regime,
@@ -1617,6 +1813,11 @@ export default function App() {
               entryQuality: mainAssess.keyMetrics.entryQuality,
               reasonSummary: mainAssess.reasons.slice(0, 2).join(' · '),
               updatedAt: Date.now(),
+              closedBarTime,
+              formationLabel,
+              fibStatus,
+              temporalSupportPct,
+              stabilityTag,
             };
             return row;
           })
@@ -1640,6 +1841,7 @@ export default function App() {
         });
       }
 
+      scannerConfigHashRef.current = scanConfigHash;
       const doneTs = Date.now();
       saveScannerCache(collected, doneTs);
       setLastScanAt(doneTs);
@@ -1839,6 +2041,7 @@ export default function App() {
               onUpdateCalibrationModel={handleUpdateCalibrationModel}
               onApplyAuditedSignals={handleApplyAuditedSignals}
               macro={enrichedMacro}
+              assessment={assessment}
               allSymbols={universe}
               tickers={tickers}
               onSelectSymbol={handleSelectSymbol}
@@ -1915,6 +2118,43 @@ export default function App() {
               symbol={symbol}
               timeframe={timeframe}
               currentPrice={candles[candles.length - 1]?.close || 0}
+              assessment={assessment}
+              onApplyAiCalibration={(patch) => {
+                const nextSettings: AppSettings = {
+                  ...settingsRef.current,
+                  weights: patch.weights,
+                  indicatorParams: patch.indicatorParams,
+                  confidenceThreshold: patch.confidenceThreshold,
+                };
+                handleUpdateSettings(nextSettings);
+                const prevGlobal = loadGlobalCalibration();
+                saveGlobalCalibration({
+                  updatedAt: Date.now(),
+                  timeframe,
+                  tokenCount: prevGlobal?.tokenCount ?? 1,
+                  requestedTokenCount: prevGlobal?.requestedTokenCount ?? 1,
+                  tokens: prevGlobal?.tokens ?? [symbol],
+                  droppedTokens: prevGlobal?.droppedTokens ?? [],
+                  purgedWalkForward: true,
+                  evaluationMode: 'RESEARCH_REPLAY',
+                  verificationStatus: prevGlobal?.verificationStatus ?? 'DOĞRULANMADI',
+                  failingCriteria: prevGlobal?.failingCriteria ?? [],
+                  isInsufficientSample: prevGlobal?.isInsufficientSample ?? true,
+                  calibrationModel: calibrationModel ?? undefined,
+                  pooledTrades: prevGlobal?.pooledTrades ?? 0,
+                  pooledWins: prevGlobal?.pooledWins ?? 0,
+                  pooledWinRate: prevGlobal?.pooledWinRate ?? 0,
+                  pooledOutOfSampleWinRate: prevGlobal?.pooledOutOfSampleWinRate ?? 0,
+                  pooledOutOfSampleTrades: prevGlobal?.pooledOutOfSampleTrades ?? 0,
+                  pooledProfitFactor: prevGlobal?.pooledProfitFactor ?? null,
+                  pooledExpectancyR: prevGlobal?.pooledExpectancyR ?? 0,
+                  pooledNetReturnPct: prevGlobal?.pooledNetReturnPct ?? 0,
+                  weights: patch.weights,
+                  indicatorParams: patch.indicatorParams,
+                  confidenceThreshold: patch.confidenceThreshold,
+                  tokenResults: prevGlobal?.tokenResults ?? [],
+                });
+              }}
               weakPasswordWarning={weakPasswordWarning}
               onOpenCoinChart={handleOpenCoin}
             />

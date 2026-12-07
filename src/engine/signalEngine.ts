@@ -51,6 +51,7 @@ import {
 import { computeNqSuite } from './nqSubPanels';
 import { computeNxOmegaAssessment } from './nxOmega';
 import { computeTdiPro } from './tdiPro';
+import { computeTimeframeRankings } from './timeframeRanker';
 import { computeUtNadarayaCombo } from './utNadarayaCombo';
 import { evaluateBigVolumeGate } from './volumeImpulseGuard';
 import {
@@ -484,6 +485,7 @@ interface CachedHeavySignalBundle {
   subPanelConfluence: ReturnType<typeof computeSubPanelConfluence>;
   utNadarayaCombo: UtNadarayaComboSummary;
   autoFibGeo: ReturnType<typeof computeAutoChartGeometry>;
+  temporalRankings: ReturnType<typeof computeTimeframeRankings> | null;
 }
 
 const SIGNAL_HEAVY_CACHE = new Map<string, CachedHeavySignalBundle>();
@@ -630,7 +632,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const derivImbBucket = ctx.derivatives
     ? Math.round(ctx.derivatives.bidAskImbalance * (isHighVolatility ? 4 : 10))
     : 0;
-  const heavyCacheKey = `${symbol}|${timeframe}|${n}|${evalIdx}|${arr.time[evalIdx]}|${arr.close[evalIdx]}|${last4HT}|${last1DT}|${btcLastT}|${regime}|${Math.round(macroBiasNorm * 20)}|${Math.round(scannerBreadthNorm * 20)}|${dir4H}|${dir1D}|${ctx.params.nwBandwidth}|${ctx.params.nwMultiplier}|${ctx.params.bub3Smoothing}|${ctx.params.minBarsBetweenMarkers}|${ctx.confidenceThreshold}|${Math.round(ctx.weights.trendB * 10)}|${Math.round(ctx.weights.momentumC * 10)}|${Math.round(ctx.weights.volumeD * 10)}|${Math.round(ctx.weights.derivativesE * 10)}|${Math.round(ctx.weights.contextF * 10)}|${derivImbBucket}|${isHighVolatility ? 1 : 0}`;
+  const heavyCacheKey = `${symbol}|${timeframe}|${n}|${evalIdx}|${arr.time[evalIdx]}|${arr.close[evalIdx]}|${last4HT}|${last1DT}|${btcLastT}|${regime}|${Math.round(macroBiasNorm * 20)}|${Math.round(scannerBreadthNorm * 20)}|${dir4H}|${dir1D}|${ctx.params.nwBandwidth}|${ctx.params.nwMultiplier}|${ctx.params.bub3Smoothing}|${ctx.params.minBarsBetweenMarkers}|${ctx.confidenceThreshold}|${Math.round(ctx.weights.trendB * 10)}|${Math.round(ctx.weights.momentumC * 10)}|${Math.round(ctx.weights.volumeD * 10)}|${Math.round(ctx.weights.derivativesE * 10)}|${Math.round(ctx.weights.contextF * 10)}|${Math.round(ctx.weights.whaleG * 10)}|${Math.round(ctx.weights.orderFlowH * 10)}|${Math.round(ctx.weights.onChainI * 10)}|${derivImbBucket}|${isHighVolatility ? 1 : 0}`;
 
   const cachedHeavy = SIGNAL_HEAVY_CACHE.get(heavyCacheKey);
   let heavy: CachedHeavySignalBundle;
@@ -763,6 +765,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     });
 
     const autoFibGeo = computeAutoChartGeometry(candles, timeframe, null, subPanelConfluence);
+    const temporalRankings =
+      candles.length >= 65 ? computeTimeframeRankings(candles, timeframe, utNadarayaCombo) : null;
 
     heavy = {
       vp,
@@ -810,6 +814,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       subPanelConfluence,
       utNadarayaCombo,
       autoFibGeo,
+      temporalRankings,
     };
 
     if (SIGNAL_HEAVY_CACHE.size >= MAX_HEAVY_CACHE_ENTRIES) {
@@ -861,6 +866,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     subPanelConfluence,
     utNadarayaCombo,
     autoFibGeo,
+    temporalRankings,
   } = heavy;
 
   // Streamlined 4-Pillar Model: (1) Rejim + (2) Trend + (3) Momentum + (4) Whale G-Katmanı
@@ -1491,6 +1497,226 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
 
   const activeFib = autoFibGeo?.fib ?? null;
 
+  // --- INSTITUTIONAL NQ4 SUITE, CHART FORMATIONS, AUTOFIB & TEMPORAL ACCURACY FUSION ---
+  // 1) NQ4 Institutional Trend + Momentum + Flow Fusion
+  const nqVecScore = Math.max(-1, Math.min(1, nqSuite.vectorTrend?.currentScore ?? 0));
+  const nqUtFast = nqSuite.utFusionX?.fastDir ?? 0;
+  const nqUtSlow = nqSuite.utFusionX?.slowDir ?? 0;
+  const nqUtVecRaw = Math.max(-1, Math.min(1, nqUtFast * 0.32 + nqUtSlow * 0.42 + nqVecScore * 0.26));
+  const nqUtVecVote: TrendDirection = nqUtVecRaw >= 0.25 ? 'AL' : nqUtVecRaw <= -0.25 ? 'SAT' : 'NÖTR';
+  const nqUtVecStrength =
+    nqUtVecVote === 'NÖTR' ? 50 : Math.min(96, Math.round(68 + Math.abs(nqUtVecRaw) * 27));
+  addVote(
+    'NQ-UT Fusion X & Vektör Trend',
+    'Trend',
+    nqUtVecVote === 'NÖTR' ? 'NÖTR' : `${nqUtVecVote} %${nqUtVecStrength}`,
+    nqUtVecVote,
+    2.7,
+    nqUtVecStrength
+  );
+
+  const nqMomVal = Math.max(-1, Math.min(1, nqSuite.momentumVector?.currentM ?? 0));
+  const nqFlowVal = Math.max(-1, Math.min(1, (nqSuite.flowPulse?.currentFlowScore ?? 0) / 100));
+  const nqRevNet = Math.max(
+    -1,
+    Math.min(
+      1,
+      ((nqSuite.reversalMatrix?.currentBottomScore ?? 0) - (nqSuite.reversalMatrix?.currentTopScore ?? 0)) / 60
+    )
+  );
+  const nqKernelReentryBonus =
+    nqSuite.kernelFusion?.lastReentry?.type === 'BULL'
+      ? 0.14
+      : nqSuite.kernelFusion?.lastReentry?.type === 'BEAR'
+      ? -0.14
+      : 0;
+  const nqImpulseVal = Math.max(-1, Math.min(1, nqSuite.impulseCompression?.currentComposite ?? 0));
+  const nqMomFlowRaw = Math.max(
+    -1,
+    Math.min(
+      1,
+      nqMomVal * 0.34 + nqFlowVal * 0.32 + nqRevNet * 0.20 + nqImpulseVal * 0.14 + nqKernelReentryBonus
+    )
+  );
+  const nqMomFlowVote: TrendDirection = nqMomFlowRaw >= 0.22 ? 'AL' : nqMomFlowRaw <= -0.22 ? 'SAT' : 'NÖTR';
+  const nqMomFlowStrength =
+    nqMomFlowVote === 'NÖTR' ? 50 : Math.min(96, Math.round(68 + Math.abs(nqMomFlowRaw) * 26));
+  addVote(
+    'NQ-FlowPulse & Momentum Vektörü',
+    'Momentum',
+    nqMomFlowVote === 'NÖTR' ? 'NÖTR' : `${nqMomFlowVote} %${nqMomFlowStrength}`,
+    nqMomFlowVote,
+    2.6,
+    nqMomFlowStrength
+  );
+
+  // 2) Active Chart Formations & BOS/CHoCH Structure Forecast
+  const activeFormations = autoFibGeo?.formations ?? [];
+  let formationWeightedSum = 0;
+  let formationWeightDen = 0;
+  for (const fm of activeFormations) {
+    if (fm.predictedDirection === 'NÖTR') continue;
+    const fDir = fm.predictedDirection === 'YUKARI' ? 1 : -1;
+    const stageW = fm.stage === 'TAMAMLANDI' ? 1.0 : 0.62;
+    const confW = (Math.max(55, Math.min(95, fm.confidence)) / 100) * stageW;
+    formationWeightedSum += fDir * confW;
+    formationWeightDen += confW;
+  }
+  const structPred = autoFibGeo?.structureForecast?.predictedDirection;
+  if (structPred === 'YUKARI' || structPred === 'AŞAĞI') {
+    const sDir = structPred === 'YUKARI' ? 1 : -1;
+    const sW = Math.max(0.35, Math.min(0.75, (autoFibGeo?.structureForecast?.strengthPct ?? 55) / 110));
+    formationWeightedSum += sDir * sW;
+    formationWeightDen += sW;
+  }
+  const formationScoreRaw =
+    formationWeightDen > 0 ? Math.max(-1, Math.min(1, formationWeightedSum / Math.max(1, formationWeightDen))) : 0;
+  const formationVote: TrendDirection =
+    formationScoreRaw >= 0.25 ? 'AL' : formationScoreRaw <= -0.25 ? 'SAT' : 'NÖTR';
+  const topFormation = activeFormations[0] ?? null;
+  const formationStrength =
+    formationVote === 'NÖTR'
+      ? 50
+      : Math.min(95, Math.round(68 + Math.abs(formationScoreRaw) * 26));
+  addVote(
+    'Yapı & Çoklu Mum Formasyonları',
+    'Formasyon',
+    topFormation
+      ? `${topFormation.name} (${formationVote} %${formationStrength})`
+      : formationVote === 'NÖTR'
+      ? 'NÖTR (Net Formasyon Yok)'
+      : `${autoFibGeo?.structureForecast?.headline || 'BOS/CHoCH'} (${formationVote})`,
+    formationVote,
+    2.6,
+    formationStrength
+  );
+
+  // 3) AutoFibonacci Golden Zone & Key Level Reaction
+  let fibScoreRaw = 0;
+  let fibAlignmentSummary = 'Nötr bölge';
+  if (activeFib) {
+    const inGolden =
+      evalClose >= activeFib.goldenZoneBottom * 0.996 && evalClose <= activeFib.goldenZoneTop * 1.004;
+    const nearRatio = activeFib.nearestLevel?.ratio ?? -1;
+    const closeToLevel = activeFib.distanceAtr <= 0.9;
+    if (inGolden || (closeToLevel && (nearRatio === 0.618 || nearRatio === 0.5 || nearRatio === 0.786))) {
+      fibScoreRaw = activeFib.direction === 'RETRACE_DOWN' ? 0.78 : -0.78;
+      fibAlignmentSummary = `Altın Bölge (%${Math.round(nearRatio * 1000) / 10}) ${
+        fibScoreRaw > 0 ? 'AL Desteği' : 'SAT Direnci'
+      }`;
+    } else if (closeToLevel && nearRatio === 0.382) {
+      fibScoreRaw = activeFib.direction === 'RETRACE_DOWN' ? 0.45 : -0.45;
+      fibAlignmentSummary = `Fib %38.2 ${fibScoreRaw > 0 ? 'AL Tepkisi' : 'SAT Tepkisi'}`;
+    }
+  }
+  const fibVote: TrendDirection = fibScoreRaw >= 0.3 ? 'AL' : fibScoreRaw <= -0.3 ? 'SAT' : 'NÖTR';
+  const fibStrength = fibVote === 'NÖTR' ? 50 : Math.min(92, Math.round(68 + Math.abs(fibScoreRaw) * 24));
+  addVote(
+    'AutoFib Altın Bölge (0.50–0.618)',
+    'Yapı',
+    fibVote === 'NÖTR' ? 'NÖTR' : `${fibVote} · ${fibAlignmentSummary}`,
+    fibVote,
+    2.0,
+    fibStrength
+  );
+
+  // 4) Temporal Accuracy Leaders (Zamansal Başarı Liderleri)
+  const mapTemporalKeyVote = (key: string): { label: string; vote: TrendDirection } => {
+    switch (key) {
+      case 'COMPOSITE_REVERSAL':
+        return { label: 'Bileşik Tepe/Dip', vote: compVote };
+      case 'NQ_REVERSAL_MATRIX': {
+        const diff = (nqSuite.reversalMatrix?.currentBottomScore ?? 0) - (nqSuite.reversalMatrix?.currentTopScore ?? 0);
+        return { label: 'NQ-Reversal Matrix', vote: diff >= 18 ? 'AL' : diff <= -18 ? 'SAT' : 'NÖTR' };
+      }
+      case 'NQ_FLOW_PULSE':
+        return { label: 'NQ-FlowPulse', vote: (nqSuite.flowPulse?.currentFlowScore ?? 0) >= 18 ? 'AL' : (nqSuite.flowPulse?.currentFlowScore ?? 0) <= -18 ? 'SAT' : 'NÖTR' };
+      case 'NQ_MOMENTUM_VECTOR':
+        return { label: 'NQ-Momentum Vektörü', vote: (nqSuite.momentumVector?.currentM ?? 0) >= 0.2 ? 'AL' : (nqSuite.momentumVector?.currentM ?? 0) <= -0.2 ? 'SAT' : 'NÖTR' };
+      case 'NQ_IMPULSE_COMPRESSION':
+        return { label: 'NQ-İmpuls Sıkışma', vote: (nqSuite.impulseCompression?.currentComposite ?? 0) >= 0.22 ? 'AL' : (nqSuite.impulseCompression?.currentComposite ?? 0) <= -0.22 ? 'SAT' : 'NÖTR' };
+      case 'TDI_PRO':
+        return { label: 'TDI Pro (VB)', vote: tdiVote };
+      case 'STC':
+        return { label: 'Schaff Trend Cycle', vote: stcVote };
+      case 'QQE_MOD':
+        return { label: 'QQE Mod', vote: qqeVote };
+      case 'EARLY_PULSE':
+        return { label: 'Öncü Motor', vote: epDir };
+      case 'SMART_FLOW':
+      case 'OBV_CVD':
+        return { label: 'OBV/CVD Akıllı Akış', vote: flowVote };
+      case 'utNadaraya':
+        return { label: 'UT + Nadaraya', vote: utNwVote };
+      case 'nqUtFusionX':
+        return { label: 'NQ-UT Fusion X', vote: nqUtVecVote };
+      case 'nqVectorTrend':
+        return { label: 'NQ-Vektör Trend', vote: nqVecScore >= 0.25 ? 'AL' : nqVecScore <= -0.25 ? 'SAT' : 'NÖTR' };
+      case 'nqKernelFusion':
+        return { label: 'NQ-Kernel Fusion', vote: (nqSuite.kernelFusion?.currentZ ?? 0) <= -1.4 ? 'AL' : (nqSuite.kernelFusion?.currentZ ?? 0) >= 1.4 ? 'SAT' : 'NÖTR' };
+      case 'nqIchimokuFusion':
+        return { label: 'NQ-Ichimoku Fusion', vote: icfVote };
+      case 'supertrend':
+        return { label: 'Supertrend', vote: stVote };
+      case 'utBot':
+        return { label: 'UT Bot', vote: utVote };
+      case 'hullSuite':
+      case 'sslHybrid':
+        return { label: 'Hull & SSL Trend', vote: hullSslVote };
+      case 'patternOverlay':
+        return { label: 'Mum Formasyonu', vote: formationVote };
+      case 'fibonacci':
+        return { label: 'AutoFibonacci', vote: fibVote };
+      default:
+        return { label: key, vote: 'NÖTR' };
+    }
+  };
+
+  const temporalTopIndicators: { key: string; label: string; accuracyPct: number; vote: TrendDirection }[] = [];
+  let temporalWeightSum = 0;
+  let temporalVoteSum = 0;
+  if (temporalRankings) {
+    const candidates = [
+      ...temporalRankings.subPanels.slice(0, 4),
+      ...temporalRankings.overlays.slice(0, 3),
+    ];
+    const seenLabels = new Set<string>();
+    for (const item of candidates) {
+      const mapped = mapTemporalKeyVote(item.key);
+      if (seenLabels.has(mapped.label)) continue;
+      seenLabels.add(mapped.label);
+      temporalTopIndicators.push({
+        key: item.key,
+        label: mapped.label,
+        accuracyPct: item.accuracyPct,
+        vote: mapped.vote,
+      });
+      if (mapped.vote !== 'NÖTR' && item.accuracyPct >= 50) {
+        const wAcc = Math.max(0.3, (item.accuracyPct - 40) / 50);
+        temporalVoteSum += dirToNum(mapped.vote) * wAcc;
+        temporalWeightSum += wAcc;
+      }
+    }
+    temporalTopIndicators.sort((a, b) => b.accuracyPct - a.accuracyPct);
+  }
+  const temporalLeaderBias =
+    temporalWeightSum > 0 ? Math.max(-1, Math.min(1, temporalVoteSum / Math.max(1, temporalWeightSum))) : 0;
+  const temporalLeaderVote: TrendDirection =
+    temporalLeaderBias >= 0.28 ? 'AL' : temporalLeaderBias <= -0.28 ? 'SAT' : 'NÖTR';
+  const temporalLeaderStrength =
+    temporalLeaderVote === 'NÖTR' ? 50 : Math.min(95, Math.round(68 + Math.abs(temporalLeaderBias) * 26));
+  if (temporalTopIndicators.length > 0) {
+    const topLeader = temporalTopIndicators[0];
+    addVote(
+      `Zamansal Başarı Liderleri (${timeframe})`,
+      'Yapı',
+      `${topLeader.label} %${topLeader.accuracyPct} → ${temporalLeaderVote}`,
+      temporalLeaderVote,
+      2.5,
+      temporalLeaderStrength
+    );
+  }
+
   // --- PILLAR 4 (ON-CHAIN AĞ & ORDER FLOW + MACRO) ---
   const deriv = ctx.derivatives;
   const hasOnChainData = Boolean(
@@ -1572,45 +1798,50 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   // HTF Context (4H & 1D) already resolved above; resolve active structural pattern
   const activePattern = pattern4H || pattern1D || patternCurrent;
 
-  // Streamlined 4-Pillar Raw Scores (-1 .. +1)
+  // Streamlined 4-Pillar Raw Scores (-1 .. +1) fusing NQ4 institutional engines, formations, AutoFib & temporal winners
   const fullTrendAligned = stUtAligned && emaStructDir === stVote;
   const trendScoreRaw = Math.max(
     -1,
     Math.min(
       1,
-      dirToNum(stVote) * 0.31 +
-        dirToNum(utVote) * 0.27 +
-        dirToNum(emaStructDir) * 0.18 +
-        dirToNum(icfVote) * 0.08 +
-        dirToNum(dir4H) * 0.10 +
-        dirToNum(dir1D) * 0.06 +
-        (fullTrendAligned ? dirToNum(stVote) * 0.10 : 0)
+      dirToNum(stVote) * 0.25 +
+        dirToNum(utVote) * 0.22 +
+        dirToNum(emaStructDir) * 0.14 +
+        nqUtVecRaw * 0.14 +
+        formationScoreRaw * 0.09 +
+        dirToNum(icfVote) * 0.06 +
+        dirToNum(dir4H) * 0.09 +
+        dirToNum(dir1D) * 0.05 +
+        (fullTrendAligned ? dirToNum(stVote) * 0.08 : 0)
     )
   );
 
   const tdiNet =
-    (dirToNum(tdiVote) * 0.30 +
-      (recentTdiBullDiv || recentTdiDip ? 0.12 : 0) -
-      (recentTdiBearDiv || recentTdiTepe ? 0.12 : 0)) *
+    (dirToNum(tdiVote) * 0.24 +
+      (recentTdiBullDiv || recentTdiDip ? 0.10 : 0) -
+      (recentTdiBearDiv || recentTdiTepe ? 0.10 : 0)) *
       Math.min(1.12, vbConfFactor) +
-    divEngineRes.directionalScore * 0.18;
+    divEngineRes.directionalScore * 0.15;
   const rawMomCalc = Math.max(
     -1,
     Math.min(
       1,
       tdiNet +
-        connorsParkinsonRaw * 0.20 +
-        flowConsensusScore * 0.26 +
-        dirToNum(compVote) * 0.14 +
-        dirToNum(bub3Vote) * 0.08 +
-        dirToNum(nwVote) * 0.07 +
-        lorentzian * 0.07
+        connorsParkinsonRaw * 0.15 +
+        flowConsensusScore * 0.20 +
+        nqMomFlowRaw * 0.18 +
+        temporalLeaderBias * 0.13 +
+        fibScoreRaw * 0.08 +
+        dirToNum(compVote) * 0.11 +
+        dirToNum(bub3Vote) * 0.05 +
+        dirToNum(nwVote) * 0.05 +
+        lorentzian * 0.05
     )
   );
 
   const momScoreRaw =
     fullTrendAligned && adxVal >= 20
-      ? Math.max(-1, Math.min(1, rawMomCalc * 0.78 + dirToNum(stVote) * 0.22))
+      ? Math.max(-1, Math.min(1, rawMomCalc * 0.80 + dirToNum(stVote) * 0.20))
       : rawMomCalc;
 
   const regimeDirBias = Math.max(
@@ -1733,26 +1964,55 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   let radarLabel: 'ERKEN AL' | 'ERKEN SAT' | 'YOK' = 'YOK';
   let radarChecklist: EarlyRadarChecklistItem[] = bullChecklist;
   let radarStatusText = 'Belirgin erken dönüş koşulu yok';
-  const hasBullDivProof = divRsi.bullish || divMacd.bullish || Boolean(recentTdiBullDiv);
-  const hasBearDivProof = divRsi.bearish || divMacd.bearish || Boolean(recentTdiBearDiv);
+  const cmfEvalVal = cmf[evalIdx] ?? 0;
+  const compEvalPt = calibratedConfluence.series.compositeReversal.series[evalIdx];
+  const recent5PDivBull = divEngineRes.events.some(
+    (ev) => ev.direction === 'AL' && ev.confirmIndex >= evalIdx - 6 && ev.confirmIndex <= evalIdx
+  );
+  const recent5PDivBear = divEngineRes.events.some(
+    (ev) => ev.direction === 'SAT' && ev.confirmIndex >= evalIdx - 6 && ev.confirmIndex <= evalIdx
+  );
+  const hasBullDivProof = divRsi.bullish || divMacd.bullish || Boolean(recentTdiBullDiv) || recent5PDivBull;
+  const hasBearDivProof = divRsi.bearish || divMacd.bearish || Boolean(recentTdiBearDiv) || recent5PDivBear;
+  const earlyVolOk = rvolVal >= 0.65;
 
-  if (bullMet >= 3 && bullMet > bearMet && (!adxBearDomEval || (evalBullCandle && (bullMet >= 4 || hasBullDivProof)))) {
+  if (
+    earlyVolOk &&
+    cmfEvalVal > -0.06 &&
+    ((bullMet >= 3 && bullMet > bearMet && (!adxBearDomEval || (evalBullCandle && (bullMet >= 4 || hasBullDivProof)))) ||
+      (compEvalPt?.signal === 'DİP AL' && (obvSlopeDir === 'UP' || cmfEvalVal >= 0.01) && (evalBullCandle || hasBullDivProof)))
+  ) {
     radarLabel = 'ERKEN AL';
     radarChecklist = bullChecklist;
-    radarStatusText = bullMet >= 4 ? 'Dip birikimi güçleniyor — hacim/yapı teyidi bekleniyor' : 'Birikim teyidi bekleniyor';
-  } else if (bearMet >= 3 && bearMet > bullMet && (!adxBullDomEval || (evalBearCandle && (bearMet >= 4 || hasBearDivProof)))) {
+    radarStatusText =
+      compEvalPt?.signal === 'DİP AL'
+        ? 'Bileşik dip motoru + para akışı erken yükselişi işaret ediyor'
+        : bullMet >= 4
+        ? 'Dip birikimi güçleniyor — hacim/yapı teyidi bekleniyor'
+        : 'Birikim teyidi bekleniyor';
+  } else if (
+    earlyVolOk &&
+    cmfEvalVal < 0.06 &&
+    ((bearMet >= 3 && bearMet > bullMet && (!adxBullDomEval || (evalBearCandle && (bearMet >= 4 || hasBearDivProof)))) ||
+      (compEvalPt?.signal === 'TEPE SAT' && (obvSlopeDir === 'DOWN' || cmfEvalVal <= -0.01) && (evalBearCandle || hasBearDivProof)))
+  ) {
     radarLabel = 'ERKEN SAT';
     radarChecklist = bearChecklist;
-    radarStatusText = bearMet >= 4 ? 'Tepe dağıtımı güçleniyor — kırılım teyidi bekleniyor' : 'Dağıtım teyidi bekleniyor';
-  } else if (utNwRecent) {
+    radarStatusText =
+      compEvalPt?.signal === 'TEPE SAT'
+        ? 'Bileşik tepe motoru + çıkış akışı erken düşüşü işaret ediyor'
+        : bearMet >= 4
+        ? 'Tepe dağıtımı güçleniyor — kırılım teyidi bekleniyor'
+        : 'Dağıtım teyidi bekleniyor';
+  } else if (utNwRecent && earlyVolOk) {
     radarLabel = utNwRecent.direction === 'AL' ? 'ERKEN AL' : 'ERKEN SAT';
     radarChecklist = utNwRecent.direction === 'AL' ? bullChecklist : bearChecklist;
     radarStatusText = `UT + Nadaraya (${utNwRecent.label}): ${utNwRecent.reason}`;
-  } else if (icfRecentEntry) {
+  } else if (icfRecentEntry && earlyVolOk) {
     radarLabel = icfRecentEntry.kind === 'ENTRY_LONG' ? 'ERKEN AL' : 'ERKEN SAT';
     radarChecklist = icfRecentEntry.kind === 'ENTRY_LONG' ? bullChecklist : bearChecklist;
     radarStatusText = `NQ-Ichimoku-Fusion: ${icfRecentEntry.reason}`;
-  } else if (recentIchiTurn) {
+  } else if (recentIchiTurn && earlyVolOk) {
     radarLabel = recentIchiTurn.direction === 'AL' ? 'ERKEN AL' : 'ERKEN SAT';
     radarChecklist = recentIchiTurn.direction === 'AL' ? bullChecklist : bearChecklist;
     radarStatusText = `Ichimoku Kumo + WaveTrend: ${recentIchiTurn.reason}`;
@@ -2071,7 +2331,27 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     } else if (icfVote !== 'NÖTR' && icfVote !== rawDir) {
       momPts -= 1;
     }
-    momPts = Math.max(0, Math.min(28, momPts));
+    if (temporalLeaderVote === rawDir) {
+      momPts += 4;
+    } else if (temporalLeaderVote !== 'NÖTR' && temporalLeaderVote !== rawDir) {
+      momPts -= 4;
+    }
+    if (formationVote === rawDir) {
+      momPts += topFormation?.stage === 'TAMAMLANDI' ? 4 : 2;
+    } else if (formationVote !== 'NÖTR' && formationVote !== rawDir) {
+      momPts -= topFormation?.stage === 'TAMAMLANDI' ? 4 : 2;
+    }
+    if (fibVote === rawDir) {
+      momPts += 3;
+    } else if (fibVote !== 'NÖTR' && fibVote !== rawDir) {
+      momPts -= 2;
+    }
+    if (nqUtVecVote === rawDir && nqMomFlowVote === rawDir) {
+      momPts += 3;
+    } else if (nqUtVecVote !== 'NÖTR' && nqUtVecVote !== rawDir && nqMomFlowVote !== rawDir) {
+      momPts -= 3;
+    }
+    momPts = Math.max(0, Math.min(30, momPts));
 
     // 4. Whale G-Katmanı & Order Flow Pillar (max 16 pts)
     let whalePts = 8; // neutral baseline when on-chain / book has no contradiction
@@ -2364,6 +2644,20 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     reasons.push(`Bileşik Motor DİP AL (${compRev.lastSignal!.barsAgo} mum önce · %${compRev.lastSignal!.strength})`);
   } else if (rawDir === 'SAT' && compSigRecent === 'TEPE SAT') {
     reasons.push(`Bileşik Motor TEPE SAT (${compRev.lastSignal!.barsAgo} mum önce · %${compRev.lastSignal!.strength})`);
+  }
+  if (temporalLeaderVote === rawDir && temporalTopIndicators.length > 0 && rawDir !== 'NÖTR') {
+    const alignedTop = temporalTopIndicators.filter((t) => t.vote === rawDir).slice(0, 2);
+    if (alignedTop.length > 0) {
+      reasons.push(
+        `Zamansal Liderler (${timeframe}): ${alignedTop.map((t) => `${t.label} %${t.accuracyPct}`).join(' · ')} ${rawDir} teyidi`
+      );
+    }
+  }
+  if (topFormation && formationVote === rawDir && rawDir !== 'NÖTR') {
+    reasons.push(`Formasyon Teyidi: ${topFormation.name} (${topFormation.stage} · %${topFormation.confidence})`);
+  }
+  if (nqUtVecVote === rawDir && nqMomFlowVote === rawDir && rawDir !== 'NÖTR') {
+    reasons.push(`NQ4 Kurumsal Onay: UT Fusion X + FlowPulse + Momentum Vektörü ${rawDir}`);
   }
   if (activeFib && rawDir !== 'NÖTR') {
     const inGoldenZone =
@@ -3076,6 +3370,8 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     formations: autoFibGeo?.formations,
     subPanelConfluence,
     utNadarayaCombo,
+    temporalTopIndicators: temporalTopIndicators.slice(0, 5),
+    fibAlignmentSummary,
     ichimokuEarly: {
       direction: ichiEarlyDir,
       label: ichiEarlyLabel,

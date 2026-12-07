@@ -49,11 +49,11 @@ import {
 
 export const CALIBRATED_TRADE_PROFILE = {
   defaultSlMult: 2.0,
-  tp1R: 0.6,
-  tp2R: 1.55,
-  tp1CloseFrac: 0.55,
-  trailArmR: 1.0,
-  trailLockR: 0.4,
+  tp1R: 0.62,
+  tp2R: 1.65,
+  tp1CloseFrac: 0.45,
+  trailArmR: 0.95,
+  trailLockR: 0.42,
   maxHoldBars: 48,
 };
 
@@ -214,9 +214,9 @@ export function computeCalibratedConfluence(
 
     const adxVal = adx.adx[i] || 0;
     const chopVal = chop[i] ?? 50;
-    if (chopVal > 55.8 && (adxVal < 29 || (rvol[i] || 0) < 0.85)) continue;
-    if (chopVal > 61.8) continue;
-    if ((rvol[i] || 0) < 0.68) continue;
+    if (chopVal > 55.5 && adxVal < 26) continue;
+    if (chopVal > 59.5) continue;
+    if ((rvol[i] || 0) < 0.58) continue;
 
     const entry = arr.close[i];
     const open = arr.open[i];
@@ -294,6 +294,9 @@ export function computeCalibratedConfluence(
     const macroBelow200 = i >= 200 && entry < ema200[i] * 0.996;
     const macroAbove200 = i >= 200 && entry > ema200[i] * 1.004;
 
+    const wOrderFlowScale = Math.max(0.6, Math.min(1.5, weights.orderFlowH / 10));
+    const wWhaleScale = Math.max(0.6, Math.min(1.5, weights.whaleG / 10));
+
     const evalSide = (
       side: 'AL' | 'SAT'
     ): { score: number; reasons: string[]; triggers: string[] } => {
@@ -304,35 +307,70 @@ export function computeCalibratedConfluence(
       const upperWickRatio = (arr.high[i] - Math.max(open, entry)) / barRange;
       const lowerWickRatio = (Math.min(open, entry) - arr.low[i]) / barRange;
       const cmfVal = cmf[i] ?? 0;
-      if (isBuy && (entry <= open || closePos < 0.50 || upperWickRatio > 0.39 || cmfVal < -0.02 || cmfVal > 0.25)) {
+      if (isBuy && (entry <= open || closePos < 0.45 || upperWickRatio > 0.43 || cmfVal < 0.015)) {
         return { score: 0, reasons: [], triggers: [] };
       }
-      if (!isBuy && (entry >= open || closePos > 0.50 || lowerWickRatio > 0.39 || cmfVal > 0.02 || cmfVal < -0.22)) {
+      if (!isBuy && (entry >= open || closePos > 0.55 || lowerWickRatio > 0.43 || cmfVal > -0.015)) {
         return { score: 0, reasons: [], triggers: [] };
       }
-      // Hard-reject only when opposing 5-pivot divergence is backed by opposing institutional CMF flow
-      if (recentDivDir && recentDivDir !== side && (isBuy ? cmfVal < 0 : cmfVal > 0)) {
+      // Hard-reject only when opposing 5-pivot divergence is backed by opposing or weak CMF flow
+      if (recentDivDir && recentDivDir !== side && (isBuy ? cmfVal < 0.03 : cmfVal > -0.03)) {
         return { score: 0, reasons: [], triggers: [] };
       }
 
-      // Core Trend Consensus: Supertrend AND UT Bot MUST both confirm direction
-      if (stDir !== s || utDir !== s) return { score: 0, reasons: [], triggers: [] };
+      // Causal candlestick & liquidity sweep reversal detection (strictly <= bar i)
+      const prevOpen = arr.open[i - 1];
+      const prevClose = arr.close[i - 1];
+      const prevBody = Math.abs(prevClose - prevOpen);
+      const currBody = Math.abs(entry - open);
+      const isLiquiditySweepReversal = isBuy
+        ? lowerWickRatio >= 0.28 && arr.low[i] <= swingLow8 * 1.005 && closePos >= 0.53 && (rvol[i] || 0) >= 0.62
+        : upperWickRatio >= 0.28 && arr.high[i] >= swingHigh8 * 0.995 && closePos <= 0.47 && (rvol[i] || 0) >= 0.62;
+      const isStrongEngulfing = isBuy
+        ? prevClose < prevOpen && currBody >= Math.max(prevBody * 1.02, atrVal * 0.26) && entry >= prevOpen && open <= prevClose * 1.004 && bodyRatio >= 0.44 && (rvol[i] || 0) >= 0.64
+        : prevClose > prevOpen && currBody >= Math.max(prevBody * 1.02, atrVal * 0.26) && entry <= prevOpen && open >= prevClose * 0.996 && bodyRatio >= 0.44 && (rvol[i] || 0) >= 0.64;
+
+      const earlyEmaCross = isBuy
+        ? entry > ema21[i] && arr.close[i - 1] <= ema21[i - 1] * 1.006
+        : entry < ema21[i] && arr.close[i - 1] >= ema21[i - 1] * 0.994;
+      const compEarlyMatch = isBuy ? compRecentDip : compRecentTop;
+      const epEarlyMatch = Boolean(
+        epPt && (isBuy ? epPt.signal === 'DİP' || epPt.signal === 'ÖN AL' : epPt.signal === 'TEPE' || epPt.signal === 'ÖN SAT')
+      );
+      const earlyConfluenceCount =
+        (isLiquiditySweepReversal ? 1 : 0) +
+        (isStrongEngulfing ? 1 : 0) +
+        (recentDivDir === side ? 1 : 0) +
+        (compEarlyMatch ? 1 : 0) +
+        (epEarlyMatch ? 1 : 0);
+
+      // Core Trend Consensus: Supertrend AND UT Bot confirm direction,
+      // OR one confirms on an EMA21 reclaim / multi-engine early cluster with strong institutional flow
+      const bothTrendOk = stDir === s && utDir === s;
+      const earlyTrendCrossOk =
+        (stDir === s || utDir === s) &&
+        chopVal <= 53.5 &&
+        adxVal >= 18.5 &&
+        (isBuy ? cmfVal >= 0.025 : cmfVal <= -0.025) &&
+        ((earlyEmaCross && (rvol[i] || 0) >= 0.72 && earlyConfluenceCount >= 1) ||
+          (earlyConfluenceCount >= 2 && (rvol[i] || 0) >= 0.68));
+      if (!bothTrendOk && !earlyTrendCrossOk) return { score: 0, reasons: [], triggers: [] };
 
       // Hard EMA21 positional guard: prevents buying under EMA21 inside falling knife / breakdown
       if (isBuy && entry <= ema21[i]) return { score: 0, reasons: [], triggers: [] };
       if (!isBuy && entry >= ema21[i]) return { score: 0, reasons: [], triggers: [] };
 
-      // Institutional OBV & CVD flow MUST align with signal direction
-      const obvAligned = isBuy ? obvBull && (obvRising || cvdDelta > 0) : !obvBull && (obvFalling || cvdDelta < 0);
+      // Institutional OBV & CVD flow alignment
+      const obvAligned = isBuy ? obvBull && (obvRising || cvdDelta > 0 || cmfVal >= 0.02) : !obvBull && (obvFalling || cvdDelta < 0 || cmfVal <= -0.02);
       if (!obvAligned) return { score: 0, reasons: [], triggers: [] };
 
       // Directional Index (DI+ vs DI-) and minimum trend strength alignment
       const diAligned = isBuy ? adx.diPlus[i] > adx.diMinus[i] : adx.diMinus[i] > adx.diPlus[i];
-      if (!diAligned || adxVal < 18.5) return { score: 0, reasons: [], triggers: [] };
+      if (!diAligned || adxVal < 18.0) return { score: 0, reasons: [], triggers: [] };
 
       // Counter-macro headwind filter: require stronger trend + institutional flow when fighting Macro wind
       const counterMacro = (isBuy && macroBiasNorm < -0.35) || (!isBuy && macroBiasNorm > 0.35);
-      if (counterMacro && (adxVal < 21 || (rvol[i] || 0) < 0.90 || Math.abs(cmfVal) < 0.035)) {
+      if (counterMacro && (adxVal < 20 || (rvol[i] || 0) < 0.80 || Math.abs(cmfVal) < 0.03)) {
         return { score: 0, reasons: [], triggers: [] };
       }
 
@@ -345,7 +383,9 @@ export function computeCalibratedConfluence(
         st.flip[i - 1] === s ||
         ut.signal[i - 1] === s ||
         st.flip[i - 2] === s ||
-        ut.signal[i - 2] === s;
+        ut.signal[i - 2] === s ||
+        st.flip[i - 3] === s ||
+        ut.signal[i - 3] === s;
       const isFreshFlip = recentStUtFlip || emaCrossBar;
 
       const closeBreaksSwing = isBuy ? entry > swingHigh8 : entry < swingLow8;
@@ -353,38 +393,38 @@ export function computeCalibratedConfluence(
         !isBuy &&
         isFreshFlip &&
         entry < ema50[i] &&
-        closePos <= 0.34 &&
-        bodyRatio >= 0.44 &&
-        cmfVal <= -0.03;
+        closePos <= 0.38 &&
+        bodyRatio >= 0.40 &&
+        cmfVal <= -0.02;
 
-      if (isBuy && (rsiVal > 64.5 || rsiVal < 37.5)) return { score: 0, reasons: [], triggers: [] };
-      if (!isBuy && (rsiVal < 35.0 || rsiVal > 62.5)) return { score: 0, reasons: [], triggers: [] };
+      if (isBuy && (rsiVal > 69.5 || rsiVal < 34.0)) return { score: 0, reasons: [], triggers: [] };
+      if (!isBuy && (rsiVal < 30.5 || rsiVal > 66.0)) return { score: 0, reasons: [], triggers: [] };
 
       // Avoid shorting right into a 24-bar support trough unless strong institutional outflow
-      if (!isBuy && entry <= trough24 * 1.004 && rsiVal < 40 && cmfVal > -0.07) {
+      if (!isBuy && entry <= trough24 * 1.003 && rsiVal < 37 && cmfVal > -0.06) {
         return { score: 0, reasons: [], triggers: [] };
       }
 
       const dist = ((entry - ema21[i]) * s) / atrVal;
       // Strict extension cap prevents chasing stretched breakout/breakdown candles
-      if (dist > 1.55) return { score: 0, reasons: [], triggers: [] };
+      if (dist > 1.75) return { score: 0, reasons: [], triggers: [] };
 
       // Distinguish Genuine Price Breakout vs FOMO Blow-off Volume Spike & Block Post-Spike Chase (1..3 bars)
       const trendContinuityHigh = isStOrUtFlip
         ? rvol[i] <= 2.4 &&
-          adxVal >= 18.5 &&
+          adxVal >= 17.0 &&
           diAligned &&
-          chopVal < 55.8 &&
-          bodyRatio >= 0.42 &&
-          (isBuy ? closePos >= 0.60 && rsiVal <= 64.5 : closePos <= 0.40 && rsiVal >= 35.0) &&
-          dist <= 1.55
+          chopVal < 57.5 &&
+          bodyRatio >= 0.38 &&
+          (isBuy ? closePos >= 0.56 && rsiVal <= 68.0 : closePos <= 0.44 && rsiVal >= 32.0) &&
+          dist <= 1.72
         : rvol[i] <= 2.4 &&
-          adxVal >= 19.5 &&
+          adxVal >= 18.0 &&
           diAligned &&
-          chopVal < 55.5 &&
-          bodyRatio >= 0.42 &&
-          (isBuy ? closePos >= 0.60 && rsiVal <= 64.5 : closePos <= 0.40 && rsiVal >= 35.0) &&
-          dist <= 1.38;
+          chopVal < 56.5 &&
+          bodyRatio >= 0.38 &&
+          (isBuy ? closePos >= 0.56 && rsiVal <= 68.0 : closePos <= 0.44 && rsiVal >= 32.0) &&
+          dist <= 1.50;
 
       const bigVolGate = evaluateBigVolumeGate({
         idx: i,
@@ -412,54 +452,55 @@ export function computeCalibratedConfluence(
       // Bull-trap / Dead-cat bounce protection for AL inside falling EMA50/200 downtrends
       if (isBuy) {
         const strongReversalBacking =
-          (recentDivDir === 'AL' || entry > ema50[i] * 1.003) &&
-          cmfVal >= 0.03 &&
+          (recentDivDir === 'AL' || isLiquiditySweepReversal || entry > ema50[i] * 1.002) &&
+          cmfVal >= 0.02 &&
           obvBull &&
           cvdDelta > 0;
-        const steepDrawdownBounce = entry < peak28 * 0.85 && entry < ema50[i] && ema50SlopeAtr < -0.06;
+        const steepDrawdownBounce = entry < peak28 * 0.84 && entry < ema50[i] && ema50SlopeAtr < -0.07;
         if (steepDrawdownBounce && !strongReversalBacking) {
           return { score: 0, reasons: [], triggers: [] };
         }
-        if (ema50SlopeAtr < -0.15 && entry <= ema50[i] && !strongReversalBacking) {
+        if (ema50SlopeAtr < -0.18 && entry <= ema50[i] && !strongReversalBacking) {
           return { score: 0, reasons: [], triggers: [] };
         }
-        if (macroBelow200 && ema50[i] < ema200[i] && entry < ema50[i] && cmfVal < 0.04) {
+        if (macroBelow200 && ema50[i] < ema200[i] && entry < ema50[i] && cmfVal < 0.03) {
           return { score: 0, reasons: [], triggers: [] };
         }
       } else {
         // Mirror bull-market top-chasing protection for SAT unless confirmed breakdown / divergence
         const strongBearBacking =
           earlyDistributionFlip ||
-          (recentDivDir === 'SAT' && cmfVal <= -0.04 && !obvBull && cvdDelta < 0);
-        if (macroAbove200 && ema50[i] > ema200[i] && entry > ema50[i] && ema50SlopeAtr > 0.16 && !strongBearBacking) {
+          isLiquiditySweepReversal ||
+          (recentDivDir === 'SAT' && cmfVal <= -0.03 && !obvBull && cvdDelta < 0);
+        if (macroAbove200 && ema50[i] > ema200[i] && entry > ema50[i] && ema50SlopeAtr > 0.18 && !strongBearBacking) {
           return { score: 0, reasons: [], triggers: [] };
         }
       }
 
-      // Structural alignment: either EMA21/50 aligned OR fresh confirmed ST+UT+EMA21 flip with slope/BOS
+      // Structural alignment: either EMA21/50 aligned OR fresh confirmed flip OR multi-engine early reversal cluster
       const emaAligned = isBuy ? ema21[i] > ema50[i] : ema21[i] < ema50[i];
       const freshStructureBreak =
-        isFreshFlip &&
+        (isFreshFlip || earlyConfluenceCount >= 2) &&
         (isBuy
-          ? entry > ema21[i] && ema21[i] >= ema21[Math.max(0, i - 3)] * 0.996
-          : entry < ema21[i] && (ema21[i] <= ema21[Math.max(0, i - 3)] * 1.004 || earlyDistributionFlip));
+          ? entry > ema21[i] && ema21[i] >= ema21[Math.max(0, i - 3)] * 0.995
+          : entry < ema21[i] && (ema21[i] <= ema21[Math.max(0, i - 3)] * 1.005 || earlyDistributionFlip));
       if (!emaAligned && !freshStructureBreak) return { score: 0, reasons: [], triggers: [] };
 
       // Trigger Family 1: TDI Pro Volatility Band Crossover
       const tdiBounce = Boolean(
         tdiPt &&
           tdiPrev &&
-          vbWidth >= 11.2 &&
+          vbWidth >= 10.5 &&
           (isBuy
-            ? tdiPt.rsiPl > tdiPt.tsl && tdiPrev.rsiPl <= tdiPrev.tsl && tdiPrev.rsiPl < 56 && tdiPt.rsiPl <= 64.5
-            : tdiPt.rsiPl < tdiPt.tsl && tdiPrev.rsiPl >= tdiPrev.tsl && tdiPrev.rsiPl > 44 && tdiPt.rsiPl >= 35.0)
+            ? tdiPt.rsiPl > tdiPt.tsl && tdiPrev.rsiPl <= tdiPrev.tsl && tdiPrev.rsiPl < 58 && tdiPt.rsiPl <= 68
+            : tdiPt.rsiPl < tdiPt.tsl && tdiPrev.rsiPl >= tdiPrev.tsl && tdiPrev.rsiPl > 42 && tdiPt.rsiPl >= 32)
       );
 
       // Trigger Family 2: EarlyPulse Precursor Alignment
       const epAlign = Boolean(
         epPt &&
-          vbWidth >= 11.2 &&
-          dist <= 1.42 &&
+          vbWidth >= 10.5 &&
+          dist <= 1.55 &&
           (isBuy
             ? (epPt.signal === 'DİP' || epPt.signal === 'ÖN AL') && obvBull
             : (epPt.signal === 'TEPE' || epPt.signal === 'ÖN SAT') && !obvBull)
@@ -467,66 +508,102 @@ export function computeCalibratedConfluence(
 
       // Trigger Family 3: Confirmed Trend Flip/Breakdown or High-Quality EMA21 Pullback Continuation
       const diDominant = isBuy
-        ? adx.diPlus[i] > adx.diMinus[i] * 1.13
-        : adx.diMinus[i] > adx.diPlus[i] * 1.13;
+        ? adx.diPlus[i] > adx.diMinus[i] * 1.08
+        : adx.diMinus[i] > adx.diPlus[i] * 1.08;
       const isPullbackContinuation =
         emaAligned &&
-        chopVal < 54.8 &&
-        adxVal >= 21.5 &&
-        rvol[i] >= 0.85 &&
-        dist <= 1.14 &&
-        vbWidth >= 11.4 &&
-        bodyRatio >= 0.42 &&
+        chopVal < 56.0 &&
+        adxVal >= 19.5 &&
+        (rvol[i] || 0) >= 0.65 &&
+        dist <= 1.25 &&
+        vbWidth >= 10.5 &&
+        bodyRatio >= 0.36 &&
         (isBuy
-          ? cmfVal >= 0.03 && arr.low[i] <= ema21[i] * 1.008 && entry > ema21[i] && macd.hist[i] > macd.hist[i - 1]
-          : cmfVal <= -0.03 && arr.high[i] >= ema21[i] * 0.992 && entry < ema21[i] && macd.hist[i] < macd.hist[i - 1]);
+          ? cmfVal >= 0.01 && arr.low[i] <= ema21[i] * 1.012 && entry > ema21[i] && macd.hist[i] > macd.hist[i - 1]
+          : cmfVal <= -0.01 && arr.high[i] >= ema21[i] * 0.988 && entry < ema21[i] && macd.hist[i] < macd.hist[i - 1]);
 
       const trendContinuationTrigger = Boolean(
         ((isFreshFlip &&
           diDominant &&
-          rvol[i] >= 0.85 &&
-          dist <= 1.40 &&
-          (isBuy ? cmfVal >= 0.03 && macd.hist[i] > macd.hist[i - 1] : cmfVal <= -0.03 && macd.hist[i] < macd.hist[i - 1])) ||
+          (rvol[i] || 0) >= 0.65 &&
+          dist <= 1.55 &&
+          (isBuy ? cmfVal >= 0.01 && macd.hist[i] > macd.hist[i - 1] : cmfVal <= -0.01 && macd.hist[i] < macd.hist[i - 1])) ||
           isPullbackContinuation) &&
-          bodyRatio >= 0.41 &&
-          (isBuy ? rsiVal >= 42 && rsiVal <= 64.0 : rsiVal <= 58 && rsiVal >= 35.5)
+          bodyRatio >= 0.36 &&
+          (isBuy ? rsiVal >= 38 && rsiVal <= 67.5 : rsiVal <= 62 && rsiVal >= 32.5)
       );
 
       // Trigger Family 4: Quantum Squeeze Release (3-bar window) + WaveTrend Cross
       const sqzRelease =
         (sqz.squeezeOn[i - 1] === 1 || sqz.squeezeOn[i - 2] === 1 || sqz.squeezeOn[i - 3] === 1) &&
         sqz.squeezeOn[i] === 0 &&
-        (isBuy ? sqz.momentum[i] > 0 && cmfVal > 0 : sqz.momentum[i] < 0 && cmfVal < 0) &&
-        dist <= 1.48;
+        (isBuy ? sqz.momentum[i] > 0 && cmfVal > -0.01 : sqz.momentum[i] < 0 && cmfVal < 0.01) &&
+        dist <= 1.60;
       const wtCross =
         i > 1 &&
         (isBuy
-          ? wt.wt1[i] > wt.wt2[i] && wt.wt1[i - 1] <= wt.wt2[i - 1] && wt.wt1[i] < 28
-          : wt.wt1[i] < wt.wt2[i] && wt.wt1[i - 1] >= wt.wt2[i - 1] && wt.wt1[i] > -28);
-      const wtAligned = isBuy ? wt.wt1[i] > wt.wt2[i] && wt.wt1[i] <= 48 : wt.wt1[i] < wt.wt2[i] && wt.wt1[i] >= -48;
+          ? wt.wt1[i] > wt.wt2[i] && wt.wt1[i - 1] <= wt.wt2[i - 1] && wt.wt1[i] < 32
+          : wt.wt1[i] < wt.wt2[i] && wt.wt1[i - 1] >= wt.wt2[i - 1] && wt.wt1[i] > -32);
+      const wtAligned = isBuy ? wt.wt1[i] > wt.wt2[i] && wt.wt1[i] <= 52 : wt.wt1[i] < wt.wt2[i] && wt.wt1[i] >= -52;
 
       // Trigger Family 5: Composite Reversal Oscillator (RSI + MACD + WaveTrend + Flow + VixFix)
       const compReversalTrigger = Boolean(
         compPt &&
           compPrev &&
-          vbWidth >= 11.2 &&
-          dist <= 1.45 &&
+          vbWidth >= 10.5 &&
+          dist <= 1.55 &&
           (isBuy
             ? (compRecentDip ||
                 (compPt.composite > compPt.signalLine &&
                   compPrev.composite <= compPrev.signalLine &&
-                  compPrev.composite <= 8)) &&
-              cmfVal >= 0.01 &&
+                  compPrev.composite <= 10)) &&
+              cmfVal >= 0.0 &&
               obvBull
             : (compRecentTop ||
                 (compPt.composite < compPt.signalLine &&
                   compPrev.composite >= compPrev.signalLine &&
-                  compPrev.composite >= -8)) &&
-              cmfVal <= -0.01 &&
+                  compPrev.composite >= -10)) &&
+              cmfVal <= 0.0 &&
               !obvBull)
       );
 
-      if (!tdiBounce && !epAlign && !trendContinuationTrigger && !sqzRelease && !wtCross && !compReversalTrigger) {
+      // Trigger Family 6: Multi-Pillar Early Structure Reversal (Liquidity Sweep / Engulfing + Early Cluster)
+      const earlyClusterVotes =
+        (epAlign ? 1 : 0) +
+        (compReversalTrigger ? 1 : 0) +
+        (tdiBounce ? 1 : 0) +
+        (wtCross ? 1 : 0) +
+        (recentDivDir === side ? 1 : 0) +
+        ((isBuy ? b3 <= -12 : b3 >= 12) ? 1 : 0);
+
+      const earlyStructureTrigger = Boolean(
+        ((isLiquiditySweepReversal || isStrongEngulfing) && earlyClusterVotes >= 1) ||
+          earlyClusterVotes >= 2
+      ) &&
+        (isBuy ? cmfVal >= 0.01 : cmfVal <= -0.01) &&
+        dist <= 1.48 &&
+        vbWidth >= 10.5;
+
+      // Chop-trap filter: require genuine breakout volume or multi-engine early sweep when chop is elevated
+      if (
+        chopVal >= 56.5 &&
+        !bigVolGate.isConfirmedBigVolume &&
+        earlyClusterVotes < 2 &&
+        !earlyStructureTrigger &&
+        !isFreshFlip
+      ) {
+        return { score: 0, reasons: [], triggers: [] };
+      }
+
+      if (
+        !tdiBounce &&
+        !epAlign &&
+        !trendContinuationTrigger &&
+        !sqzRelease &&
+        !wtCross &&
+        !compReversalTrigger &&
+        !earlyStructureTrigger
+      ) {
         return { score: 0, reasons: [], triggers: [] };
       }
 
@@ -538,13 +615,13 @@ export function computeCalibratedConfluence(
         trendPts += 7;
         reasons.push('Supertrend + UT Bot Uyumu');
       } else if (stDir === s || utDir === s) {
-        trendPts += 3;
-        reasons.push(stDir === s ? 'Supertrend' : 'UT Bot');
+        trendPts += 4;
+        reasons.push(stDir === s ? 'Supertrend Erken Geçişi' : 'UT Bot Erken Geçişi');
       }
       if (emaAligned) trendPts += 2;
       if (closeBreaksSwing) {
         trendPts += 2;
-        reasons.push(isBuy ? 'Yukarı Yapısal Kırılım (BOS)' : 'Aşağı Yapısal Kırılım (BOS)');
+        reasons.push(isBuy ? 'Yukarı Yapısal Kırılım' : 'Aşağı Yapısal Kırılım');
       }
       if (adxVal >= 19 && diAligned) {
         trendPts += 4;
@@ -554,7 +631,7 @@ export function computeCalibratedConfluence(
       if (tdiBounce) {
         momPts += 8;
         triggers.push('TDI Pro');
-        reasons.push('TDI Pro VB Kesişimi');
+        reasons.push('TDI Pro Kesişimi');
       }
       if (epAlign) {
         momPts += 8;
@@ -564,12 +641,12 @@ export function computeCalibratedConfluence(
       if (sqzRelease) {
         momPts += 7;
         triggers.push('Squeeze Patlama');
-        reasons.push('TTM Squeeze Patlaması + CMF');
+        reasons.push('Sıkışma Patlaması + Para Akışı');
       }
       if (wtCross) {
         momPts += 6;
         triggers.push('WaveTrend');
-        reasons.push('WaveTrend Kesişim Teyidi');
+        reasons.push('WaveTrend Dönüş Teyidi');
       }
       if (compReversalTrigger) {
         momPts += compRecentDip || compRecentTop ? 8 : 6;
@@ -579,8 +656,20 @@ export function computeCalibratedConfluence(
             ? 'Bileşik Tepe/Dip Motoru (DİP AL)'
             : compRecentTop
             ? 'Bileşik Tepe/Dip Motoru (TEPE SAT)'
-            : 'Bileşik RSI·MACD·WT·OBV Kesişimi'
+            : 'Bileşik Momentum Kesişimi'
         );
+      }
+      if (earlyStructureTrigger) {
+        momPts += earlyClusterVotes >= 2 ? 7 : 5;
+        triggers.push(isLiquiditySweepReversal ? 'Likidite Süpürme' : 'Yutan Mum Dönüşü');
+        reasons.push(
+          isLiquiditySweepReversal
+            ? 'Fitil Süpürmesi + Erken Dönüş Kümesi'
+            : 'Güçlü Yutan Mum + Erken Dönüş Teyidi'
+        );
+      } else if (earlyClusterVotes >= 2) {
+        momPts += 3;
+        reasons.push('Çoklu Erken Sinyal Uyumu');
       }
       if (
         trendContinuationTrigger &&
@@ -588,16 +677,17 @@ export function computeCalibratedConfluence(
         !epAlign &&
         !sqzRelease &&
         !wtCross &&
-        !compReversalTrigger
+        !compReversalTrigger &&
+        !earlyStructureTrigger
       ) {
         momPts += 7;
         triggers.push(earlyDistributionFlip ? 'Dağıtım Kırılımı' : isFreshFlip ? 'Trend Kırılımı' : 'EMA21 Geri Çekilme');
         reasons.push(
           earlyDistributionFlip
-            ? 'ST+UT+Yapı Kırılım Teyidi'
+            ? 'Trend + Yapı Kırılım Teyidi'
             : isFreshFlip
             ? 'Supertrend/UT Kırılım Teyidi'
-            : 'EMA21 Trend Devam Onayı'
+            : 'Trend İçi Sağlıklı Geri Çekilme Onayı'
         );
       }
       if (wtAligned) {
@@ -608,7 +698,7 @@ export function computeCalibratedConfluence(
       }
       if ((isBuy && crsiVal <= 44) || (!isBuy && crsiVal >= 56)) {
         momPts += 3;
-        reasons.push('Connors RSI + Parkinson ATR');
+        reasons.push('Kısa Vade Aşırı Bölge Tepkisi');
       }
       if ((isBuy && b3 <= -15) || (!isBuy && b3 >= 15)) {
         momPts += 2;
@@ -616,7 +706,7 @@ export function computeCalibratedConfluence(
       if (recentDivDir === side) {
         momPts += 6;
         triggers.push('5P-Div');
-        reasons.push('5-Pivot RSI Diverjansı');
+        reasons.push('5-Pivot Uyumsuzluk Teyidi');
       } else if (recentDivDir && recentDivDir !== side) {
         momPts -= 5;
       }
@@ -625,6 +715,7 @@ export function computeCalibratedConfluence(
       }
       if (vbWidth < 11.5) momPts -= 5;
       if ((isBuy && rsiVal > 64.5) || (!isBuy && rsiVal < 34.5)) momPts -= 4;
+      if (dist > 1.32 && !bigVolGate.isConfirmedBigVolume && !isFreshFlip) momPts -= 3;
 
       let volPts = 0;
       if ((isBuy && obvBull) || (!isBuy && !obvBull)) {
@@ -659,22 +750,22 @@ export function computeCalibratedConfluence(
           const gTop = fibHi - fibSpan * 0.5;
           const gBot = fibHi - fibSpan * 0.618;
           if (arr.low[i] <= gTop * 1.006 && entry >= gBot * 0.992) {
-            ctxPts += 3;
-            reasons.push('AutoFib Altın Bölge (0.50–0.618) Desteği');
+            ctxPts += 4;
+            reasons.push('Fibonacci Altın Bölge Desteği');
           }
         } else if (!isBuy && fibHiIdx < fibLoIdx) {
           const gBot = fibLo + fibSpan * 0.5;
           const gTop = fibLo + fibSpan * 0.618;
           if (arr.high[i] >= gBot * 0.994 && entry <= gTop * 1.008) {
-            ctxPts += 3;
-            reasons.push('AutoFib Altın Bölge (0.50–0.618) Direnci');
+            ctxPts += 4;
+            reasons.push('Fibonacci Altın Bölge Direnci');
           }
         }
       }
       if (Math.abs(macroBiasNorm) >= 0.15) {
         const macroSigned = isBuy ? macroBiasNorm * 4.5 : -macroBiasNorm * 4.5;
         ctxPts += macroSigned;
-        if (macroSigned > 1.2) reasons.push('Makro Rüzgar Uyumlu');
+        if (macroSigned > 1.2) reasons.push('Makro Yön Uyumlu');
       }
 
       // Cross-panel confluence bonus/penalty (QQE Mod + STC + SmartFlow)
@@ -693,20 +784,24 @@ export function computeCalibratedConfluence(
       const sfOpposed = Boolean(sfPt && (isBuy ? sfPt.flowLine <= -18 : sfPt.flowLine >= 18));
 
       if (qqeAligned && stcAligned) {
-        subPanelPts += 3;
+        subPanelPts += 3 * wOrderFlowScale;
         reasons.push('QQE + STC İvme Teyidi');
       } else if (qqeAligned || stcAligned) {
-        subPanelPts += 1.5;
+        subPanelPts += 1.5 * wOrderFlowScale;
       }
       if (sfAligned) {
-        subPanelPts += 2;
+        subPanelPts += 2.2 * wWhaleScale;
         reasons.push('Akıllı Para Akışı Uyumu');
       } else if (sfOpposed) {
-        subPanelPts -= 4;
+        subPanelPts -= 4 * wWhaleScale;
+      }
+
+      if ((rvol[i] || 0) < 0.65 && !earlyStructureTrigger) {
+        volPts -= 3;
       }
 
       const rawScore =
-        50 +
+        45 +
         trendPts * wTrendScale +
         momPts * wMomScale +
         volPts * wVolScale +
@@ -714,7 +809,7 @@ export function computeCalibratedConfluence(
         subPanelPts;
 
       return {
-        score: Math.max(40, Math.min(96, Math.round(rawScore))),
+        score: Math.max(40, Math.min(95, Math.round(rawScore))),
         reasons,
         triggers,
       };

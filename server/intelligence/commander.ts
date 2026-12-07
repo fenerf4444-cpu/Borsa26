@@ -5,26 +5,34 @@ import { runOpportunityScan, ScanJobResult, ScanMode } from './scanner';
 import { getPosition, listPositions, reviewPositionWithSnapshot } from './positions';
 import { resolveCommanderQuery, V2Intent } from './intent';
 import { getSharedMacroContext, SharedMacroContext } from './marketContext';
-import { Timeframe } from '../../src/types/nexus';
+import {
+  applyCommanderSearchLearning,
+  ClientEngineContext,
+  getActiveCalibrationProfile,
+} from './calibrator';
+import { IndicatorParams, LayerWeights, Timeframe } from '../../src/types/nexus';
 
-const COMMANDER_SYSTEM_PROMPT = `Sen NEXUS AI COMMANDER, Türkçe konuşan, kanıta dayalı kripto piyasa araştırma ve risk asistanısın.
-Kullanıcıya genel ifadelerle zaman kaybettirme. Önce sonuç, sonra kanıt, sonra uygulanabilir koşullu senaryo ver.
-Sadece sana verilen güncel, zaman damgalı NEXUS verilerini kullan. Bilmediğin fiyatı, indikatörü, makro veriyi, olasılığı veya geçmiş sonucu uydurma. Eksik veriyi eksik olarak söyle.
-Aleyhte kanıtları ve hangi durumda fikrinin geçersiz olacağını açıkça belirt.
-'Kesin kazanır', 'garanti', 'zarar etmez' deme. Kalibre olasılık yoksa yüzde verme.
-Risk vetosunu aşma. Veto varsa NO_TRADE veya WATCH/RESEARCH dışında giriş sonucu verme.
-Zarar eden pozisyon için sırf başa başa dönmek amacıyla stopu uzaklaştırmayı veya plansız eklemeyi önerme.
-Yanıtını STRICT JSON olarak döndür:
+const COMMANDER_SYSTEM_PROMPT = `Sen KOMUTAN, günlük konuşma dilinde net ve güvenilir piyasa rehberisin.
+Kullanıcıların teknik analiz bilmediğini varsay.
+ASLA teknik terim veya kısaltma kullanma (örneğin RSI, ADX, RVOL, CVD, MACD, bps, Funding Z, OI, OOS, Brüt/Net R:R, Snapshot, Rejim, Diverjans, Likidite, Volatilite kelimelerini YAZMA).
+Bunun yerine herkesin hemen anlayacağı sade Türkçe kullan:
+- "alıcılar güçlü / satıcılar baskın / fiyat kararsız"
+- "işlem hacmi yüksek / düşük"
+- "olası kazanç, göze alınan riskin X katı"
+- "koruma sınırı / hedef bölge"
+Sadece verilen güncel verilere dayan; bilmediğin fiyatı veya garantiyi uydurma. 'Kesin kazanır', 'garanti' deme ve olasılık yüzdesi uydurma.
+Güvenlik engeli (veto) varsa ASLA "AL_ADAYI" seçme; "NO_TRADE" veya "TAKIP" / "BEKLE" seç.
+Yanıtını SADECE şu JSON şemasında döndür:
 {
   "snapshotId": "string",
   "candidateId": "string|null",
   "decision": "AL_ADAYI|TAKIP|BEKLE|POZISYONU_KORU_ADAYI|KAR_ALMA_ADAYI|RISK_AZALTMA_ADAYI|CIKIS_ADAYI|NO_TRADE|RESEARCH",
-  "summaryTr": "string (kısa, net, kanıtlı Türkçe özet)",
+  "summaryTr": "string (sade, günlük Türkçe ile net karar özeti; teknik terim kullanma)",
   "bullishEvidenceIds": ["ev_..."],
   "bearishEvidenceIds": ["ev_..."],
-  "conditionalTriggerTr": "string",
-  "invalidationTr": "string",
-  "alternativeScenarioTr": "string",
+  "conditionalTriggerTr": "string (sade Türkçe ile hangi şart gerçekleşirse harekete geçileceği)",
+  "invalidationTr": "string (sade Türkçe ile fikrin ne zaman iptal olacağı)",
+  "alternativeScenarioTr": "string (sade Türkçe ile alternatif güvenli plan)",
   "limitations": ["string"]
 }`;
 
@@ -90,112 +98,182 @@ export interface CommanderResponse {
     cached: boolean;
     latencyMs: number;
   };
+  calibrationUpdate?: {
+    version: number;
+    learningCount: number;
+    source: string;
+    confidenceThreshold: number;
+    weights: LayerWeights;
+    indicatorParams: IndicatorParams;
+    noteTr: string;
+  };
   paperOnly: true;
+}
+
+function formatPriceSimple(p: number | null | undefined): string {
+  if (p === null || p === undefined || !Number.isFinite(p) || p <= 0) return '—';
+  if (p >= 1000) return `$${p.toFixed(2)}`;
+  if (p >= 10) return `$${p.toFixed(3)}`;
+  if (p >= 1) return `$${p.toFixed(4)}`;
+  if (p >= 0.01) return `$${p.toFixed(5)}`;
+  return `$${p.toFixed(6)}`;
+}
+
+function plainDirectionLabel(dir: string | undefined): string {
+  if (!dir) return 'Kararsız';
+  if (dir === 'AL' || dir === 'LONG' || dir === 'YUKARI') return 'Yükseliş';
+  if (dir === 'SAT' || dir === 'SHORT' || dir === 'AŞAĞI') return 'Düşüş';
+  return 'Yatay / Bekle';
+}
+
+function plainClassificationLabel(c: DecisionSnapshot['classification']): string {
+  switch (c) {
+    case 'ACTIONABLE_RESEARCH':
+      return 'Fırsat Uygun';
+    case 'WATCH':
+      return 'İzlemeye Uygun';
+    case 'VETOED':
+      return 'Şu An Beklemek Güvenli';
+    case 'DATA_MISSING':
+      return 'Veri Eksik';
+  }
+}
+
+function plainMacroTone(m: SharedMacroContext): string {
+  if (m.marketTone === 'RISK_ON') return 'Piyasa iştahlı, alıcılar aktif';
+  if (m.marketTone === 'RISK_OFF') return 'Piyasa tedirgin, savunmada kalmak güvenli';
+  return 'Piyasa dengeli, seçici hareket ediyor';
+}
+
+function plainPosRecommendation(rec: string): string {
+  switch (rec) {
+    case 'POZISYONU_KORU_ADAYI':
+      return 'Elindekini Koru';
+    case 'KAR_ALMA_ADAYI':
+      return 'Kısmi Kâr Al';
+    case 'RISK_AZALTMA_ADAYI':
+      return 'Riski Azalt';
+    case 'CIKIS_ADAYI':
+      return 'Çıkış Düşün';
+    default:
+      return 'İzlemede Kal';
+  }
 }
 
 function buildTwelveAgentReports(
   snap: DecisionSnapshot,
   scan: ScanJobResult | null,
-  posReview: ReturnType<typeof reviewPositionWithSnapshot> | null
+  posReview: ReturnType<typeof reviewPositionWithSnapshot> | null,
+  clientContext?: ClientEngineContext
 ): AgentReportItem[] {
   const a = snap.assessment;
-  const km = a.keyMetrics;
   const byFamily = (fam: DecisionSnapshot['evidence'][number]['family']) =>
     snap.evidence.find((e) => e.family === fam);
 
-  const macroEv = byFamily('Macro');
-  const derivEv = byFamily('Derivatives');
   const flowEv = byFamily('Flow');
-  const quantEv = byFamily('Quant');
+  const derivEv = byFamily('Derivatives');
+  const trendEv = byFamily('Trend');
+  const momEv = byFamily('Momentum');
+  const volEv = byFamily('Volatility');
   const m = snap.macroContext;
+
+  const opposingVotes = (a.votes || []).filter(
+    (v) =>
+      (snap.plan.direction === 'LONG' && v.vote === 'SAT') ||
+      (snap.plan.direction === 'SHORT' && v.vote === 'AL')
+  ).length;
+
+  const activeFormations = clientContext?.formations || a.formations || [];
+  const topForm = activeFormations[0];
+  const temporalLeaders = clientContext?.temporalTopIndicators || a.temporalTopIndicators || [];
+  const temporalAgree = temporalLeaders.filter((t) =>
+    snap.plan.direction === 'LONG' ? t.vote === 'AL' : snap.plan.direction === 'SHORT' ? t.vote === 'SAT' : t.vote !== 'NÖTR'
+  ).length;
+  const fibInfo = clientContext?.fibSummary || a.fibAlignmentSummary || '';
 
   return [
     {
-      agent: 'Data Guardian',
-      role: 'Veri Tazeliği & Bütünlük',
-      verdict: snap.vetoes.some((v) => v.includes('STALE') || v.includes('SPREAD') || v.includes('EKSİK'))
-        ? 'UYARI'
-        : 'TEMİZ',
-      detail: `Kalite ${(snap.dataQualityScore * 100).toFixed(0)}%, Venue=${snap.venue}, Spread=${
-        snap.spreadBps !== null ? `${snap.spreadBps} bps` : 'MISSING'
-      }, Eksik=${snap.missing.join(', ') || 'Yok'}`,
+      agent: 'Veri Kontrol Uzmanı',
+      role: 'Fiyat ve veri güncelliği',
+      verdict: snap.dataQualityScore >= 0.8 ? 'TEMİZ' : 'DİKKAT',
+      detail: `Canlı veriler %${Math.round(snap.dataQualityScore * 100)} oranında tam ve güncel (${snap.venue === 'Binance Spot' ? 'Spot Piyasa' : 'Vadeli Piyasa'}).`,
     },
     {
-      agent: 'Macro Strategist',
-      role: 'Makro Rejim & Rotasyon',
-      verdict: `${m.marketTone} / ${m.rotationState}`,
-      detail: `${macroEv?.interpretation || 'Makro veri sınırlı.'} | BTC.D=${
-        m.btcDominancePct !== null ? `${m.btcDominancePct}%` : 'MISSING'
-      }, BTCDOM=${m.btcDomFuturesIndex ?? 'MISSING'}, 1W=${m.horizons.weekly.direction}, 1M=${m.horizons.monthly.direction}`,
+      agent: 'Büyük Resim Rehberi',
+      role: 'Genel piyasa havası',
+      verdict: m.marketTone === 'RISK_ON' ? 'OLUMLU' : m.marketTone === 'RISK_OFF' ? 'TEDİRGİN' : 'DENGELİ',
+      detail: `${plainMacroTone(m)}. Günlük yön: ${plainDirectionLabel(m.horizons.daily.direction)}, Haftalık yön: ${plainDirectionLabel(m.horizons.weekly.direction)}.`,
     },
     {
-      agent: 'Universe Hunter',
-      role: 'Kademeli Evren Taraması',
-      verdict: scan ? `${scan.passedCount} ADAY / ${scan.watchCount} İZLEME` : 'TEK SEMBOL',
+      agent: 'Fırsat Tarayıcı',
+      role: 'Piyasadaki öne çıkanlar',
+      verdict: scan ? `${scan.passedCount} UYGUN` : 'TEK COİN',
       detail: scan
-        ? `${scan.universeTotalCount} USDT pariteden ${scan.evaluatedCount} kısa liste tarandı (Hata: ${scan.errorCount}, Veto: ${scan.vetoedCount}).`
-        : `${snap.symbol} (${snap.marketType}) odak analizi.`,
+        ? `Yüksek hacimli ${scan.evaluatedCount} coin tarandı; ${scan.passedCount} uygun aday bulundu.`
+        : `${snap.symbol.replace('USDT', '')} için ayrıntılı inceleme yapıldı.`,
     },
     {
-      agent: 'Trend Architect',
-      role: 'VectorTrend / UT / Kernel',
-      verdict: `${a.supertrendSignal?.direction || 'NÖTR'} / ${a.utBotSignal?.direction || 'NÖTR'}`,
-      detail: `Rejim: ${a.regime}, Unified Skor: ${a.unifiedScore}/100, TF: ${snap.timeframe}`,
+      agent: 'Yön Okuyucu',
+      role: 'Ana gidişat yönü',
+      verdict: plainDirectionLabel(a.supertrendSignal?.direction),
+      detail: `${trendEv?.interpretation || 'Ana yön göstergeleri değerlendirildi.'}${
+        temporalLeaders.length > 0 ? ` Bu zaman aralığının en başarılı öncülerinden ${temporalAgree}/${temporalLeaders.length} tanesi uyumlu.` : ''
+      }`,
     },
     {
-      agent: 'Reversal Specialist',
-      role: 'Dip/Tepe & Diverjans',
-      verdict: km?.rsiDivergence5P?.type || 'NÖTR',
-      detail: `5P Diverjans: ${km?.rsiDivergence5P?.detail || 'Belirgin uyumsuzluk yok'}`,
+      agent: 'Dönüş Gözlemcisi',
+      role: 'Fiyat yorgunluğu ve yapı şekli',
+      verdict: snap.utNadaraya ? plainDirectionLabel(snap.utNadaraya.direction) : 'DENGELİ',
+      detail: `${momEv?.interpretation || 'Fiyatın aşırı yükselip yükselmediği kontrol edildi.'}${
+        topForm ? ` Grafikte belirgin "${topForm.name.toLowerCase()}" fiyat şekli izleniyor.` : ''
+      }${fibInfo && fibInfo !== '—' ? ` Kritik fiyat bölgesi: ${fibInfo.toLowerCase()}.` : ''}`,
     },
     {
-      agent: 'Flow & Derivatives',
-      role: 'Kapalı RVOL, Funding Z & OI',
-      verdict: `Kapalı RVOL ${snap.closedRvol !== null ? `${snap.closedRvol}x` : 'MISSING'}`,
-      detail: `${flowEv?.interpretation || ''} | ${derivEv?.interpretation || 'Türev verisi eksik'}`,
+      agent: 'Hacim ve İlgi Uzmanı',
+      role: 'Alıcı-satıcı canlılığı',
+      verdict: snap.closedRvol !== null && snap.closedRvol >= 1.2 ? 'CANLI' : 'NORMAL',
+      detail: `${flowEv?.interpretation || ''} ${snap.marketType === 'PERP_RESEARCH' ? derivEv?.interpretation || '' : ''}`.trim(),
     },
     {
-      agent: 'Execution Researcher',
-      role: 'Giriş, SL, TP & Maliyet',
-      verdict: snap.plan.direction,
-      detail: `Brüt R/R: ${snap.plan.grossRR ?? '—'} | Net R/R: ${snap.plan.netRR ?? '—'} | ${snap.plan.costBreakdown}`,
-    },
-    {
-      agent: 'Quant Validator',
-      role: 'Olasılık & Kalibrasyon',
-      verdict: snap.plan.calibrationStatus === 'CALIBRATED' ? 'KALİBRE' : 'KALİBRASYON YOK',
-      detail: quantEv?.interpretation || 'OOS kalibrasyon örneklemi yok; EV/olasılık gizlendi.',
-    },
-    {
-      agent: 'Portfolio Risk Officer',
-      role: 'Nihai Veto Otoritesi',
-      verdict: snap.vetoes.length > 0 ? `VETO (${snap.vetoes.length})` : snap.classification,
-      detail: snap.vetoes.join(' | ') || 'Hard veto tetiklenmedi.',
-    },
-    {
-      agent: 'Position Mentor',
-      role: 'Açık Pozisyon Yönetimi',
-      verdict: posReview ? posReview.recommendation : 'POZİSYON SEÇİLMEDİ',
-      detail: posReview
-        ? `${posReview.explanation} (PnL: $${posReview.unrealizedPnlUsdt})`
-        : 'Açık pozisyon bağlamı yok.',
-    },
-    {
-      agent: 'Red Team Critic',
-      role: 'Karşıt Kanıt & İptal',
-      verdict: `${(a.votes || []).filter((v) => v.vote === 'SAT').length} KARŞI OY`,
+      agent: 'Fiyat Planlayıcı',
+      role: 'Alış, koruma ve hedef noktaları',
+      verdict: snap.plan.direction === 'NO_TRADE' ? 'BEKLE' : snap.plan.direction === 'LONG' ? 'YUKARI PLAN' : 'AŞAĞI PLAN',
       detail:
-        (a.votes || [])
-          .filter((v) => v.vote === 'SAT')
-          .slice(0, 3)
-          .map((v) => v.name)
-          .join(', ') || 'Belirgin karşıt indikatör oyu yok; yine de geçersizlik koşulu izlenmeli.',
+        snap.plan.direction === 'NO_TRADE'
+          ? 'Şu an uygun bir alış-satış planı önerilmiyor.'
+          : `Olası kazanç, riske göre ${snap.plan.netRR ?? '—'} kat seviyesinde. ${snap.plan.costBreakdown}`,
     },
     {
-      agent: 'Commander',
-      role: 'Karar Orkestratörü',
-      verdict: snap.plan.direction === 'NO_TRADE' ? 'BEKLE / NO_TRADE' : `${snap.classification} (${a.finalClass})`,
-      detail: `Snapshot ${snap.id} | ${snap.timeframe} | ${snap.venue}`,
+      agent: 'Gerçekçilik Denetçisi',
+      role: 'Geçmiş doğrulama sınırı',
+      verdict: 'TEMKİNLİ',
+      detail: `Genel uyum puanı 100 üzerinden ${a.unifiedScore}. Piyasa kesin garanti vermez; puan sadece mevcut durumu özetler.`,
+    },
+    {
+      agent: 'Güvenlik Kalkanı',
+      role: 'Zararı önleme kontrolü',
+      verdict: snap.vetoes.length > 0 ? 'DUR / BEKLE' : plainClassificationLabel(snap.classification),
+      detail: snap.vetoes[0] || 'Önemli bir güvenlik engeli tespit edilmedi.',
+    },
+    {
+      agent: 'İşlem Koçu',
+      role: 'Elindeki işlemi koruma',
+      verdict: posReview ? plainPosRecommendation(posReview.recommendation) : 'İŞLEM SEÇİLMEDİ',
+      detail: posReview
+        ? posReview.explanation
+        : 'Şu an bağlı açık bir işlemin yok; yalnızca piyasa incelendi.',
+    },
+    {
+      agent: 'Karşı Görüş Uzmanı',
+      role: 'Ters gidebilecek durumlar',
+      verdict: opposingVotes > 0 ? `${opposingVotes} UYARI` : 'UYUMLU',
+      detail: volEv?.interpretation || 'Her planda koruma sınırı belirlemek zorunludur.',
+    },
+    {
+      agent: 'Baş Danışman',
+      role: 'Nihai sade özet',
+      verdict: snap.plan.direction === 'NO_TRADE' ? 'ACELE ETME' : plainDirectionLabel(snap.plan.direction),
+      detail: `${snap.symbol.replace('USDT', '')} için güncel fiyat ${formatPriceSimple(snap.price)}. ${plainClassificationLabel(snap.classification)}.`,
     },
   ];
 }
@@ -213,6 +291,7 @@ export function buildDeterministicNarrative(
     .map((e) => e.id)
     .slice(0, 4);
   const topCand = scan?.candidates[0];
+  const coinName = snap.symbol.replace('USDT', '');
 
   let decision: DecisionClass = 'BEKLE';
   if (posReview) {
@@ -232,54 +311,66 @@ export function buildDeterministicNarrative(
   const summaryParts: string[] = [];
 
   if (posReview) {
+    const posCoin = posReview.symbol.replace('USDT', '');
     summaryParts.push(
-      `${posReview.symbol} pozisyonu (${snap.venue}, ${snap.timeframe}) güncel fiyat $${posReview.currentPrice} (Açık PnL: $${posReview.unrealizedPnlUsdt}, %${posReview.pnlPct}). ${posReview.explanation}`
+      `${posCoin} işlemin şu an ${formatPriceSimple(posReview.currentPrice)} fiyatında (%${posReview.pnlPct} ${
+        posReview.pnlPct >= 0 ? 'kâr' : 'zarar'
+      }). ${posReview.explanation}`
     );
   } else if (intent === 'MARKET_REGIME') {
     const m = snap.macroContext;
     summaryParts.push(
-      `Piyasa Rejimi (${m.marketTone} / ${m.rotationState}): F&G=${m.fearGreedValue ?? 'MISSING'} (${m.fearGreedLabel}), BTC.D=${
-        m.btcDominancePct !== null ? `${m.btcDominancePct}%` : 'MISSING'
-      }, BTCDOM Vadeli Endeks=${m.btcDomFuturesIndex ?? 'MISSING'}, ETH/BTC=${m.ethBtcPrice ?? 'MISSING'} (7g %${
-        m.ethBtcChange7dPct ?? '—'
-      }).`
+      `Genel piyasa şu an ${m.marketTone === 'RISK_ON' ? 'olumlu ve iştahlı' : m.marketTone === 'RISK_OFF' ? 'tedirgin ve savunmacı' : 'dengeli ve bekle-gör'} modunda.`
     );
     summaryParts.push(
-      `BTC Çoklu Ufuk: 1G=${m.horizons.daily.direction} (%${m.horizons.daily.returnPct ?? '—'}), 1H=${
-        m.horizons.weekly.direction
-      } (%${m.horizons.weekly.returnPct ?? '—'}), 1A=${m.horizons.monthly.direction} (${m.horizons.monthly.status}).`
+      `Bitcoin büyük resimde 4 saatlikte ${plainDirectionLabel(m.horizons.fourHour?.direction).toLowerCase()}, günlükte ${plainDirectionLabel(m.horizons.daily.direction).toLowerCase()}, haftalıkta ${plainDirectionLabel(m.horizons.weekly.direction).toLowerCase()} görünüyor.`
     );
+    if (m.fearGreedValue !== null) {
+      summaryParts.push(`Piyasa ruh hali 100 üzerinden ${m.fearGreedValue} (${m.fearGreedLabel}).`);
+    }
   } else if (intent === 'COMPARE' && comparison && comparison.length >= 2) {
-    const lines = comparison.map(
-      (c) =>
-        `${c.symbol}: $${c.price} | ${c.finalClass} (${c.unifiedScore}/100) | Net R/R: ${c.netRR ?? '—'} | RVOL: ${
-          c.closedRvol !== null ? `${c.closedRvol}x` : 'MISSING'
-        } | Durum: ${c.classification}`
-    );
-    summaryParts.push(`Karşılaştırma (${snap.timeframe}): ${lines.join(' vs ')}.`);
+    const lines = comparison.map((c) => {
+      const name = c.symbol.replace('USDT', '');
+      const statusTxt = c.vetoes.length > 0 ? 'beklemede kalmak güvenli' : `${c.unifiedScore}/100 uyum puanı`;
+      return `${name} (${formatPriceSimple(c.price)}): ${statusTxt}`;
+    });
+    summaryParts.push(`Karşılaştırma özeti: ${lines.join(' · ')}.`);
   } else if (scan) {
-    summaryParts.push(
-      `${scan.mode} (${scan.timeframe}, ${scan.marketType}) taramasında ${scan.universeTotalCount} likit pariteden ${scan.evaluatedCount} aday değerlendirildi: ${scan.passedCount} aday, ${scan.watchCount} izleme, ${scan.vetoedCount} veto (hata: ${scan.errorCount}).`
-    );
+    summaryParts.push(`Piyasadaki yüksek hacimli ${scan.evaluatedCount} coin tek tek incelendi.`);
     if (topCand) {
       summaryParts.push(
-        `En güçlü araştırma adayı: ${topCand.symbol} ($${topCand.price}, ${topCand.finalClass}, Skor ${topCand.unifiedScore}/100, Brüt R/R ${
-          topCand.grossRR ?? '—'
-        }, Net R/R ${topCand.netRR ?? '—'}, Kapalı RVOL ${topCand.closedRvol ?? '—'}x).`
+        `Şu an en düzenli duran aday ${topCand.symbol.replace('USDT', '')} (fiyat ${formatPriceSimple(topCand.price)}, uyum puanı ${topCand.unifiedScore}/100${
+          topCand.netRR ? `, olası kazanç riskin ${topCand.netRR} katı` : ''
+        }).`
       );
     } else if (scan.noTradeMessage) {
       summaryParts.push(scan.noTradeMessage);
     }
   } else {
+    const dirWord =
+      snap.plan.direction === 'LONG'
+        ? 'yükseliş yönlü izlemeye uygun'
+        : snap.plan.direction === 'SHORT'
+        ? 'düşüş yönlü riskli bölgede'
+        : 'şu an yeni giriş için uygun değil';
     summaryParts.push(
-      `${snap.symbol} (${snap.venue}, ${snap.timeframe}) güncel fiyatı $${snap.price}. NEXUS: ${snap.assessment.finalClass} (Skor ${snap.assessment.unifiedScore}/100, Rejim ${snap.assessment.regime}, Sınıf ${snap.classification}). Kapalı RVOL=${
-        snap.closedRvol !== null ? `${snap.closedRvol}x` : 'MISSING'
-      }, Brüt R/R=${snap.plan.grossRR ?? '—'}, Net R/R=${snap.plan.netRR ?? '—'}.`
+      `${coinName} güncel fiyatı ${formatPriceSimple(snap.price)}. Yapılan çok katmanlı incelemede durum "${dirWord}" görünüyor (uyum puanı ${snap.assessment.unifiedScore}/100).`
     );
+    if (snap.plan.direction !== 'NO_TRADE' && snap.plan.netRR) {
+      summaryParts.push(
+        `Örnek planda masraflar çıktıktan sonraki kazanç beklentisi, göze alınan riskin ${snap.plan.netRR} katı.`
+      );
+    }
+    const topForm = snap.assessment.formations?.[0];
+    if (topForm) {
+      summaryParts.push(
+        `Grafik yapısında ${topForm.predictedDirection === 'YUKARI' ? 'yükseliş' : topForm.predictedDirection === 'AŞAĞI' ? 'düşüş' : 'denge'} işaret eden bir fiyat şekli oluşmuş.`
+      );
+    }
   }
 
-  if (snap.vetoes.length > 0) {
-    summaryParts.push(`Aktif Veto: ${snap.vetoes[0]}. Yeni giriş önerilmiyor.`);
+  if (snap.vetoes.length > 0 && !posReview) {
+    summaryParts.push(`Önemli uyarı: ${snap.vetoes[0]}`);
   }
 
   return {
@@ -292,14 +383,12 @@ export function buildDeterministicNarrative(
     conditionalTriggerTr: snap.plan.trigger,
     invalidationTr: snap.plan.invalidation,
     alternativeScenarioTr:
-      snap.assessment.riskNote ||
-      'Kapanmış mum teyidi gelmezse veya spread/volatilite artarsa işlem açmadan beklemede kalın.',
+      'Beklediğin fiyat tepkisi netleşmezse veya piyasa aniden sertleşirse işlem açmadan beklemek en güvenli seçenektir.',
     limitations: [
-      'Bu analiz kişisel araştırma ve paper planlama amaçlıdır; kesin kazanç garantisi vermez.',
-      ...(snap.plan.calibrationStatus === 'UNCALIBRATED'
-        ? ['OOS kalibrasyon örneklemi henüz yok; kesin kazanma olasılığı ve EV üretilmemiştir.']
+      'Bu değerlendirme yalnızca bilgilendirme amaçlıdır; hiçbir gösterge kesin kazanç garantisi vermez.',
+      ...(snap.missing.length > 0
+        ? ['Bazı yardımcı piyasa verilerine şu an erişilemediği için mevcut olan net verilerle karar verildi.']
         : []),
-      ...(snap.missing.length > 0 ? [`Eksik veri alanları: ${snap.missing.join(', ')}`] : []),
     ],
   };
 }
@@ -319,23 +408,19 @@ export function validateAndSanitizeNarrative(
 
     const n = validated.data;
 
-    // 1. Reject wrong snapshotId if LLM hallucinated a completely different id
     if (n.snapshotId !== snap.id) {
       return { narrative: fallbackNarrative, rejectedReason: 'SNAPSHOT_ID_MISMATCH' };
     }
 
-    // 2. Reject if vetoed/NO_TRADE snapshot gets an aggressive entry decision
     const hasHardBlock = snap.vetoes.length > 0 || snap.plan.direction === 'NO_TRADE';
     if (hasHardBlock && n.decision === 'AL_ADAYI') {
       return { narrative: fallbackNarrative, rejectedReason: 'VETO_CONFLICT' };
     }
 
-    // 3. Reject if uncalibrated snapshot claims calibrated probability percentages
     if (snap.plan.calibrationStatus === 'UNCALIBRATED' && /%\d+\s*(olasılık|ihtimal|kazanma)/i.test(n.summaryTr)) {
       return { narrative: fallbackNarrative, rejectedReason: 'UNCALIBRATED_PROBABILITY_CLAIM' };
     }
 
-    // 4. Reject if a specific target symbol was requested and summary mentions a different ticker without mentioning expectedSymbol
     if (expectedSymbol) {
       const base = expectedSymbol.replace(/USDT$/i, '').toUpperCase();
       const mentionsExpected = new RegExp(`\\b${base}(USDT)?\\b`, 'i').test(n.summaryTr);
@@ -366,8 +451,10 @@ export async function executeCommanderQuery(params: {
   positionId?: string;
   candidateId?: string;
   conversationId?: string;
+  clientContext?: ClientEngineContext;
 }): Promise<CommanderResponse> {
   const posInput = params.positionId ? getPosition(params.positionId) : undefined;
+  const activeCal = getActiveCalibrationProfile();
 
   const resolved = resolveCommanderQuery({
     message: params.message,
@@ -401,7 +488,7 @@ export async function executeCommanderQuery(params: {
         : resolved.intent === 'SWING'
         ? 'SWING'
         : 'DAY');
-    scan = await runOpportunityScan(scanMode, 5, 10_000_000, resolved.marketType);
+    scan = await runOpportunityScan(scanMode, 5, 10_000_000, resolved.marketType, activeCal.version);
   }
 
   let primarySymbol = resolved.primarySymbol;
@@ -416,7 +503,6 @@ export async function executeCommanderQuery(params: {
     sharedMacro
   );
 
-  // Build comparison snapshots if COMPARE intent with >= 2 symbols
   let comparison: ComparisonItem[] | null = null;
   if (resolved.intent === 'COMPARE' && resolved.symbols.length >= 2) {
     const compareSyms = resolved.symbols.slice(0, 3);
@@ -448,9 +534,22 @@ export async function executeCommanderQuery(params: {
       : undefined);
   const posReview = pos ? reviewPositionWithSnapshot(pos, snap) : null;
 
-  const agentReports = buildTwelveAgentReports(snap, scan, posReview);
+  const agentReports = buildTwelveAgentReports(snap, scan, posReview, params.clientContext);
   const detNarrative = buildDeterministicNarrative(snap, scan, posReview, resolved.intent, comparison);
   const deterministicFallback = () => JSON.stringify(detNarrative);
+
+  const mergedTemporal = params.clientContext?.temporalTopIndicators || snap.assessment.temporalTopIndicators || [];
+  const mergedFormations =
+    params.clientContext?.formations ||
+    (snap.assessment.formations || []).map((f) => ({
+      name: f.name,
+      direction: (f.predictedDirection === 'YUKARI' ? 'AL' : f.predictedDirection === 'AŞAĞI' ? 'SAT' : 'NÖTR') as
+        | 'AL'
+        | 'SAT'
+        | 'NÖTR',
+      confidence: f.confidence,
+    }));
+  const mergedFibSummary = params.clientContext?.fibSummary || snap.assessment.fibAlignmentSummary || null;
 
   const compactDossier = {
     intent: resolved.intent,
@@ -465,25 +564,42 @@ export async function executeCommanderQuery(params: {
     asOf: snap.asOf,
     classification: snap.classification,
     vetoes: snap.vetoes,
-    closedRvol: snap.closedRvol,
-    openCandleRvolPreview: snap.openCandleRvolPreview,
-    derivatives: snap.derivatives,
+    utNadaraya: snap.utNadaraya,
+    temporalLeaders: mergedTemporal.slice(0, 5),
+    activeFormations: mergedFormations.slice(0, 4).map((f) => ({
+      name: f.name,
+      direction: f.direction,
+      confidence: f.confidence,
+    })),
+    priceZoneSummary: mergedFibSummary,
+    nqConsensus:
+      params.clientContext?.nqSuiteSummary ||
+      (snap.assessment.nqSuite
+        ? `${snap.assessment.nqSuite.vectorTrend.currentPhase} (${snap.assessment.nqSuite.utFusionX.slowDir > 0 ? 'Yukarı yön' : 'Aşağı yön'})`
+        : null),
+    activeCalibration: {
+      version: activeCal.version,
+      source: activeCal.source,
+      confidenceThreshold: activeCal.confidenceThreshold,
+      learningCount: activeCal.learningCount,
+    },
     macro: {
       fearGreedValue: snap.macroContext.fearGreedValue,
+      fearGreedLabel: snap.macroContext.fearGreedLabel,
       btcDominancePct: snap.macroContext.btcDominancePct,
-      btcDomFuturesIndex: snap.macroContext.btcDomFuturesIndex,
-      ethBtcPrice: snap.macroContext.ethBtcPrice,
       marketTone: snap.macroContext.marketTone,
-      rotationState: snap.macroContext.rotationState,
-      horizons: snap.macroContext.horizons,
+      horizons: {
+        fourHour: snap.macroContext.horizons.fourHour?.direction,
+        daily: snap.macroContext.horizons.daily.direction,
+        weekly: snap.macroContext.horizons.weekly.direction,
+        monthly: snap.macroContext.horizons.monthly.direction,
+      },
     },
     evidence: snap.evidence.map((e) => ({
       id: e.id,
-      family: e.family,
       metric: e.metric,
       value: e.value,
       direction: e.direction,
-      freshness: e.freshness,
       interpretation: e.interpretation,
     })),
     plan: snap.plan,
@@ -491,12 +607,9 @@ export async function executeCommanderQuery(params: {
       symbol: c.symbol,
       price: c.price,
       direction: c.direction,
-      classification: c.classification,
-      finalClass: c.finalClass,
       score: c.unifiedScore,
-      grossRR: c.grossRR,
       netRR: c.netRR,
-      vetoes: c.vetoes,
+      reasons: c.reasons,
     })),
     comparison,
     positionReview: posReview,
@@ -505,7 +618,7 @@ export async function executeCommanderQuery(params: {
   const aiResult = await routeFreeAiCall(
     {
       intent: resolved.intent,
-      cacheKey: `cmd_v2_${resolved.intent}_${resolved.marketType}_${resolved.decisionTimeframe}_${snap.hash}_${params.message.slice(0, 60)}`,
+      cacheKey: `cmd_v3_${resolved.intent}_${resolved.marketType}_${resolved.decisionTimeframe}_${snap.hash}_${params.message.slice(0, 60)}`,
       cacheTtlMs: resolved.decisionTimeframe === '1m' || resolved.decisionTimeframe === '5m' ? 30_000 : 120_000,
       expectJson: true,
       messages: [
@@ -522,6 +635,14 @@ export async function executeCommanderQuery(params: {
     detNarrative,
     resolved.primarySymbol
   );
+
+  const learned = applyCommanderSearchLearning({
+    message: params.message,
+    symbol: snap.symbol,
+    timeframe: snap.timeframe,
+    snapshot: snap,
+    clientContext: params.clientContext,
+  });
 
   return {
     ok: true,
@@ -564,6 +685,15 @@ export async function executeCommanderQuery(params: {
       fallbackBadge: aiResult.fallbackBadge,
       cached: aiResult.cached,
       latencyMs: aiResult.latencyMs,
+    },
+    calibrationUpdate: {
+      version: learned.profile.version,
+      learningCount: learned.profile.learningCount,
+      source: learned.profile.source,
+      confidenceThreshold: learned.profile.confidenceThreshold,
+      weights: learned.profile.weights,
+      indicatorParams: learned.profile.indicatorParams,
+      noteTr: learned.noteTr,
     },
     paperOnly: true,
   };

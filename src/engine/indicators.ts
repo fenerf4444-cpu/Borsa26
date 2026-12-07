@@ -1243,10 +1243,10 @@ export function detectCandlePatterns(
   candles: Candle[],
   timeframe: string
 ): CandlePatternHit | null {
-  // Always analyze the last CLOSED candle (or second-to-last if last is unclosed)
+  // Always analyze the last CLOSED candle (strictly causal)
   let idx = candles.length - 1;
   while (idx >= 2 && !candles[idx].isClosed) idx--;
-  if (idx < 5) return null;
+  if (idx < 6) return null;
 
   const c = candles[idx];
   const prev = candles[idx - 1];
@@ -1260,151 +1260,363 @@ export function detectCandlePatterns(
   const isBear = c.close < c.open;
 
   const pBody = Math.abs(prev.close - prev.open);
+  const pRange = Math.max(prev.high - prev.low, 1e-12);
   const pIsBull = prev.close > prev.open;
   const pIsBear = prev.close < prev.open;
 
-  // Context trend over last 5 closed bars before idx
-  const trendDown = candles[idx - 1].close < candles[idx - 5].close;
-  const trendUp = candles[idx - 1].close > candles[idx - 5].close;
-
-  if (pIsBear && isBull && c.open <= prev.close && c.close >= prev.open && body > pBody * 1.05) {
-    return {
-      name: 'Bullish Engulfing',
-      direction: 'AL',
-      strength: trendDown ? 85 : 68,
-      timeframe,
-      barIndex: idx,
-      contextNote: trendDown ? 'Düşüş sonrası güçlü yutan boğa' : 'Yukarı yutan mum',
-    };
-  }
-  if (pIsBull && isBear && c.open >= prev.close && c.close <= prev.open && body > pBody * 1.05) {
-    return {
-      name: 'Bearish Engulfing',
-      direction: 'SAT',
-      strength: trendUp ? 85 : 68,
-      timeframe,
-      barIndex: idx,
-      contextNote: trendUp ? 'Yükseliş sonrası güçlü yutan ayı' : 'Aşağı yutan mum',
-    };
-  }
-
-  // Morning Star / Evening Star
   const p2Body = Math.abs(prev2.close - prev2.open);
   const p2Range = Math.max(prev2.high - prev2.low, 1e-12);
+
+  // Local ATR(14) up to closed bar idx
+  const atrStart = Math.max(1, idx - 13);
+  let atrSum = 0;
+  let atrCnt = 0;
+  for (let k = atrStart; k <= idx; k++) {
+    const tr = Math.max(
+      candles[k].high - candles[k].low,
+      Math.abs(candles[k].high - candles[k - 1].close),
+      Math.abs(candles[k].low - candles[k - 1].close)
+    );
+    atrSum += tr;
+    atrCnt++;
+  }
+  const atr14 = Math.max(atrCnt > 0 ? atrSum / atrCnt : range, c.close * 0.0015, 1e-9);
+
+  // Relative volume (20-bar)
+  const volStart = Math.max(0, idx - 19);
+  let volSum = 0;
+  for (let k = volStart; k < idx; k++) volSum += candles[k].volume;
+  const avgVol = idx > volStart ? volSum / (idx - volStart) : c.volume;
+  const rvol = avgVol > 0 ? c.volume / avgVol : 1;
+
+  // 15-bar swing support & resistance proximity
+  const srStart = Math.max(0, idx - 15);
+  let swingLow = Infinity;
+  let swingHigh = -Infinity;
+  for (let k = srStart; k < idx; k++) {
+    if (candles[k].low < swingLow) swingLow = candles[k].low;
+    if (candles[k].high > swingHigh) swingHigh = candles[k].high;
+  }
+  const nearSupport = c.low <= swingLow + atr14 * 0.35;
+  const nearResistance = c.high >= swingHigh - atr14 * 0.35;
+  const sweptSupport = c.low < swingLow && c.close > swingLow;
+  const sweptResistance = c.high > swingHigh && c.close < swingHigh;
+
+  const trendDown = prev.close < candles[idx - 5].close - atr14 * 0.35;
+  const trendUp = prev.close > candles[idx - 5].close + atr14 * 0.35;
+
+  const volBonus = rvol >= 1.4 ? 7 : rvol >= 1.15 ? 4 : 0;
+  const volTag = rvol >= 1.35 ? ' · Yüksek hacim onaylı' : '';
+  const clampStrength = (base: number, dir: TrendDirection): number => {
+    const srBoost = (dir === 'AL' && nearSupport) || (dir === 'SAT' && nearResistance) ? 6 : 0;
+    const sweepBoost = (dir === 'AL' && sweptSupport) || (dir === 'SAT' && sweptResistance) ? 4 : 0;
+    return Math.max(40, Math.min(96, Math.round(base + volBonus + srBoost + sweepBoost)));
+  };
+
+  // 1. Liquidity Sweep Pin Bar (Güçlü Fitil Reddi)
+  if (
+    lowerWick >= body * 2.4 &&
+    lowerWick >= range * 0.6 &&
+    upperWick <= range * 0.18 &&
+    range >= atr14 * 0.75 &&
+    (nearSupport || trendDown)
+  ) {
+    return {
+      name: 'Pin Bar (Alt Likidite Tepkisi)',
+      direction: 'AL',
+      strength: clampStrength(trendDown ? 83 : 76, 'AL'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `${
+        sweptSupport ? 'Dip altındaki stop temizlenip hızlı geri alındı' : 'Destek bölgesinde sert alıcı fitili oluştu'
+      }${volTag}. Alıcılar kontrolü devralıyor.`,
+    };
+  }
+  if (
+    upperWick >= body * 2.4 &&
+    upperWick >= range * 0.6 &&
+    lowerWick <= range * 0.18 &&
+    range >= atr14 * 0.75 &&
+    (nearResistance || trendUp)
+  ) {
+    return {
+      name: 'Pin Bar (Üstten Satış Reddi)',
+      direction: 'SAT',
+      strength: clampStrength(trendUp ? 83 : 76, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `${
+        sweptResistance ? 'Tepe üstü sahte kırılım sonrası sert geri çekildi' : 'Dirençten uzun üst fitille satış geldi'
+      }${volTag}. Yukarı denemede satıcılar ağır bastı.`,
+    };
+  }
+
+  // 2. Bullish / Bearish Engulfing (Yutan Mum)
+  if (
+    pIsBear &&
+    isBull &&
+    c.open <= prev.close &&
+    c.close >= prev.open &&
+    body > pBody * 1.05 &&
+    body >= atr14 * 0.45
+  ) {
+    return {
+      name: 'Yutan Boğa (Bullish Engulfing)',
+      direction: 'AL',
+      strength: clampStrength(trendDown ? 84 : 71, 'AL'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `${
+        trendDown ? 'Düşüş ardından son yeşil mum önceki düşüşü tamamen sildi' : 'Son yeşil mum önceki kırmızı mumu tamamen örttü'
+      }${volTag}. Kısa vadede alıcı gücü öne geçti.`,
+    };
+  }
+  if (
+    pIsBull &&
+    isBear &&
+    c.open >= prev.close &&
+    c.close <= prev.open &&
+    body > pBody * 1.05 &&
+    body >= atr14 * 0.45
+  ) {
+    return {
+      name: 'Yutan Ayı (Bearish Engulfing)',
+      direction: 'SAT',
+      strength: clampStrength(trendUp ? 84 : 71, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `${
+        trendUp ? 'Yükseliş sonrası son kırmızı mum önceki kazancı tamamen sildi' : 'Son kırmızı mum önceki yeşil mumu tamamen örttü'
+      }${volTag}. Satış baskısı hız kazandı.`,
+    };
+  }
+
+  // 3. Morning Star / Evening Star (3 Mumlu Dönüş)
   if (
     prev2.close < prev2.open &&
     p2Body / p2Range > 0.45 &&
-    pBody < p2Body * 0.4 &&
+    pBody <= p2Body * 0.42 &&
     isBull &&
     c.close > (prev2.open + prev2.close) * 0.5
   ) {
     return {
-      name: 'Morning Star',
+      name: 'Sabah Yıldızı (3 Mumlu Dip Dönüşü)',
       direction: 'AL',
-      strength: 82,
+      strength: clampStrength(trendDown ? 83 : 76, 'AL'),
       timeframe,
       barIndex: idx,
-      contextNote: '3 mumlu dip dönüş formasyonu',
+      contextNote: `Sert düşüş sonrası kararsız ara mum ve güçlü yeşil kapanış geldi${volTag}. Düşüş hızının kesildiğini ve tepki başladığını gösterir.`,
     };
   }
   if (
     prev2.close > prev2.open &&
     p2Body / p2Range > 0.45 &&
-    pBody < p2Body * 0.4 &&
+    pBody <= p2Body * 0.42 &&
     isBear &&
     c.close < (prev2.open + prev2.close) * 0.5
   ) {
     return {
-      name: 'Evening Star',
+      name: 'Akşam Yıldızı (3 Mumlu Tepe Dönüşü)',
       direction: 'SAT',
-      strength: 82,
+      strength: clampStrength(trendUp ? 83 : 76, 'SAT'),
       timeframe,
       barIndex: idx,
-      contextNote: '3 mumlu tepe dönüş formasyonu',
+      contextNote: `Yükseliş tepesinde kararsızlık ardından güçlü kırmızı kapanış oluştu${volTag}. Alım iştahının zayıfladığını işaret eder.`,
     };
   }
 
-  // Hammer / Hanging Man (with context filter)
-  if (lowerWick >= body * 2.1 && upperWick <= body * 0.6 && body / range > 0.08) {
-    if (trendDown) {
-      return {
-        name: 'Hammer',
-        direction: 'AL',
-        strength: 75,
-        timeframe,
-        barIndex: idx,
-        contextNote: 'Düşüş sonunda uzun alt fitilli çekiç',
-      };
-    }
-    if (trendUp) {
-      return {
-        name: 'Hanging Man',
-        direction: 'SAT',
-        strength: 62,
-        timeframe,
-        barIndex: idx,
-        contextNote: 'Yükseliş tepesinde asılı adam uyarısı',
-      };
-    }
-  }
-
-  // Shooting Star / Inverted Hammer
-  if (upperWick >= body * 2.1 && lowerWick <= body * 0.6 && body / range > 0.08) {
-    if (trendUp) {
-      return {
-        name: 'Shooting Star',
-        direction: 'SAT',
-        strength: 75,
-        timeframe,
-        barIndex: idx,
-        contextNote: 'Tepede uzun üst fitilli reddedilme',
-      };
-    }
-    if (trendDown) {
-      return {
-        name: 'Inverted Hammer',
-        direction: 'AL',
-        strength: 64,
-        timeframe,
-        barIndex: idx,
-        contextNote: 'Düşüş sonunda ters çekiç',
-      };
-    }
-  }
-
-  // Marubozu
-  if (body / range >= 0.85) {
+  // 4. Three White Soldiers / Three Black Crows (3 Güçlü Mum)
+  if (
+    prev2.close > prev2.open &&
+    pIsBull &&
+    isBull &&
+    p2Body / p2Range >= 0.55 &&
+    pBody / pRange >= 0.55 &&
+    body / range >= 0.55 &&
+    prev.close > prev2.close &&
+    c.close > prev.close
+  ) {
     return {
-      name: isBull ? 'Bullish Marubozu' : 'Bearish Marubozu',
-      direction: isBull ? 'AL' : 'SAT',
-      strength: 72,
+      name: '3 Güçlü Alıcı Mumu',
+      direction: 'AL',
+      strength: clampStrength(80, 'AL'),
       timeframe,
       barIndex: idx,
-      contextNote: isBull ? 'Fitilsiz güçlü alıcı kapanışı' : 'Fitilsiz güçlü satıcı kapanışı',
+      contextNote: `Arka arkaya 3 dolgun yeşil mum daha yüksekte kapandı${volTag}. Alıcı momentumu istikrarlı biçimde güçleniyor.`,
+    };
+  }
+  if (
+    prev2.close < prev2.open &&
+    pIsBear &&
+    isBear &&
+    p2Body / p2Range >= 0.55 &&
+    pBody / pRange >= 0.55 &&
+    body / range >= 0.55 &&
+    prev.close < prev2.close &&
+    c.close < prev.close
+  ) {
+    return {
+      name: '3 Güçlü Satıcı Mumu',
+      direction: 'SAT',
+      strength: clampStrength(80, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Arka arkaya 3 dolgun kırmızı mum daha aşağıda kapandı${volTag}. Satıcı kontrolü devam ediyor.`,
     };
   }
 
-  // Inside / Outside Bar
+  // 5. Tweezer Bottom / Top (Cımbız Dip / Tepe)
+  if (Math.abs(prev.low - c.low) <= atr14 * 0.16 && pIsBear && isBull && c.close > prev.close) {
+    return {
+      name: 'Cımbız Dip (Çift Taban Tepkisi)',
+      direction: 'AL',
+      strength: clampStrength(trendDown ? 78 : 71, 'AL'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Son iki mum aynı dip seviyesinden destek bulup yukarı döndü${volTag}. Kısa vadeli taban oluşumuna işaret eder.`,
+    };
+  }
+  if (Math.abs(prev.high - c.high) <= atr14 * 0.16 && pIsBull && isBear && c.close < prev.close) {
+    return {
+      name: 'Cımbız Tepe (Çift Tavan Reddi)',
+      direction: 'SAT',
+      strength: clampStrength(trendUp ? 78 : 71, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Son iki mum aynı zirve seviyesinden geri çevrildi${volTag}. Üst bölgede satış baskısı görülüyor.`,
+    };
+  }
+
+  // 6. Piercing Line / Dark Cloud Cover
+  if (pIsBear && pBody / pRange >= 0.45 && isBull && c.low < prev.close && c.close > (prev.open + prev.close) * 0.5 && c.close < prev.open) {
+    return {
+      name: 'Delen Mum (Tepki Alışı)',
+      direction: 'AL',
+      strength: clampStrength(74, 'AL'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Yeşil mum önceki kırmızı gövdenin yarısından fazlasını geri aldı${volTag}. Satış baskısı yumuşuyor.`,
+    };
+  }
+  if (pIsBull && pBody / pRange >= 0.45 && isBear && c.high > prev.close && c.close < (prev.open + prev.close) * 0.5 && c.close > prev.open) {
+    return {
+      name: 'Kara Bulut (Üstten Baskı)',
+      direction: 'SAT',
+      strength: clampStrength(74, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Kırmızı mum önceki yeşil gövdenin yarısından fazlasını geri verdi${volTag}. Tepede yorulma sinyali veriyor.`,
+    };
+  }
+
+  // 7. Hammer / Hanging Man
+  if (lowerWick >= body * 2.0 && upperWick <= body * 0.65 && body / range > 0.08) {
+    if (trendDown || nearSupport) {
+      return {
+        name: 'Çekiç Mum (Dip Tepkisi)',
+        direction: 'AL',
+        strength: clampStrength(75, 'AL'),
+        timeframe,
+        barIndex: idx,
+        contextNote: `Düşüş sonrası uzun alt fitille alıcı tepkisi geldi${volTag}. Dipten toparlanma adayını gösterir.`,
+      };
+    }
+    if (trendUp) {
+      return {
+        name: 'Asılı Adam (Tepe Uyarısı)',
+        direction: 'SAT',
+        strength: clampStrength(63, 'SAT'),
+        timeframe,
+        barIndex: idx,
+        contextNote: `Yükseliş sonrası alt fitil göründü; alıcılar zorlanıyor olabilir${volTag}. Sonraki mumun kırmızı kapanması riski artırır.`,
+      };
+    }
+  }
+
+  // 8. Shooting Star / Inverted Hammer
+  if (upperWick >= body * 2.0 && lowerWick <= body * 0.65 && body / range > 0.08) {
+    if (trendUp || nearResistance) {
+      return {
+        name: 'Kayan Yıldız (Üstten Red)',
+        direction: 'SAT',
+        strength: clampStrength(75, 'SAT'),
+        timeframe,
+        barIndex: idx,
+        contextNote: `Yüksek seviyede uzun üst fitille satış geldi${volTag}. Alıcıların yukarıda tutunamadığını gösterir.`,
+      };
+    }
+    if (trendDown) {
+      return {
+        name: 'Ters Çekiç (Alıcı Denemesi)',
+        direction: 'AL',
+        strength: clampStrength(64, 'AL'),
+        timeframe,
+        barIndex: idx,
+        contextNote: `Düşüş sonrası alıcılar yukarı yokladı${volTag}. Sonraki yeşil kapanış yükseliş teyidi olur.`,
+      };
+    }
+  }
+
+  // 9. Harami (Hamile Mum)
+  if (pIsBear && pBody >= atr14 * 0.6 && isBull && c.high <= prev.open && c.low >= prev.close) {
+    return {
+      name: 'Boğa Hamile (Düşüş Yavaşlaması)',
+      direction: 'AL',
+      strength: clampStrength(68, 'AL'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Önceki sert kırmızı mumun içinde küçük yeşil mum oluştu${volTag}. Düşüş hızının kesildiğini gösterir.`,
+    };
+  }
+  if (pIsBull && pBody >= atr14 * 0.6 && isBear && c.high <= prev.close && c.low >= prev.open) {
+    return {
+      name: 'Ayı Hamile (Yükseliş Yavaşlaması)',
+      direction: 'SAT',
+      strength: clampStrength(68, 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: `Önceki güçlü yeşil mumun içinde küçük kırmızı mum oluştu${volTag}. Yukarı ivme soluklanıyor olabilir.`,
+    };
+  }
+
+  // 10. Marubozu
+  if (body / range >= 0.84 && body >= atr14 * 0.65) {
+    return {
+      name: isBull ? 'Güçlü Alıcı Mumu (Marubozu)' : 'Güçlü Satıcı Mumu (Marubozu)',
+      direction: isBull ? 'AL' : 'SAT',
+      strength: clampStrength(73, isBull ? 'AL' : 'SAT'),
+      timeframe,
+      barIndex: idx,
+      contextNote: isBull
+        ? `Neredeyse fitilsiz tam gövdeli yeşil kapanış oldu${volTag}. Alıcı baskısı çok net.`
+        : `Neredeyse fitilsiz tam gövdeli kırmızı kapanış oldu${volTag}. Satıcı baskısı çok net.`,
+    };
+  }
+
+  // 11. Inside Bar
   if (c.high < prev.high && c.low > prev.low) {
     return {
-      name: 'Inside Bar',
+      name: 'İç Bar Sıkışması (Inside Bar)',
       direction: 'NÖTR',
-      strength: 50,
+      strength: 52,
       timeframe,
       barIndex: idx,
-      contextNote: 'Sıkışma mumu — kırılım yönü bekleniyor',
+      contextNote: `Fiyat bir önceki mumun aralığında sıkıştı; yön kırılımı bekleniyor.`,
     };
   }
 
-  // Doji
+  // 12. Doji
   if (body / range <= 0.12) {
     return {
-      name: 'Doji',
+      name: 'Doji (Kararsızlık Mumu)',
       direction: 'NÖTR',
-      strength: 45,
+      strength: 46,
       timeframe,
       barIndex: idx,
-      contextNote: 'Kararsızlık mumu',
+      contextNote:
+        nearSupport || nearResistance
+          ? 'Önemli seviye üzerinde alıcı ve satıcı dengede; sonraki mum yönü belirleyecek.'
+          : 'Alıcı ve satıcı dengede, net bir kırılım yönü henüz yok.',
     };
   }
 
@@ -1772,5 +1984,3 @@ export function calcAnchoredSwingVWAP(
     currentLow: Number.isFinite(avwapLow[n - 1]) ? avwapLow[n - 1] : close[n - 1],
   };
 }
-
-

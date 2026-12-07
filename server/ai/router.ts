@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type Schema } from '@google/genai';
 import { aiBudget } from './budget';
 import {
   FREE_PROVIDER_REGISTRY,
@@ -20,6 +20,8 @@ export interface RouterCallOptions {
   cacheTtlMs: number;
   messages: AiChatMessage[];
   expectJson?: boolean;
+  responseSchema?: Schema;
+  thinkingLevel?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
   temperature?: number;
 }
 
@@ -30,13 +32,17 @@ export interface RouterCallResult {
   model: string;
   usedFallback: boolean;
   fallbackBadge: string | null;
+  fallbackError?: string | null;
   cached: boolean;
   latencyMs: number;
 }
 
 function getProviderOrder(): FreeProviderId[] {
-  const primary = (process.env.AI_PRIMARY_PROVIDER || 'groq').trim().toLowerCase() as FreeProviderId;
-  const baseOrder: FreeProviderId[] = ['groq', 'openrouter', 'gemini', 'nvidia'];
+  const explicitPrimary = (process.env.AI_PRIMARY_PROVIDER || '').trim().toLowerCase() as FreeProviderId;
+  const hasGeminiKey = Boolean(getProviderKey(FREE_PROVIDER_REGISTRY.gemini));
+  const defaultPrimary: FreeProviderId = hasGeminiKey ? 'gemini' : 'groq';
+  const primary = explicitPrimary || defaultPrimary;
+  const baseOrder: FreeProviderId[] = ['gemini', 'groq', 'openrouter', 'nvidia'];
   const ordered = baseOrder.includes(primary)
     ? [primary, ...baseOrder.filter((p) => p !== primary)]
     : baseOrder;
@@ -108,24 +114,47 @@ async function callGeminiFree(
   model: string,
   messages: AiChatMessage[],
   expectJson: boolean,
-  temperature: number
+  temperature: number,
+  responseSchema?: Schema,
+  thinkingLevel: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' = 'LOW'
 ): Promise<string> {
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
   const systemMsg = messages.find((m) => m.role === 'system')?.content || '';
   const userContent = messages
     .filter((m) => m.role !== 'system')
     .map((m) => m.content)
     .join('\n\n');
 
+  const isGemini4 = model.startsWith('gemini-4');
+  const thinkingEnum =
+    thinkingLevel === 'MINIMAL'
+      ? ThinkingLevel.MINIMAL
+      : thinkingLevel === 'MEDIUM'
+      ? ThinkingLevel.MEDIUM
+      : thinkingLevel === 'HIGH'
+      ? ThinkingLevel.HIGH
+      : ThinkingLevel.LOW;
+
+  const config: Record<string, unknown> = {
+    systemInstruction: systemMsg,
+    ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+    ...(expectJson && responseSchema ? { responseSchema } : {}),
+  };
+
+  if (isGemini4) {
+    config.thinkingConfig = { thinkingLevel: thinkingEnum };
+  } else {
+    config.temperature = temperature;
+    config.maxOutputTokens = provider.maxOutputTokens;
+  }
+
   const response = await ai.models.generateContent({
     model,
     contents: userContent,
-    config: {
-      systemInstruction: systemMsg,
-      temperature,
-      maxOutputTokens: provider.maxOutputTokens,
-      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-    },
+    config,
   });
 
   const text = response.text?.trim();
@@ -165,6 +194,7 @@ export async function routeFreeAiCall(
     const order = getProviderOrder();
     let attempts = 0;
     const maxAttemptsPerRequest = 2; // 1 primary + max 1 failover
+    let lastErrorMessage: string | null = null;
 
     for (const providerId of order) {
       if (attempts >= maxAttemptsPerRequest) break;
@@ -189,7 +219,9 @@ export async function routeFreeAiCall(
                 model,
                 options.messages,
                 Boolean(options.expectJson),
-                options.temperature ?? 0.2
+                options.temperature ?? 0.2,
+                options.responseSchema,
+                options.thinkingLevel ?? 'LOW'
               )
             : await callOpenAiCompatible(
                 provider,
@@ -208,6 +240,7 @@ export async function routeFreeAiCall(
           model,
           usedFallback: attempts > 1,
           fallbackBadge: attempts > 1 ? `Yedek Ücretsiz Sağlayıcı: ${provider.label}` : null,
+          fallbackError: attempts > 1 ? lastErrorMessage : null,
           cached: false,
           latencyMs: Date.now() - start,
         };
@@ -222,6 +255,7 @@ export async function routeFreeAiCall(
             : 500;
         const retryAfterSec = (err as { retryAfterSec?: number })?.retryAfterSec;
         const msg = err instanceof Error ? err.message : String(err);
+        lastErrorMessage = msg;
         aiBudget.recordError(providerId, status, msg, retryAfterSec);
       }
     }
@@ -233,6 +267,7 @@ export async function routeFreeAiCall(
       model: FREE_PROVIDER_REGISTRY.local_nexus.defaultModel,
       usedFallback: true,
       fallbackBadge: 'NEXUS Kurallı Analiz — AI kotası/erişimi yok',
+      fallbackError: lastErrorMessage,
       cached: false,
       latencyMs: Date.now() - start,
     };

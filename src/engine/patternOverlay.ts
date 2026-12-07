@@ -9,10 +9,56 @@ export interface PatternOverlayCoordHelpers {
   priceToY: (price: number) => number | null;
 }
 
-function resolveTintRgba(direction: MultiCandleFormation['predictedDirection'], alpha: number): string {
-  if (direction === 'AŞAĞI') return `rgba(244, 63, 94, ${alpha})`;
-  if (direction === 'YUKARI') return `rgba(16, 185, 129, ${alpha})`;
-  return `rgba(56, 189, 248, ${alpha})`;
+function createVerticalGlowGradient(
+  ctx: CanvasRenderingContext2D,
+  minY: number,
+  maxY: number,
+  direction: MultiCandleFormation['predictedDirection'],
+  topAlpha: number,
+  botAlpha: number
+): CanvasGradient {
+  const safeTop = Number.isFinite(minY) ? minY : 0;
+  const safeBot = Number.isFinite(maxY) && Math.abs(maxY - safeTop) > 1 ? maxY : safeTop + 10;
+  const grad = ctx.createLinearGradient(0, safeTop, 0, safeBot);
+  if (direction === 'YUKARI') {
+    grad.addColorStop(0, `rgba(16, 185, 129, ${topAlpha})`);
+    grad.addColorStop(1, `rgba(16, 185, 129, ${botAlpha})`);
+  } else if (direction === 'AŞAĞI') {
+    grad.addColorStop(0, `rgba(244, 63, 94, ${topAlpha})`);
+    grad.addColorStop(1, `rgba(244, 63, 94, ${botAlpha})`);
+  } else {
+    grad.addColorStop(0, `rgba(56, 189, 248, ${topAlpha})`);
+    grad.addColorStop(1, `rgba(56, 189, 248, ${botAlpha})`);
+  }
+  return grad;
+}
+
+function drawDirectionalArrowTip(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  direction: MultiCandleFormation['predictedDirection'],
+  color: string,
+  alpha: number
+): void {
+  if (direction === 'NÖTR') return;
+  const isUp = direction === 'YUKARI';
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  if (isUp) {
+    ctx.moveTo(x, y - 5);
+    ctx.lineTo(x - 4, y + 3);
+    ctx.lineTo(x + 4, y + 3);
+  } else {
+    ctx.moveTo(x, y + 5);
+    ctx.lineTo(x - 4, y - 3);
+    ctx.lineTo(x + 4, y - 3);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
 }
 
 function pickRenderFormations(
@@ -50,7 +96,8 @@ export function renderPatternOverlayBg(
   const { timeToX, priceToY } = helpers;
   const vs = primary.visualShape;
   const focused = focusedEvidenceId === 'pattern';
-  const fillAlpha = focused ? 0.075 : 0.04;
+  const hiAlpha = focused ? 0.14 : 0.085;
+  const loAlpha = focused ? 0.035 : 0.015;
 
   if (vs.kind === 'BOX' && vs.points.length >= 2 && vs.boxLow !== undefined && vs.boxHigh !== undefined) {
     const x1 = timeToX(vs.points[0].time);
@@ -63,7 +110,10 @@ export function renderPatternOverlayBg(
       const ry = Math.min(yTop, yBot);
       const rh = Math.max(6, Math.abs(yBot - yTop));
       ctx.save();
-      ctx.fillStyle = resolveTintRgba(primary.predictedDirection, fillAlpha);
+      ctx.fillStyle =
+        primary.predictedDirection === 'YUKARI'
+          ? createVerticalGlowGradient(ctx, ry, ry + rh, primary.predictedDirection, loAlpha, hiAlpha)
+          : createVerticalGlowGradient(ctx, ry, ry + rh, primary.predictedDirection, hiAlpha, loAlpha);
       ctx.fillRect(rx, ry, rw, rh);
       ctx.restore();
     }
@@ -78,13 +128,21 @@ export function renderPatternOverlayBg(
       .map((pt) => ({ x: timeToX(pt.time), y: priceToY(pt.price) }))
       .filter((p): p is { x: number; y: number } => p.x !== null && p.y !== null);
     if (c1.length >= 2 && c2.length >= 2) {
+      const allY = [...c1, ...c2].map((p) => p.y);
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(c1[0].x, c1[0].y);
       for (let i = 1; i < c1.length; i++) ctx.lineTo(c1[i].x, c1[i].y);
       for (let i = c2.length - 1; i >= 0; i--) ctx.lineTo(c2[i].x, c2[i].y);
       ctx.closePath();
-      ctx.fillStyle = resolveTintRgba(primary.predictedDirection, fillAlpha);
+      ctx.fillStyle = createVerticalGlowGradient(
+        ctx,
+        Math.min(...allY),
+        Math.max(...allY),
+        primary.predictedDirection,
+        hiAlpha,
+        loAlpha
+      );
       ctx.fill();
       ctx.restore();
     }
@@ -96,33 +154,50 @@ export function renderPatternOverlayBg(
       .map((pt) => ({ x: timeToX(pt.time), y: priceToY(pt.price) }))
       .filter((p): p is { x: number; y: number } => p.x !== null && p.y !== null);
     if (poly.length >= 3) {
+      const allY = poly.map((p) => p.y);
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(poly[0].x, poly[0].y);
       for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y);
       ctx.closePath();
-      ctx.fillStyle = resolveTintRgba(primary.predictedDirection, fillAlpha);
+      ctx.fillStyle = createVerticalGlowGradient(
+        ctx,
+        Math.min(...allY),
+        Math.max(...allY),
+        primary.predictedDirection,
+        hiAlpha,
+        loAlpha
+      );
       ctx.fill();
       ctx.restore();
     }
     return;
   }
 
-  if (vs.kind === 'CURVE' && vs.points.length >= 6 && vs.points2 && vs.points2.length >= 2) {
+  if (vs.kind === 'CURVE' && vs.points.length >= 4 && vs.points2 && vs.points2.length >= 2) {
     const curvePts = vs.points
       .map((pt) => ({ x: timeToX(pt.time), y: priceToY(pt.price) }))
       .filter((p): p is { x: number; y: number } => p.x !== null && p.y !== null);
     const neckPts = vs.points2
       .map((pt) => ({ x: timeToX(pt.time), y: priceToY(pt.price) }))
       .filter((p): p is { x: number; y: number } => p.x !== null && p.y !== null);
-    if (curvePts.length >= 6 && neckPts.length >= 2) {
+    if (curvePts.length >= 4 && neckPts.length >= 2) {
+      const allY = [...curvePts, ...neckPts].map((p) => p.y);
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(curvePts[0].x, curvePts[0].y);
-      for (let i = 1; i < curvePts.length; i++) ctx.lineTo(curvePts[i].x, curvePts[i].y);
+      for (let i = 1; i < curvePts.length - 1; i++) {
+        const xc = (curvePts[i].x + curvePts[i + 1].x) / 2;
+        const yc = (curvePts[i].y + curvePts[i + 1].y) / 2;
+        ctx.quadraticCurveTo(curvePts[i].x, curvePts[i].y, xc, yc);
+      }
+      ctx.lineTo(curvePts[curvePts.length - 1].x, curvePts[curvePts.length - 1].y);
       for (let i = neckPts.length - 1; i >= 0; i--) ctx.lineTo(neckPts[i].x, neckPts[i].y);
       ctx.closePath();
-      ctx.fillStyle = resolveTintRgba(primary.predictedDirection, fillAlpha * 0.85);
+      ctx.fillStyle =
+        primary.predictedDirection === 'YUKARI'
+          ? createVerticalGlowGradient(ctx, Math.min(...allY), Math.max(...allY), primary.predictedDirection, loAlpha, hiAlpha)
+          : createVerticalGlowGradient(ctx, Math.min(...allY), Math.max(...allY), primary.predictedDirection, hiAlpha, loAlpha);
       ctx.fill();
       ctx.restore();
     }
@@ -147,8 +222,8 @@ export function renderPatternOverlayFg(
     const vs = fm.visualShape;
     if (!vs) return;
 
-    const strokeAlpha = isPrimary ? (focused ? 0.78 : 0.52) : 0.22;
-    const lineWidth = isPrimary ? (focused ? 1.45 : vs.kind === 'CURVE' ? 1.25 : 0.9) : 0.75;
+    const strokeAlpha = isPrimary ? (focused ? 0.86 : 0.62) : 0.24;
+    const lineWidth = isPrimary ? (focused ? 1.55 : vs.kind === 'CURVE' ? 1.35 : 1.05) : 0.75;
     const coords = vs.points
       .map((pt) => ({ x: timeToX(pt.time), y: priceToY(pt.price) }))
       .filter((pt): pt is { x: number; y: number } => pt.x !== null && pt.y !== null);
@@ -171,10 +246,26 @@ export function renderPatternOverlayFg(
         ctx.globalAlpha = strokeAlpha;
         ctx.strokeStyle = vs.color;
         ctx.lineWidth = lineWidth;
-        ctx.setLineDash([3, 3]);
+        ctx.setLineDash([4, 3]);
         ctx.strokeRect(rx, ry, rw, rh);
         ctx.restore();
-        labelAnchor = { x: rx + 2, y: ry - 8 };
+
+        if (isPrimary && fm.triggerPrice !== null) {
+          const ty = priceToY(fm.triggerPrice);
+          if (ty !== null && ty >= 4 && ty <= plotH - 4) {
+            ctx.save();
+            ctx.globalAlpha = Math.min(0.95, strokeAlpha + 0.16);
+            ctx.strokeStyle = vs.color;
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(rx, ty);
+            ctx.lineTo(rx + rw, ty);
+            ctx.stroke();
+            ctx.restore();
+            drawDirectionalArrowTip(ctx, rx + rw, ty, fm.predictedDirection, vs.color, 0.85);
+          }
+        }
+        labelAnchor = { x: rx + 2, y: ry - 9 };
         anchorVertices.push({ x: rx, y: ry }, { x: rx + rw, y: ry + rh });
       }
     } else if (vs.kind === 'CHANNEL' && coords.length >= 2) {
@@ -192,6 +283,15 @@ export function renderPatternOverlayFg(
       }
       ctx.stroke();
       ctx.restore();
+
+      if (isPrimary && fm.predictedDirection !== 'NÖTR') {
+        const trigCoords = fm.predictedDirection === 'YUKARI' ? coords : coords2.length >= 2 ? coords2 : coords;
+        const tipPt = trigCoords[trigCoords.length - 1];
+        if (tipPt && tipPt.x >= 4 && tipPt.x <= plotW - 4 && tipPt.y >= 6 && tipPt.y <= plotH - 6) {
+          drawDirectionalArrowTip(ctx, tipPt.x, tipPt.y, fm.predictedDirection, vs.color, 0.88);
+        }
+      }
+
       const minY = Math.min(coords[0].y, coords2[0]?.y ?? coords[0].y);
       labelAnchor = { x: coords[0].x + 2, y: minY - 9 };
       anchorVertices.push(...coords, ...coords2);
@@ -214,7 +314,7 @@ export function renderPatternOverlayFg(
       ctx.globalAlpha = strokeAlpha;
       ctx.strokeStyle = vs.color;
       ctx.lineWidth = lineWidth;
-      ctx.setLineDash(vs.kind === 'CURVE' ? [5, 3] : vs.kind === 'NECKLINE' ? [4, 3] : [3, 3]);
+      ctx.setLineDash(vs.kind === 'CURVE' ? [] : vs.kind === 'NECKLINE' ? [4, 3] : [3, 3]);
       ctx.beginPath();
       ctx.moveTo(coords[0].x, coords[0].y);
       if (vs.kind === 'CURVE' && coords.length >= 3) {
@@ -230,7 +330,8 @@ export function renderPatternOverlayFg(
       ctx.stroke();
 
       if (coords2.length >= 2) {
-        ctx.globalAlpha = Math.min(0.85, strokeAlpha * 1.15);
+        ctx.globalAlpha = Math.min(0.9, strokeAlpha * 1.18);
+        ctx.lineWidth = isPrimary ? 1.25 : 0.8;
         ctx.setLineDash([6, 4]);
         ctx.beginPath();
         ctx.moveTo(coords2[0].x, coords2[0].y);
@@ -239,10 +340,16 @@ export function renderPatternOverlayFg(
       }
       ctx.restore();
 
+      if (isPrimary && coords2.length >= 2 && fm.predictedDirection !== 'NÖTR') {
+        const neckTip = coords2[coords2.length - 1];
+        if (neckTip.x >= 4 && neckTip.x <= plotW - 4 && neckTip.y >= 6 && neckTip.y <= plotH - 6) {
+          drawDirectionalArrowTip(ctx, neckTip.x, neckTip.y, fm.predictedDirection, vs.color, 0.88);
+        }
+      }
+
       const allPts = [...coords, ...coords2];
       labelAnchor = { x: allPts[0].x + 2, y: Math.min(...allPts.map((c) => c.y)) - 9 };
       if (vs.kind === 'CURVE' && coords.length > 5) {
-        // Place clean dots only at start, bowl/dome extreme apex, and end
         let apexIdx = 0;
         if (fm.predictedDirection === 'AŞAĞI') {
           for (let i = 1; i < coords.length; i++) {
@@ -259,58 +366,96 @@ export function renderPatternOverlayFg(
       }
     }
 
-    // Subtle vertex dots matching AutoTrendline hairlines
+    // Crisp vertex dots on primary formation
     if (isPrimary) {
       for (const pt of anchorVertices) {
         if (pt.x >= 0 && pt.x <= plotW && pt.y >= 3 && pt.y <= plotH - 3) {
           ctx.save();
-          ctx.globalAlpha = focused ? 0.85 : 0.55;
+          ctx.globalAlpha = focused ? 0.90 : 0.65;
           ctx.fillStyle = vs.color;
           ctx.beginPath();
-          ctx.arc(pt.x, pt.y, focused ? 2.4 : 1.9, 0, Math.PI * 2);
+          ctx.arc(pt.x, pt.y, focused ? 2.5 : 2.0, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
         }
       }
 
-      // Faint dotted projected target guide when targetPoint or targetPrice is present
-      if (focused && fm.targetPrice !== null) {
-        const yTarget = priceToY(fm.targetPrice);
-        const endCoord = coords[coords.length - 1];
-        if (yTarget !== null && endCoord && yTarget >= 6 && yTarget <= plotH - 6) {
-          const projX = Math.min(plotW - 8, Math.max(endCoord.x + 22, endCoord.x));
-          ctx.save();
-          ctx.globalAlpha = 0.5;
-          ctx.strokeStyle = vs.color;
-          ctx.lineWidth = 0.85;
-          ctx.setLineDash([2, 3]);
-          ctx.beginPath();
-          ctx.moveTo(endCoord.x, endCoord.y);
-          ctx.lineTo(projX, yTarget);
-          ctx.stroke();
-          ctx.font = "600 9px 'JetBrains Mono', monospace";
-          const tgtText = `HEDEF ${formatPrice(fm.targetPrice)}`;
-          const tgtW = ctx.measureText(tgtText).width;
-          const lblX = Math.max(8, Math.min(plotW - tgtW - 10, projX - tgtW / 2));
-          ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.82)' : 'rgba(255, 255, 255, 0.88)';
-          ctx.fillRect(lblX - 3, yTarget - 6, tgtW + 6, 12);
-          ctx.fillStyle = vs.color;
-          ctx.fillText(tgtText, lblX, yTarget);
-          ctx.restore();
+      // Target & Invalidation micro-guides when focused or high-confidence structural setup
+      const showGuides = (focused || fm.confidence >= 80) && fm.category !== 'ÇOKLU MUM';
+      const endCoord = coords[coords.length - 1];
+      if (showGuides && endCoord) {
+        if (fm.targetPrice !== null) {
+          const yTarget = priceToY(fm.targetPrice);
+          if (yTarget !== null && yTarget >= 8 && yTarget <= plotH - 8) {
+            const projX = Math.min(plotW - 8, Math.max(endCoord.x + 26, endCoord.x));
+            ctx.save();
+            ctx.globalAlpha = focused ? 0.68 : 0.44;
+            ctx.strokeStyle = vs.color;
+            ctx.lineWidth = 0.9;
+            ctx.setLineDash([2, 3]);
+            ctx.beginPath();
+            ctx.moveTo(endCoord.x, endCoord.y);
+            ctx.lineTo(projX, yTarget);
+            ctx.stroke();
+            const tgtLblY = reserveLabelY(yTarget);
+            if (tgtLblY !== null) {
+              ctx.font = "600 9px 'JetBrains Mono', monospace";
+              const tgtText = `HEDEF ${formatPrice(fm.targetPrice)}`;
+              const tgtW = ctx.measureText(tgtText).width;
+              const lblX = Math.max(8, Math.min(plotW - tgtW - 10, projX - tgtW / 2));
+              ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.84)' : 'rgba(255, 255, 255, 0.90)';
+              ctx.fillRect(lblX - 3, tgtLblY - 6, tgtW + 6, 12);
+              ctx.fillStyle = vs.color;
+              ctx.fillText(tgtText, lblX, tgtLblY);
+            }
+            ctx.restore();
+          }
+        }
+
+        if (focused && fm.invalidationPrice !== null) {
+          const yInv = priceToY(fm.invalidationPrice);
+          if (yInv !== null && yInv >= 8 && yInv <= plotH - 8) {
+            const startX = Math.max(8, Math.min(coords[0]?.x ?? endCoord.x - 40, endCoord.x - 24));
+            const stopX = Math.min(plotW - 8, endCoord.x + 18);
+            ctx.save();
+            ctx.globalAlpha = 0.52;
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 0.85;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(startX, yInv);
+            ctx.lineTo(stopX, yInv);
+            ctx.stroke();
+            const invLblY = reserveLabelY(yInv);
+            if (invLblY !== null) {
+              ctx.font = "600 8.5px 'JetBrains Mono', monospace";
+              const invText = `İPTAL ${formatPrice(fm.invalidationPrice)}`;
+              const invW = ctx.measureText(invText).width;
+              const lblX = Math.max(8, Math.min(plotW - invW - 10, stopX - invW));
+              ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.82)' : 'rgba(255, 255, 255, 0.88)';
+              ctx.fillRect(lblX - 3, invLblY - 6, invW + 6, 12);
+              ctx.fillStyle = '#f59e0b';
+              ctx.fillText(invText, lblX, invLblY);
+            }
+            ctx.restore();
+          }
         }
       }
     }
 
     const fmText = vs.label || fm.name;
-    if (isPrimary && labelAnchor && fmText) {
+    const allShapeXs = [...coords, ...coords2].map((pt) => pt.x);
+    const shapeVisibleHoriz =
+      allShapeXs.length > 0 && Math.max(...allShapeXs) >= 8 && Math.min(...allShapeXs) <= plotW - 8;
+    if (isPrimary && labelAnchor && fmText && shapeVisibleHoriz) {
       const lblY = reserveLabelY(labelAnchor.y);
       if (lblY !== null) {
         ctx.save();
         ctx.font = "600 9.5px 'JetBrains Mono', monospace";
         const tw = ctx.measureText(fmText).width;
         const drawX = Math.max(8, Math.min(plotW - tw - 12, labelAnchor.x));
-        ctx.globalAlpha = focused ? 0.88 : 0.58;
-        ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.78)' : 'rgba(255, 255, 255, 0.86)';
+        ctx.globalAlpha = focused ? 0.92 : 0.72;
+        ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.80)' : 'rgba(255, 255, 255, 0.88)';
         ctx.fillRect(drawX - 3, lblY - 6, tw + 6, 12);
         ctx.fillStyle = vs.color;
         ctx.fillText(fmText, drawX, lblY);

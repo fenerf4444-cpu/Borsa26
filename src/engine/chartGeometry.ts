@@ -213,9 +213,27 @@ function buildAutoFibonacci(
     if (candles[i].low < macroLow.price) macroLow = { index: i, time: candles[i].time, price: candles[i].low };
   }
 
-  // Prefer confirmed structural swing highs/lows (avoids 1-bar anomaly flash-wick distortion)
-  const candHighs = highs.length >= 2 ? highs.slice(-6) : [...highs.slice(-4), macroHigh];
-  const candLows = lows.length >= 2 ? lows.slice(-6) : [...lows.slice(-4), macroLow];
+  const fullWindowRange = Math.max(macroHigh.price - macroLow.price, atrLast * 2.5, 1e-9);
+
+  // Merge recent confirmed swings, highest/lowest structural swings, and true window macro extremes
+  const dedupePoints = (pts: SwingPoint[], isHigh: boolean): SwingPoint[] => {
+    const out: SwingPoint[] = [];
+    for (const pt of pts) {
+      if (pt.index < startIdx || pt.index > lastClosedIdx) continue;
+      const existingIdx = out.findIndex((x) => Math.abs(x.index - pt.index) <= 2);
+      if (existingIdx === -1) {
+        out.push(pt);
+      } else if (isHigh ? pt.price > out[existingIdx].price : pt.price < out[existingIdx].price) {
+        out[existingIdx] = pt;
+      }
+    }
+    return out;
+  };
+
+  const topHighSwings = [...highs].sort((a, b) => b.price - a.price).slice(0, 4);
+  const botLowSwings = [...lows].sort((a, b) => a.price - b.price).slice(0, 4);
+  const candHighs = dedupePoints([macroHigh, ...topHighSwings, ...highs.slice(-6)], true);
+  const candLows = dedupePoints([macroLow, ...botLowSwings, ...lows.slice(-6)], false);
 
   let chosenHigh = candHighs[candHighs.length - 1] ?? macroHigh;
   let chosenLow = candLows[candLows.length - 1] ?? macroLow;
@@ -228,19 +246,53 @@ function buildAutoFibonacci(
         const barDist = Math.abs(ch.index - cl.index);
         if (span < minSpan || barDist < 8) continue;
 
+        // Validate leg integrity: check if candles strictly inside [cl, ch] exceed anchor bounds
+        const leftIdx = Math.min(ch.index, cl.index);
+        const rightIdx = Math.max(ch.index, cl.index);
+        let maxInteriorBreach = 0;
+        for (let k = leftIdx + 1; k < rightIdx; k++) {
+          const overHigh = Math.max(0, candles[k].high - ch.price);
+          const underLow = Math.max(0, cl.price - candles[k].low);
+          const breach = Math.max(overHigh, underLow);
+          if (breach > maxInteriorBreach) maxInteriorBreach = breach;
+        }
+        const breachAtr = maxInteriorBreach / Math.max(atrLast, 1e-9);
+        const legIntegrityScore =
+          breachAtr <= 0.08
+            ? 16
+            : breachAtr <= 0.25
+            ? 4
+            : -Math.min(44, breachAtr * 22);
+
         const spanAtr = span / Math.max(atrLast, 1e-9);
+        const spanRatio = Math.min(1, span / fullWindowRange);
         const latestAnchorIdx = Math.max(ch.index, cl.index);
         const recencyNorm = (latestAnchorIdx - startIdx) / Math.max(1, lastClosedIdx - startIdx);
         const extUpper = ch.price + span * 0.618;
         const extLower = Math.max(0, cl.price - span * 0.618);
         const insideRetrace = lastClose >= cl.price - atrLast * 0.35 && lastClose <= ch.price + atrLast * 0.35;
         const insideExt = lastClose >= extLower && lastClose <= extUpper;
-        const activeBonus = insideRetrace ? 34 : insideExt ? 10 : -22;
+        const activeBonus = insideRetrace ? 34 : insideExt ? 10 : -24;
+
+        // Reward if price is currently reacting near the 0.382-0.786 retracement heart
+        const retraceRatio =
+          ch.index < cl.index ? (lastClose - cl.price) / span : (ch.price - lastClose) / span;
+        const inOteZoneBonus =
+          insideRetrace && retraceRatio >= 0.35 && retraceRatio <= 0.79 ? 10 : 0;
+
         const legBias: 'YUKARI' | 'AŞAĞI' = ch.index > cl.index ? 'YUKARI' : 'AŞAĞI';
         const structureAlignBonus =
-          structureBias !== 'KARARSIZ' && structureBias === legBias ? 10 : 0;
+          structureBias !== 'KARARSIZ' && structureBias === legBias ? 9 : 0;
 
-        const score = Math.min(24, spanAtr * 1.9) + recencyNorm * 22 + activeBonus + structureAlignBonus;
+        const score =
+          Math.min(22, spanAtr * 1.65) +
+          spanRatio * 26 +
+          legIntegrityScore +
+          recencyNorm * 18 +
+          activeBonus +
+          inOteZoneBonus +
+          structureAlignBonus;
+
         if (score > bestScore) {
           bestScore = score;
           chosenHigh = ch;
@@ -380,7 +432,7 @@ function buildAutoFibonacci(
   const targetSuffix = ext1618 ? ` · Hedef ${ext1618.label} ${formatPrice(ext1618.price)}` : '';
   const summaryText = nearestLevel
     ? `${nearestLevel.label} (${formatPrice(nearestLevel.price)}) · Altın Cep ${formatPrice(goldenZoneBottom)}–${formatPrice(goldenZoneTop)}${targetSuffix}`
-    : `Swing ${formatPrice(chosenLow.price)}–${formatPrice(chosenHigh.price)}${targetSuffix}`;
+    : `Dalga ${formatPrice(chosenLow.price)}–${formatPrice(chosenHigh.price)}${targetSuffix}`;
 
   return {
     direction,
@@ -415,12 +467,13 @@ function fitBestTrendlines(
   while (lastClosedIdx > 1 && !candles[lastClosedIdx].isClosed) {
     lastClosedIdx--;
   }
-  const lastClose = candles[lastIdx].close;
-  const atrLast = Math.max(atr[lastIdx] || 0, lastClose * 0.002);
+  const lastClose = candles[lastClosedIdx].close;
+  const atrLast = Math.max(atr[lastClosedIdx] || 0, lastClose * 0.002);
   const projectedBars = 4;
   const projectedEndTime = candles[lastIdx].time + projectedBars * tfSeconds;
   const minSpan = n >= 80 ? 22 : Math.max(10, Math.floor(n * 0.24));
   const minLeftExtent = Math.min(54, Math.floor(n * 0.45));
+  const maxSlopePerBar = atrLast * 0.58;
   const out: AutoTrendlineSegment[] = [];
 
   // Extend p1 backward along the exact slope to the earliest non-violating touch pivot/wick on the left side
@@ -432,11 +485,15 @@ function fitBestTrendlines(
     let earliestAnchor = p1;
     let extraTouches = 0;
     let lastLeftTouch = p1.index;
-    const minSearchIdx = Math.max(0, p1.index - 140);
+    const minSearchIdx = Math.max(0, p1.index - 110);
 
     for (let k = p1.index - 1; k >= minSearchIdx; k--) {
       const lineY = p1.price + slope * (k - p1.index);
+      if (!Number.isFinite(lineY) || lineY <= 0) break;
       const localAtr = Math.max(atr[k] || atrLast, lastClose * 0.0015);
+      // Stop extending left if steep projection drifts unrealistically far from price action
+      if (Math.abs(lineY - candles[k].close) > localAtr * 11.5) break;
+
       const wickCutTol = Math.max(localAtr * 0.08, lineY * 0.0007);
       const touchTol = Math.max(localAtr * 0.18, lineY * 0.0015);
 
@@ -500,7 +557,7 @@ function fitBestTrendlines(
       if (span < minSpan) continue;
 
       const slope = (p2.price - p1.price) / span;
-      if (Math.abs(slope) > atrLast * 1.15) continue;
+      if (Math.abs(slope) > maxSlopePerBar) continue;
 
       let innerWickCut = false;
       let postCloseBreaks = 0;
@@ -547,22 +604,29 @@ function fitBestTrendlines(
       if (innerWickCut) continue;
 
       const barsSinceBreak = firstPostBreakIdx >= 0 ? lastClosedIdx - firstPostBreakIdx : 0;
-      if (postCloseBreaks >= 3 && barsSinceBreak > 8) continue;
-      if (postCloseBreaks >= 2 && barsSinceBreak > 12) continue;
+      if (postCloseBreaks >= 3 && barsSinceBreak > 5) continue;
+      if (postCloseBreaks >= 2 && barsSinceBreak > 7) continue;
 
-      const endPrice = p1.price + slope * (lastIdx - p1.index);
+      const endPrice = p1.price + slope * (lastClosedIdx - p1.index);
+      const projPriceCheck = p1.price + slope * (lastIdx + projectedBars - p1.index);
+      if (!Number.isFinite(endPrice) || endPrice <= 0 || projPriceCheck <= 0) continue;
+
       const distNorm = Math.abs(endPrice - lastClose) / atrLast;
-      if (distNorm > 18) continue;
+      const projDistNorm = Math.abs(projPriceCheck - lastClose) / atrLast;
+      if (distNorm > 9.5 || projDistNorm > 10.5) continue;
+      if (postCloseBreaks >= 2 && distNorm > 6.2) continue;
+
+      const totalTouches = 2 + extraWickTouches;
+      if (slope > 0 && distNorm > 7.2 && totalTouches < 3) continue;
 
       const leftExtent = lastClosedIdx - p1.index;
-      const leftAnchorScore = Math.min(160, leftExtent) * 0.24;
-      const midStubPenalty = leftExtent < minLeftExtent ? -26 : 0;
-      const totalTouches = 2 + extraWickTouches;
-      const recencyScore = (p2.index / n) * 11;
+      const leftAnchorScore = Math.min(160, leftExtent) * 0.22;
+      const midStubPenalty = leftExtent < minLeftExtent ? -24 : 0;
+      const recencyScore = (p2.index / n) * 12;
       const spanScore = Math.min(span, 180) * 0.2;
       const prominenceScore = Math.min(7, (p1.prominenceAtr + p2.prominenceAtr) * 1.15);
       const descBonus = slope < 0 ? 5 : 0;
-      const intactBonus = postCloseBreaks === 0 ? 9 : barsSinceBreak <= 5 ? 2 : -10;
+      const intactBonus = postCloseBreaks === 0 ? 10 : barsSinceBreak <= 4 ? 2 : -12;
       const score =
         leftAnchorScore +
         midStubPenalty +
@@ -572,8 +636,8 @@ function fitBestTrendlines(
         extraWickTouches * 7.5 +
         descBonus +
         intactBonus -
-        postCloseBreaks * 2.5 -
-        distNorm * 0.45;
+        postCloseBreaks * 2.8 -
+        distNorm * 0.85;
 
       if (!bestRes || score > bestRes.score) {
         bestRes = { p1, p2, slope, score, endPrice, touches: totalTouches };
@@ -627,7 +691,7 @@ function fitBestTrendlines(
       if (span < minSpan) continue;
 
       const slope = (p2.price - p1.price) / span;
-      if (Math.abs(slope) > atrLast * 1.15) continue;
+      if (Math.abs(slope) > maxSlopePerBar) continue;
 
       let innerWickCut = false;
       let postCloseBreaks = 0;
@@ -674,22 +738,29 @@ function fitBestTrendlines(
       if (innerWickCut) continue;
 
       const barsSinceBreak = firstPostBreakIdx >= 0 ? lastClosedIdx - firstPostBreakIdx : 0;
-      if (postCloseBreaks >= 3 && barsSinceBreak > 8) continue;
-      if (postCloseBreaks >= 2 && barsSinceBreak > 12) continue;
+      if (postCloseBreaks >= 3 && barsSinceBreak > 5) continue;
+      if (postCloseBreaks >= 2 && barsSinceBreak > 7) continue;
 
-      const endPrice = p1.price + slope * (lastIdx - p1.index);
+      const endPrice = p1.price + slope * (lastClosedIdx - p1.index);
+      const projPriceCheck = p1.price + slope * (lastIdx + projectedBars - p1.index);
+      if (!Number.isFinite(endPrice) || endPrice <= 0 || projPriceCheck <= 0) continue;
+
       const distNorm = Math.abs(lastClose - endPrice) / atrLast;
-      if (distNorm > 18) continue;
+      const projDistNorm = Math.abs(lastClose - projPriceCheck) / atrLast;
+      if (distNorm > 9.5 || projDistNorm > 10.5) continue;
+      if (postCloseBreaks >= 2 && distNorm > 6.2) continue;
+
+      const totalTouches = 2 + extraWickTouches;
+      if (slope < 0 && distNorm > 5.5 && totalTouches < 3) continue;
 
       const leftExtent = lastClosedIdx - p1.index;
-      const leftAnchorScore = Math.min(160, leftExtent) * 0.24;
-      const midStubPenalty = leftExtent < minLeftExtent ? -26 : 0;
-      const totalTouches = 2 + extraWickTouches;
-      const recencyScore = (p2.index / n) * 11;
+      const leftAnchorScore = Math.min(160, leftExtent) * 0.22;
+      const midStubPenalty = leftExtent < minLeftExtent ? -24 : 0;
+      const recencyScore = (p2.index / n) * 12;
       const spanScore = Math.min(span, 180) * 0.2;
       const prominenceScore = Math.min(7, (p1.prominenceAtr + p2.prominenceAtr) * 1.15);
       const ascBonus = slope > 0 ? 5 : 0;
-      const intactBonus = postCloseBreaks === 0 ? 9 : barsSinceBreak <= 5 ? 2 : -10;
+      const intactBonus = postCloseBreaks === 0 ? 10 : barsSinceBreak <= 4 ? 2 : -12;
       const parallelBonus =
         bestRes &&
         Math.sign(bestRes.slope) === Math.sign(slope) &&
@@ -707,8 +778,8 @@ function fitBestTrendlines(
         ascBonus +
         intactBonus +
         parallelBonus -
-        postCloseBreaks * 2.5 -
-        distNorm * 0.45;
+        postCloseBreaks * 2.8 -
+        distNorm * 0.85;
 
       if (!bestSup || score > bestSup.score) {
         bestSup = { p1, p2, slope, score, endPrice, touches: totalTouches };
@@ -741,6 +812,56 @@ function fitBestTrendlines(
       breakDirection: brokenDown ? 'DOWN' : 'NONE',
       color: brokenDown ? '#f43f5e' : '#10b981',
     });
+  }
+
+  // Fallback outer trendline when strict innerWickCut filtered all candidates on choppy pairs
+  if (out.length === 0 && n >= 30) {
+    const fbSpan = Math.max(10, Math.floor(minSpan * 0.6));
+    const fbHighs = wickHighs.slice(-28);
+    let fbRes: { p1: WickPivot; p2: WickPivot; slope: number; endPrice: number; score: number } | null = null;
+    for (let a = 0; a < fbHighs.length; a++) {
+      for (let b = a + 1; b < fbHighs.length; b++) {
+        const p1 = fbHighs[a];
+        const p2 = fbHighs[b];
+        const span = p2.index - p1.index;
+        if (span < fbSpan) continue;
+        const slope = (p2.price - p1.price) / span;
+        if (Math.abs(slope) > maxSlopePerBar * 1.15) continue;
+        let cuts = 0;
+        for (let k = p1.index + 1; k < p2.index; k++) {
+          const lineY = p1.price + slope * (k - p1.index);
+          const localAtr = Math.max(atr[k] || atrLast, lastClose * 0.0015);
+          if (candles[k].close > lineY + localAtr * 0.25) {
+            cuts += 2;
+            break;
+          }
+          if (candles[k].high > lineY + localAtr * 0.22) cuts++;
+        }
+        if (cuts > 1) continue;
+        const endPrice = p1.price + slope * (lastIdx - p1.index);
+        if (!Number.isFinite(endPrice) || endPrice <= 0) continue;
+        const distNorm = Math.abs(endPrice - lastClose) / atrLast;
+        if (distNorm > 10.5) continue;
+        const score = span * 0.25 + (p2.index / n) * 14 - cuts * 6 - distNorm * 0.8;
+        if (!fbRes || score > fbRes.score) fbRes = { p1, p2, slope, endPrice, score };
+      }
+    }
+    if (fbRes) {
+      const brokenUp = lastClose > fbRes.endPrice + atrLast * 0.2;
+      out.push({
+        id: 'AUTO_RES_TREND',
+        kind: 'RESISTANCE',
+        label: brokenUp ? 'Düşen Trend Kırılımı ↑' : fbRes.slope < 0 ? 'Alçalan Direnç' : 'Üst Kanal Hattı',
+        p1: fbRes.p1,
+        p2: fbRes.p2,
+        projectedEndTime,
+        projectedEndPrice: fbRes.p1.price + fbRes.slope * (lastIdx + projectedBars - fbRes.p1.index),
+        slopePerBar: fbRes.slope,
+        broken: brokenUp,
+        breakDirection: brokenUp ? 'UP' : 'NONE',
+        color: brokenUp ? '#10b981' : '#f43f5e',
+      });
+    }
   }
 
   return out;
@@ -1099,7 +1220,10 @@ function detectMultiCandleFormations(
   lows: SwingPoint[],
   trendlines: AutoTrendlineSegment[],
   macroHighs: SwingPoint[] = [],
-  macroLows: SwingPoint[] = []
+  macroLows: SwingPoint[] = [],
+  wickHighs: WickPivot[] = [],
+  wickLows: WickPivot[] = [],
+  timeframe: Timeframe = '4h'
 ): MultiCandleFormation[] {
   const n = candles.length;
   let lastClosedIdx = n - 1;
@@ -1703,7 +1827,7 @@ function detectMultiCandleFormations(
     }
   }
 
-  // 1. Dip Birikim Kutusu (Accumulation Base — matches diagram indir_9a9eb94c.svg)
+  // 1. Dip Birikim Kutusu (Accumulation Base)
   if (lastClosedIdx >= 24) {
     const baseLen = 7;
     const baseStart = lastClosedIdx - baseLen + 1;
@@ -1714,11 +1838,14 @@ function detectMultiCandleFormations(
     const baseLow = Math.min(...baseSlice.map((c) => c.low));
     const baseSpan = baseHigh - baseLow;
     const priorDrop = priorHigh - baseLow;
+    const baseVolAvg = baseSlice.reduce((s, c) => s + c.volume, 0) / baseSlice.length;
 
-    // Check tight consolidation after meaningful drop, with closing upward tilt on final 2 bars
+    // Check tight consolidation after meaningful drop, calmer volume, and closing stability
     if (
-      priorDrop >= atrLast * 2.2 &&
-      baseSpan <= atrLast * 2.1 &&
+      priorDrop >= atrLast * 2.35 &&
+      baseSpan >= atrLast * 0.45 &&
+      baseSpan <= atrLast * 1.95 &&
+      baseVolAvg <= avgVol20 * 1.2 &&
       lastClose <= baseLow + baseSpan * 0.95 &&
       candles[lastClosedIdx].close >= baseSlice[0].close * 0.995
     ) {
@@ -1729,7 +1856,7 @@ function detectMultiCandleFormations(
         category: 'BİRİKİM / KAVİS',
         stage: emergingBreak ? 'TAMAMLANDI' : 'OLUŞUYOR',
         predictedDirection: 'YUKARI',
-        confidence: emergingBreak ? 82 : 74,
+        confidence: emergingBreak ? 82 : 76,
         startIdx: baseStart,
         endIdx: lastClosedIdx,
         startTime: candles[baseStart].time,
@@ -1737,11 +1864,11 @@ function detectMultiCandleFormations(
         triggerPrice: baseHigh,
         targetPrice: baseHigh + Math.max(baseSpan * 1.6, priorDrop * 0.5),
         invalidationPrice: baseLow - atrLast * 0.35,
-        commentary: `${baseLen} mumluk dar dip birikimi (${formatPrice(baseLow)}–${formatPrice(
+        commentary: `Sert düşüş ardından son ${baseLen} mum ${formatPrice(baseLow)}–${formatPrice(
           baseHigh
-        )}). Düşüş sonrası satış baskısı sönümlendi; ${formatPrice(
+        )} aralığında sakinleşti. Satıcı baskısı zayıflıyor; ${formatPrice(
           baseHigh
-        )} üstünde geç sinyali beklemeden ERKEN AL / yukarı çıkış potansiyeli taşır.`,
+        )} üstüne çıkışta yukarı toparlanma hızlanabilir.`,
         visualShape: {
           kind: 'BOX',
           points: [
@@ -2067,9 +2194,21 @@ function detectMultiCandleFormations(
           color: '#f43f5e',
         },
       });
-    } else if (flagSpan >= atrLast * 1.1 && flagSpan <= atrLast * 2.5) {
-      const topTouchesRect = flagSlice.filter((c) => c.high >= flagHigh - atrLast * 0.3).length;
-      const botTouchesRect = flagSlice.filter((c) => c.low <= flagLow + atrLast * 0.3).length;
+    } else if (flagSpan >= atrLast * 1.15 && flagSpan <= atrLast * 2.4) {
+      let topTouchesRect = 0;
+      let botTouchesRect = 0;
+      let lastTopIdx = -9;
+      let lastBotIdx = -9;
+      for (let k = 0; k < flagSlice.length; k++) {
+        if (flagSlice[k].high >= flagHigh - atrLast * 0.25 && k - lastTopIdx >= 2) {
+          topTouchesRect++;
+          lastTopIdx = k;
+        }
+        if (flagSlice[k].low <= flagLow + atrLast * 0.25 && k - lastBotIdx >= 2) {
+          botTouchesRect++;
+          lastBotIdx = k;
+        }
+      }
       if (topTouchesRect >= 2 && botTouchesRect >= 2) {
         const rectBear = lastClose < flagLow + flagSpan * 0.35;
         const rectBull = lastClose > flagHigh - flagSpan * 0.35;
@@ -2079,7 +2218,7 @@ function detectMultiCandleFormations(
           category: 'YAPI FORMASYONU',
           stage: 'OLUŞUYOR',
           predictedDirection: rectBear ? 'AŞAĞI' : rectBull ? 'YUKARI' : 'NÖTR',
-          confidence: 74,
+          confidence: 76,
           startIdx: fStart,
           endIdx: lastClosedIdx,
           startTime: flagSlice[0].time,
@@ -2087,9 +2226,9 @@ function detectMultiCandleFormations(
           triggerPrice: rectBear ? flagLow : flagHigh,
           targetPrice: rectBear ? Math.max(atrLast, flagLow - flagSpan * 1.4) : flagHigh + flagSpan * 1.4,
           invalidationPrice: rectBear ? flagHigh : flagLow,
-          commentary: `Fiyat ${flagLen} mumdur ${formatPrice(flagLow)}–${formatPrice(
+          commentary: `Fiyat ${flagLen} mumdur ${formatPrice(flagLow)} ile ${formatPrice(
             flagHigh
-          )} dikdörtgen bandında sıkışıyor; bant dışı kapanış yönü belirleyecek.`,
+          )} arasında yatay sıkışıyor; bu kutu dışına net kapanış yeni yönü başlatır.`,
           visualShape: {
             kind: 'BOX',
             points: [
@@ -2515,208 +2654,340 @@ function detectMultiCandleFormations(
     }
   }
 
-  // 6. Triangle / Wedge / Broadening capped to <= 64 bars with strict boundary touch & leakage validation
+  // 6. Triangle / Wedge / Parallel Trend Channel over active trendlines or recent 64-bar outer-wick geometry
   const resLineGlobal = trendlines.find((t) => t.kind === 'RESISTANCE');
   const supLineGlobal = trendlines.find((t) => t.kind === 'SUPPORT');
   let resLine = resLineGlobal;
   let supLine = supLineGlobal;
 
-  if (
-    resLine &&
-    supLine &&
-    lastClosedIdx - Math.min(resLine.p1.index, supLine.p1.index) + 1 > 64
-  ) {
-    // Re-anchor locally within last 64 bars so triangles/wedges never swallow 100+ noisy bars
+  const evalChannelFit = (rL: AutoTrendlineSegment, sL: AutoTrendlineSegment, sIdx: number) => {
+    let touches = 0;
+    let closeOut = 0;
+    const span = Math.max(10, lastClosedIdx - sIdx + 1);
+    for (let k = sIdx; k <= lastClosedIdx - 1; k++) {
+      const rY = rL.p1.price + rL.slopePerBar * (k - rL.p1.index);
+      const sY = sL.p1.price + sL.slopePerBar * (k - sL.p1.index);
+      if (candles[k].high >= rY - atrLast * 0.42 && candles[k].high <= rY + atrLast * 0.42) touches++;
+      if (candles[k].low <= sY + atrLast * 0.42 && candles[k].low >= sY - atrLast * 0.42) touches++;
+      if (candles[k].close > rY + atrLast * 0.42 || candles[k].close < sY - atrLast * 0.42) closeOut++;
+    }
+    return { touches, leakRatio: closeOut / span, span };
+  };
+
+  let structStartIdx =
+    resLine && supLine ? Math.max(lastClosedIdx - 63, Math.min(resLine.p1.index, supLine.p1.index)) : 0;
+  let fitCheck =
+    resLine && supLine ? evalChannelFit(resLine, supLine, structStartIdx) : { touches: 0, leakRatio: 1, span: 0 };
+
+  // If global lines don't have >= 2 recent touches in the last 64 bars, fit best local non-cutting wick pair
+  if (!resLine || !supLine || fitCheck.touches < 2 || fitCheck.leakRatio > 0.25) {
     const winStart = Math.max(0, lastClosedIdx - 63);
-    const locHighs = highs.filter((h) => h.index >= winStart && h.index <= lastClosedIdx - 2);
-    const locLows = lows.filter((l) => l.index >= winStart && l.index <= lastClosedIdx - 2);
-    if (locHighs.length >= 2 && locLows.length >= 2) {
-      const hA = locHighs[0];
-      const hB = locHighs[locHighs.length - 1];
-      const lA = locLows[0];
-      const lB = locLows[locLows.length - 1];
-      if (hB.index - hA.index >= 10 && lB.index - lA.index >= 10) {
-        const rSlopeLoc = (hB.price - hA.price) / (hB.index - hA.index);
-        const sSlopeLoc = (lB.price - lA.price) / (lB.index - lA.index);
-        const rEnd = hA.price + rSlopeLoc * (lastClosedIdx - hA.index);
-        const sEnd = lA.price + sSlopeLoc * (lastClosedIdx - lA.index);
-        resLine = {
-          ...resLine,
-          p1: { index: hA.index, time: hA.time, price: hA.price },
-          p2: { index: hB.index, time: hB.time, price: hB.price },
-          slopePerBar: rSlopeLoc,
-          projectedEndTime: last.time,
-          projectedEndPrice: rEnd,
-          broken: lastClose > rEnd + atrLast * 0.2,
-          breakDirection: lastClose > rEnd + atrLast * 0.2 ? 'UP' : 'NONE',
-        };
-        supLine = {
-          ...supLine,
-          p1: { index: lA.index, time: lA.time, price: lA.price },
-          p2: { index: lB.index, time: lB.time, price: lB.price },
-          slopePerBar: sSlopeLoc,
-          projectedEndTime: last.time,
-          projectedEndPrice: sEnd,
-          broken: lastClose < sEnd - atrLast * 0.2,
-          breakDirection: lastClose < sEnd - atrLast * 0.2 ? 'DOWN' : 'NONE',
-        };
+    const locWickHighs = wickHighs.filter((h) => h.index >= winStart && h.index <= lastClosedIdx - 1);
+    const locWickLows = wickLows.filter((l) => l.index >= winStart && l.index <= lastClosedIdx - 1);
+
+    const findLocalOuter = (
+      pool: Array<{ index: number; time: number; price: number }>,
+      isRes: boolean
+    ): AutoTrendlineSegment | undefined => {
+      let best: { a: number; b: number; slope: number; score: number } | null = null;
+      for (let i = 0; i < pool.length; i++) {
+        for (let j = i + 1; j < pool.length; j++) {
+          const p1 = pool[i];
+          const p2 = pool[j];
+          const span = p2.index - p1.index;
+          if (span < 10) continue;
+          const slope = (p2.price - p1.price) / span;
+          if (Math.abs(slope) > atrLast * 0.65) continue;
+          let cuts = 0;
+          let touches = 2;
+          for (let k = p1.index + 1; k <= lastClosedIdx - 1; k++) {
+            const lineY = p1.price + slope * (k - p1.index);
+            if (isRes) {
+              if (candles[k].close > lineY + atrLast * 0.28) {
+                cuts++;
+                if (k < p2.index) cuts += 2;
+              } else if (candles[k].high >= lineY - atrLast * 0.35 && candles[k].high <= lineY + atrLast * 0.25) {
+                touches++;
+              }
+            } else {
+              if (candles[k].close < lineY - atrLast * 0.28) {
+                cuts++;
+                if (k < p2.index) cuts += 2;
+              } else if (candles[k].low <= lineY + atrLast * 0.35 && candles[k].low >= lineY - atrLast * 0.25) {
+                touches++;
+              }
+            }
+          }
+          if (cuts > 2) continue;
+          const endP = p1.price + slope * (lastClosedIdx - p1.index);
+          if (endP <= 0) continue;
+          const dist = Math.abs(endP - lastClose) / atrLast;
+          if (dist > 8) continue;
+          const score = span * 0.22 + touches * 4 - cuts * 6 - dist * 0.6;
+          if (!best || score > best.score) best = { a: i, b: j, slope, score };
+        }
+      }
+      if (!best) return undefined;
+      const p1 = pool[best.a];
+      const p2 = pool[best.b];
+      const endP = p1.price + best.slope * (lastClosedIdx - p1.index);
+      return {
+        id: isRes ? 'LOC_RES' : 'LOC_SUP',
+        kind: isRes ? 'RESISTANCE' : 'SUPPORT',
+        label: isRes ? 'Lokal Direnç' : 'Lokal Destek',
+        p1: { index: p1.index, time: p1.time, price: p1.price },
+        p2: { index: p2.index, time: p2.time, price: p2.price },
+        projectedEndTime: last.time,
+        projectedEndPrice: endP,
+        slopePerBar: best.slope,
+        broken: isRes ? lastClose > endP + atrLast * 0.2 : lastClose < endP - atrLast * 0.2,
+        breakDirection: isRes
+          ? lastClose > endP + atrLast * 0.2
+            ? 'UP'
+            : 'NONE'
+          : lastClose < endP - atrLast * 0.2
+          ? 'DOWN'
+          : 'NONE',
+        color: isRes ? '#f43f5e' : '#10b981',
+      };
+    };
+
+    const locR = findLocalOuter(locWickHighs, true);
+    const locS = findLocalOuter(locWickLows, false);
+    if (locR && locS) {
+      const locStart = Math.min(locR.p1.index, locS.p1.index);
+      const locCheck = evalChannelFit(locR, locS, locStart);
+      if (locCheck.touches >= 3 && locCheck.leakRatio <= 0.24) {
+        resLine = locR;
+        supLine = locS;
+        structStartIdx = locStart;
+        fitCheck = locCheck;
       }
     }
   }
 
   if (resLine && supLine) {
-    const structStartIdx = Math.min(resLine.p1.index, supLine.p1.index);
-    const structSpan = Math.max(12, lastClosedIdx - structStartIdx + 1);
+    const structSpan = fitCheck.span;
     const rSlope = resLine.slopePerBar / atrLast;
     const sSlope = supLine.slopePerBar / atrLast;
+    const touchCount = fitCheck.touches;
+    const leakRatio = fitCheck.leakRatio;
 
-    // Validate containment & real boundary touches inside the formation window
-    let touchCount = 0;
-    let closeOutsideCount = 0;
-    for (let k = structStartIdx; k <= lastClosedIdx - 1; k++) {
-      const rY = resLine.p1.price + resLine.slopePerBar * (k - resLine.p1.index);
-      const sY = supLine.p1.price + supLine.slopePerBar * (k - supLine.p1.index);
-      if (candles[k].high >= rY - atrLast * 0.35 && candles[k].high <= rY + atrLast * 0.35) touchCount++;
-      if (candles[k].low <= sY + atrLast * 0.35 && candles[k].low >= sY - atrLast * 0.35) touchCount++;
-      if (candles[k].close > rY + atrLast * 0.35 || candles[k].close < sY - atrLast * 0.35) closeOutsideCount++;
-    }
-    const leakRatio = closeOutsideCount / Math.max(1, structSpan);
+    if (structSpan >= 10 && structSpan <= 72 && touchCount >= 2 && leakRatio <= 0.24) {
+      const rEndClosed = resLine.p1.price + resLine.slopePerBar * (lastClosedIdx - resLine.p1.index);
+      const sEndClosed = supLine.p1.price + supLine.slopePerBar * (lastClosedIdx - supLine.p1.index);
+      if (rEndClosed > 0 && sEndClosed > 0 && rEndClosed >= sEndClosed - atrLast * 0.3) {
+        const rStartAtStruct = resLine.p1.price + resLine.slopePerBar * (structStartIdx - resLine.p1.index);
+        const sStartAtStruct = supLine.p1.price + supLine.slopePerBar * (structStartIdx - supLine.p1.index);
+        const channelPts1 = [
+          { time: candles[structStartIdx].time, price: rStartAtStruct },
+          { time: last.time, price: rEndClosed },
+        ];
+        const channelPts2 = [
+          { time: candles[structStartIdx].time, price: sStartAtStruct },
+          { time: last.time, price: sEndClosed },
+        ];
+        const channelWidth = Math.max(atrLast, Math.abs(rEndClosed - sEndClosed));
 
-    if (structSpan <= 64 && touchCount >= 4 && leakRatio <= 0.14) {
-      const channelPts1 = [
-        { time: resLine.p1.time, price: resLine.p1.price },
-        { time: resLine.projectedEndTime, price: resLine.projectedEndPrice },
-      ];
-      const channelPts2 = [
-        { time: supLine.p1.time, price: supLine.p1.price },
-        { time: supLine.projectedEndTime, price: supLine.projectedEndPrice },
-      ];
-      if (rSlope < -0.02 && sSlope < -0.005 && Math.abs(rSlope) > Math.abs(sSlope) * 1.15) {
-        formations.push({
-          id: 'FALLING_WEDGE',
-          name: `Alçalan Takoz (${structSpan} Mum)`,
-          category: 'YAPI FORMASYONU',
-          stage: resLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
-          predictedDirection: 'YUKARI',
-          confidence: resLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
-          startIdx: structStartIdx,
-          endIdx: lastClosedIdx,
-          startTime: Math.min(resLine.p1.time, supLine.p1.time),
-          endTime: last.time,
-          triggerPrice: resLine.projectedEndPrice,
-          targetPrice: resLine.p1.price,
-          invalidationPrice: supLine.projectedEndPrice - atrLast * 0.3,
-          commentary: `${structSpan} mumluk alçalan takoz sıkışması (${touchCount} temas) yukarı kırılım eğilimlidir (${formatPrice(resLine.projectedEndPrice)} üstü kırılım teyidi).`,
-          visualShape: {
-            kind: 'CHANNEL',
-            points: channelPts1,
-            points2: channelPts2,
-            label: `ALÇALAN TAKOZ (${structSpan}m) ↑`,
-            color: '#10b981',
-          },
-        });
-      } else if (rSlope > 0.005 && sSlope > 0.02 && sSlope > rSlope * 1.15) {
-        formations.push({
-          id: 'RISING_WEDGE',
-          name: `Yükselen Takoz (${structSpan} Mum)`,
-          category: 'YAPI FORMASYONU',
-          stage: supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
-          predictedDirection: 'AŞAĞI',
-          confidence: supLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
-          startIdx: structStartIdx,
-          endIdx: lastClosedIdx,
-          startTime: Math.min(resLine.p1.time, supLine.p1.time),
-          endTime: last.time,
-          triggerPrice: supLine.projectedEndPrice,
-          targetPrice: supLine.p1.price,
-          invalidationPrice: resLine.projectedEndPrice + atrLast * 0.3,
-          commentary: `${structSpan} mumluk yükselen takoz daralması (${touchCount} temas) aşağı kırılım riski taşır (${formatPrice(supLine.projectedEndPrice)} altı kırılım teyidi).`,
-          visualShape: {
-            kind: 'CHANNEL',
-            points: channelPts1,
-            points2: channelPts2,
-            label: `YÜKSELEN TAKOZ (${structSpan}m) ↓`,
-            color: '#f43f5e',
-          },
-        });
-      } else if (Math.abs(rSlope) <= 0.025 && sSlope > 0.025) {
-        formations.push({
-          id: 'ASCENDING_TRIANGLE',
-          name: `Yükselen Üçgen (${structSpan} Mum)`,
-          category: 'YAPI FORMASYONU',
-          stage: resLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
-          predictedDirection: 'YUKARI',
-          confidence: resLine.broken ? 87 : touchCount >= 5 ? 82 : 77,
-          startIdx: structStartIdx,
-          endIdx: lastClosedIdx,
-          startTime: Math.min(resLine.p1.time, supLine.p1.time),
-          endTime: last.time,
-          triggerPrice: resLine.projectedEndPrice,
-          targetPrice: resLine.projectedEndPrice + (resLine.p1.price - supLine.p1.price) * 0.8,
-          invalidationPrice: supLine.projectedEndPrice,
-          commentary: `${structSpan} mumluk yükselen dipler yatay direnci sıkıştırıyor (${touchCount} temas); yön tahmini YUKARI.`,
-          visualShape: {
-            kind: 'CHANNEL',
-            points: channelPts1,
-            points2: channelPts2,
-            label: `YÜKSELEN ÜÇGEN (${structSpan}m) ↑`,
-            color: '#10b981',
-          },
-        });
-      } else if (rSlope < -0.025 && Math.abs(sSlope) <= 0.025) {
-        formations.push({
-          id: 'DESCENDING_TRIANGLE',
-          name: `Alçalan Üçgen (${structSpan} Mum)`,
-          category: 'YAPI FORMASYONU',
-          stage: supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
-          predictedDirection: 'AŞAĞI',
-          confidence: supLine.broken ? 87 : touchCount >= 5 ? 82 : 77,
-          startIdx: structStartIdx,
-          endIdx: lastClosedIdx,
-          startTime: Math.min(resLine.p1.time, supLine.p1.time),
-          endTime: last.time,
-          triggerPrice: supLine.projectedEndPrice,
-          targetPrice: Math.max(atrLast, supLine.projectedEndPrice - (resLine.p1.price - supLine.p1.price) * 0.8),
-          invalidationPrice: resLine.projectedEndPrice,
-          commentary: `${structSpan} mumluk alçalan tepeler yatay desteği zayıflatıyor (${touchCount} temas); yön tahmini AŞAĞI.`,
-          visualShape: {
-            kind: 'CHANNEL',
-            points: channelPts1,
-            points2: channelPts2,
-            label: `ALÇALAN ÜÇGEN (${structSpan}m) ↓`,
-            color: '#f43f5e',
-          },
-        });
-      } else if (rSlope < -0.02 && sSlope > 0.02) {
-        const symDir: 'YUKARI' | 'AŞAĞI' = resLine.broken ? 'YUKARI' : supLine.broken ? 'AŞAĞI' : lastClose >= (resLine.projectedEndPrice + supLine.projectedEndPrice) / 2 ? 'YUKARI' : 'AŞAĞI';
-        formations.push({
-          id: 'SYMMETRICAL_TRIANGLE',
-          name: `Simetrik Üçgen (${structSpan} Mum)`,
-          category: 'YAPI FORMASYONU',
-          stage: resLine.broken || supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
-          predictedDirection: symDir,
-          confidence: resLine.broken || supLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
-          startIdx: structStartIdx,
-          endIdx: lastClosedIdx,
-          startTime: Math.min(resLine.p1.time, supLine.p1.time),
-          endTime: last.time,
-          triggerPrice: symDir === 'YUKARI' ? resLine.projectedEndPrice : supLine.projectedEndPrice,
-          targetPrice:
-            symDir === 'YUKARI'
-              ? resLine.projectedEndPrice + (resLine.p1.price - supLine.p1.price) * 0.75
-              : Math.max(atrLast, supLine.projectedEndPrice - (resLine.p1.price - supLine.p1.price) * 0.75),
-          invalidationPrice: symDir === 'YUKARI' ? supLine.projectedEndPrice : resLine.projectedEndPrice,
-          commentary: `${structSpan} mumluk alçalan tepe ve yükselen dip hatları (${touchCount} temas) üçgen ucunda sıkışıyor; ${
-            symDir === 'YUKARI' ? formatPrice(resLine.projectedEndPrice) : formatPrice(supLine.projectedEndPrice)
-          } kırılımı güçlü momentum açar.`,
-          visualShape: {
-            kind: 'CHANNEL',
-            points: channelPts1,
-            points2: channelPts2,
-            label: `SİMETRİK ÜÇGEN (${structSpan}m) ${symDir === 'YUKARI' ? '↑' : '↓'}`,
-            color: symDir === 'YUKARI' ? '#10b981' : '#f43f5e',
-          },
-        });
+        if (rSlope < -0.02 && sSlope < -0.005 && Math.abs(rSlope) > Math.abs(sSlope) * 1.18) {
+          formations.push({
+            id: 'FALLING_WEDGE',
+            name: `Alçalan Takoz (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: resLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: 'YUKARI',
+            confidence: resLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: rEndClosed,
+            targetPrice: resLine.p1.price,
+            invalidationPrice: sEndClosed - atrLast * 0.3,
+            commentary: `Satıcı baskısı ${structSpan} mumdur daralan bir kanalda zayıflıyor (${touchCount} temas). ${formatPrice(
+              rEndClosed
+            )} üstüne çıkış yukarı dönüşü tetikler; ${formatPrice(sEndClosed)} altı bozulma sınırıdır.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `ALÇALAN TAKOZ (${structSpan}m) ↑`,
+              color: '#10b981',
+            },
+          });
+        } else if (rSlope > 0.005 && sSlope > 0.02 && sSlope > rSlope * 1.18) {
+          formations.push({
+            id: 'RISING_WEDGE',
+            name: `Yükselen Takoz (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: 'AŞAĞI',
+            confidence: supLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: sEndClosed,
+            targetPrice: supLine.p1.price,
+            invalidationPrice: rEndClosed + atrLast * 0.3,
+            commentary: `Fiyat ${structSpan} mumluk daralan bir yükseliş kanalında yoruluyor (${touchCount} temas). ${formatPrice(
+              sEndClosed
+            )} altı kapanışta aşağı düşüş riski artar; ${formatPrice(rEndClosed)} üstü geçersizliktir.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `YÜKSELEN TAKOZ (${structSpan}m) ↓`,
+              color: '#f43f5e',
+            },
+          });
+        } else if (Math.abs(rSlope) <= 0.025 && sSlope > 0.022) {
+          formations.push({
+            id: 'ASCENDING_TRIANGLE',
+            name: `Yükselen Üçgen (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: resLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: 'YUKARI',
+            confidence: resLine.broken ? 87 : touchCount >= 5 ? 82 : 77,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: rEndClosed,
+            targetPrice: rEndClosed + (resLine.p1.price - supLine.p1.price) * 0.8,
+            invalidationPrice: sEndClosed,
+            commentary: `Alıcılar her düşüşte daha yukarıdan destek verip ${formatPrice(
+              rEndClosed
+            )} direncini zorluyor (${touchCount} temas). Bu seviye aşılırsa yukarı hareket hızlanır.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `YÜKSELEN ÜÇGEN (${structSpan}m) ↑`,
+              color: '#10b981',
+            },
+          });
+        } else if (rSlope < -0.022 && Math.abs(sSlope) <= 0.025) {
+          formations.push({
+            id: 'DESCENDING_TRIANGLE',
+            name: `Alçalan Üçgen (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: 'AŞAĞI',
+            confidence: supLine.broken ? 87 : touchCount >= 5 ? 82 : 77,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: sEndClosed,
+            targetPrice: Math.max(atrLast, sEndClosed - (resLine.p1.price - supLine.p1.price) * 0.8),
+            invalidationPrice: rEndClosed,
+            commentary: `Tepeler giderek alçalırken fiyat ${formatPrice(
+              sEndClosed
+            )} desteğine baskı kuruyor (${touchCount} temas). Destek kırılırsa aşağı yön hızlanabilir.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `ALÇALAN ÜÇGEN (${structSpan}m) ↓`,
+              color: '#f43f5e',
+            },
+          });
+        } else if (rSlope < -0.018 && sSlope > 0.018) {
+          const symDir: 'YUKARI' | 'AŞAĞI' = resLine.broken
+            ? 'YUKARI'
+            : supLine.broken
+            ? 'AŞAĞI'
+            : lastClose >= (rEndClosed + sEndClosed) / 2
+            ? 'YUKARI'
+            : 'AŞAĞI';
+          formations.push({
+            id: 'SYMMETRICAL_TRIANGLE',
+            name: `Simetrik Üçgen (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: resLine.broken || supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: symDir,
+            confidence: resLine.broken || supLine.broken ? 86 : touchCount >= 5 ? 81 : 77,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: symDir === 'YUKARI' ? rEndClosed : sEndClosed,
+            targetPrice:
+              symDir === 'YUKARI'
+                ? rEndClosed + (resLine.p1.price - supLine.p1.price) * 0.75
+                : Math.max(atrLast, sEndClosed - (resLine.p1.price - supLine.p1.price) * 0.75),
+            invalidationPrice: symDir === 'YUKARI' ? sEndClosed : rEndClosed,
+            commentary: `Alıcı ve satıcılar ${structSpan} mumluk simetrik bir üçgende sıkıştı (${touchCount} temas); ${
+              symDir === 'YUKARI' ? formatPrice(rEndClosed) : formatPrice(sEndClosed)
+            } kırılımıyla sert hareket beklenir.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `SİMETRİK ÜÇGEN (${structSpan}m) ${symDir === 'YUKARI' ? '↑' : '↓'}`,
+              color: symDir === 'YUKARI' ? '#10b981' : '#f43f5e',
+            },
+          });
+        } else if (rSlope < -0.015 && sSlope < -0.01) {
+          const dir: 'YUKARI' | 'AŞAĞI' = resLine.broken ? 'YUKARI' : 'AŞAĞI';
+          formations.push({
+            id: 'FALLING_CHANNEL',
+            name: `Alçalan Trend Kanalı (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: resLine.broken || supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: dir,
+            confidence: resLine.broken ? 83 : touchCount >= 5 ? 78 : 74,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: dir === 'YUKARI' ? rEndClosed : sEndClosed,
+            targetPrice: dir === 'YUKARI' ? rEndClosed + channelWidth * 0.75 : Math.max(atrLast, sEndClosed - channelWidth * 0.7),
+            invalidationPrice: dir === 'YUKARI' ? sEndClosed : rEndClosed,
+            commentary:
+              dir === 'YUKARI'
+                ? `Alçalan trend kanalı (${touchCount} temas) yukarı kırıldı; kanal üstü kalıcılık yükseliş devamını destekler.`
+                : `Fiyat ${structSpan} mumdur düzenli alçalan kanalda ilerliyor (${touchCount} temas). Üst bant ${formatPrice(
+                    rEndClosed
+                  )} aşılmadıkça aşağı baskı sürer.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `ALÇALAN KANAL (${structSpan}m) ${dir === 'YUKARI' ? '↑' : '↓'}`,
+              color: dir === 'YUKARI' ? '#10b981' : '#f43f5e',
+            },
+          });
+        } else if (rSlope > 0.01 && sSlope > 0.015) {
+          const dir: 'YUKARI' | 'AŞAĞI' = supLine.broken ? 'AŞAĞI' : 'YUKARI';
+          formations.push({
+            id: 'RISING_CHANNEL',
+            name: `Yükselen Trend Kanalı (${structSpan} Mum)`,
+            category: 'YAPI FORMASYONU',
+            stage: resLine.broken || supLine.broken ? 'TAMAMLANDI' : 'OLUŞUYOR',
+            predictedDirection: dir,
+            confidence: supLine.broken ? 83 : touchCount >= 5 ? 78 : 74,
+            startIdx: structStartIdx,
+            endIdx: lastClosedIdx,
+            startTime: candles[structStartIdx].time,
+            endTime: last.time,
+            triggerPrice: dir === 'AŞAĞI' ? sEndClosed : rEndClosed,
+            targetPrice: dir === 'AŞAĞI' ? Math.max(atrLast, sEndClosed - channelWidth * 0.7) : rEndClosed + channelWidth * 0.75,
+            invalidationPrice: dir === 'AŞAĞI' ? rEndClosed : sEndClosed,
+            commentary:
+              dir === 'AŞAĞI'
+                ? `Yükselen kanal desteği (${formatPrice(sEndClosed)}) aşağı kırıldı; kâr satışı riski arttı.`
+                : `Fiyat ${structSpan} mumdur yükselen kanal içinde (${touchCount} temas) destekten güç alarak tırmanıyor.`,
+            visualShape: {
+              kind: 'CHANNEL',
+              points: channelPts1,
+              points2: channelPts2,
+              label: `YÜKSELEN KANAL (${structSpan}m) ${dir === 'YUKARI' ? '↑' : '↓'}`,
+              color: dir === 'YUKARI' ? '#10b981' : '#f43f5e',
+            },
+          });
+        }
       }
     }
   }
@@ -3201,6 +3472,101 @@ function detectMultiCandleFormations(
     }
   }
 
+  // Inside Bar Breakout & Pin Bar Reversal (strong closed-bar price action)
+  if (c1.high <= c2.high && c1.low >= c2.low) {
+    if (c0.close > c2.high && c0.close > c0.open) {
+      formations.push({
+        id: 'INSIDE_BAR_BREAK_BULL',
+        name: 'İç Bar Yukarı Kırılımı',
+        category: 'ÇOKLU MUM',
+        stage: 'TAMAMLANDI',
+        predictedDirection: 'YUKARI',
+        confidence: volStrong ? 81 : 76,
+        startIdx: lastClosedIdx - 2,
+        endIdx: lastClosedIdx,
+        startTime: c2.time,
+        endTime: c0.time,
+        triggerPrice: c2.high,
+        targetPrice: c0.close + (c2.high - c2.low) * 1.1,
+        invalidationPrice: c1.low,
+        commentary: `Sıkışan iç bar sonrası ${formatPrice(c2.high)} ana bar tepesi hacimli aşıldı; kırılım yönü YUKARI.`,
+        visualShape: makeBarBox(lastClosedIdx - 2, lastClosedIdx, 'İÇ BAR KIRILIM ↑', '#10b981'),
+      });
+    } else if (c0.close < c2.low && c0.close < c0.open) {
+      formations.push({
+        id: 'INSIDE_BAR_BREAK_BEAR',
+        name: 'İç Bar Aşağı Kırılımı',
+        category: 'ÇOKLU MUM',
+        stage: 'TAMAMLANDI',
+        predictedDirection: 'AŞAĞI',
+        confidence: volStrong ? 81 : 76,
+        startIdx: lastClosedIdx - 2,
+        endIdx: lastClosedIdx,
+        startTime: c2.time,
+        endTime: c0.time,
+        triggerPrice: c2.low,
+        targetPrice: Math.max(atrLast, c0.close - (c2.high - c2.low) * 1.1),
+        invalidationPrice: c1.high,
+        commentary: `Sıkışan iç bar sonrası ${formatPrice(c2.low)} ana bar tabanı aşağı kırıldı; kırılım yönü AŞAĞI.`,
+        visualShape: makeBarBox(lastClosedIdx - 2, lastClosedIdx, 'İÇ BAR KIRILIM ↓', '#f43f5e'),
+      });
+    }
+  }
+
+  // Pin Bar Reversal (Hammer / Shooting Star at local 10-bar extreme)
+  const lowerWick0 = Math.min(c0.open, c0.close) - c0.low;
+  const upperWick0 = c0.high - Math.max(c0.open, c0.close);
+  const recentWin10 = candles.slice(Math.max(0, lastClosedIdx - 10), lastClosedIdx + 1);
+  const minLow10 = Math.min(...recentWin10.map((c) => c.low));
+  const maxHigh10 = Math.max(...recentWin10.map((c) => c.high));
+  if (
+    r0 >= atrLast * 0.7 &&
+    lowerWick0 >= Math.max(body0 * 2.1, r0 * 0.54) &&
+    upperWick0 <= r0 * 0.22 &&
+    c0.low <= minLow10 + atrLast * 0.25
+  ) {
+    formations.push({
+      id: 'BULL_PIN_BAR',
+      name: 'Çekiç / Alt Fitil Tepkisi (Pin Bar)',
+      category: 'ÇOKLU MUM',
+      stage: 'TAMAMLANDI',
+      predictedDirection: 'YUKARI',
+      confidence: inShortDowntrend ? 79 : 74,
+      startIdx: lastClosedIdx - 1,
+      endIdx: lastClosedIdx,
+      startTime: c1.time,
+      endTime: c0.time,
+      triggerPrice: c0.high,
+      targetPrice: c0.close + atrLast * 1.5,
+      invalidationPrice: c0.low - atrLast * 0.15,
+      commentary: `Uzun alt fitil (${formatPrice(c0.low)}) satıcı likiditesini süpürüp hızlı alıcı tepkisi üretti; YUKARI tepki olasılığı yüksek.`,
+      visualShape: makeBarBox(lastClosedIdx - 1, lastClosedIdx, 'PİN BAR DİP ↑', '#10b981'),
+    });
+  } else if (
+    r0 >= atrLast * 0.7 &&
+    upperWick0 >= Math.max(body0 * 2.1, r0 * 0.54) &&
+    lowerWick0 <= r0 * 0.22 &&
+    c0.high >= maxHigh10 - atrLast * 0.25
+  ) {
+    formations.push({
+      id: 'BEAR_PIN_BAR',
+      name: 'Kayan Yıldız / Üst Fitil Reddi (Pin Bar)',
+      category: 'ÇOKLU MUM',
+      stage: 'TAMAMLANDI',
+      predictedDirection: 'AŞAĞI',
+      confidence: inShortUptrend ? 79 : 74,
+      startIdx: lastClosedIdx - 1,
+      endIdx: lastClosedIdx,
+      startTime: c1.time,
+      endTime: c0.time,
+      triggerPrice: c0.low,
+      targetPrice: Math.max(atrLast, c0.close - atrLast * 1.5),
+      invalidationPrice: c0.high + atrLast * 0.15,
+      commentary: `Uzun üst fitil (${formatPrice(c0.high)}) alıcı denemesini reddetti; tepe baskısı AŞAĞI yönü destekliyor.`,
+      visualShape: makeBarBox(lastClosedIdx - 1, lastClosedIdx, 'PİN BAR TEPE ↓', '#f43f5e'),
+    });
+  }
+
   // Link tactical 2-5 bar candlestick signals to active 24-64 bar structural context
   const macroRef = formations.find((f) => f.category !== 'ÇOKLU MUM' && f.endIdx - f.startIdx >= 22) ?? null;
   if (macroRef) {
@@ -3218,15 +3584,38 @@ function detectMultiCandleFormations(
     }
   }
 
-  // Strict similarity/quality filter (>= 76% confidence) + overlap deduplication (max 4 clean formations)
+  // Quality filter (>= 72% confidence) + timeframe-efficiency weighting + overlap deduplication (max 4 clean formations)
+  const isScalpTf = timeframe === '1m' || timeframe === '5m';
+  const isIntradayTf = timeframe === '15m' || timeframe === '30m';
+  const getFormationTfWeight = (f: MultiCandleFormation): number => {
+    const bars = f.endIdx - f.startIdx + 1;
+    if (isScalpTf) {
+      if (f.category === 'ÇOKLU MUM' || bars <= 16) return 4;
+      if (f.category === 'YAPI FORMASYONU' && bars <= 34) return 2;
+      return -1;
+    }
+    if (isIntradayTf) {
+      if (bars >= 8 && bars <= 42) return 3;
+      if (f.category === 'ÇOKLU MUM') return 2;
+      return 1;
+    }
+    // 1h / 4h / 1d / 1w favor structural swings, wedges, channels, cup/H&S, flags
+    if (f.category === 'YAPI FORMASYONU' || f.category === 'BİRİKİM / KAVİS') {
+      return bars >= 14 ? 5 : 3;
+    }
+    return bars >= 3 ? 1 : 0;
+  };
+
   const sorted = formations
-    .filter((f) => f.confidence >= 76 && f.endIdx - f.startIdx <= 64)
+    .filter((f) => f.confidence >= 72 && f.endIdx - f.startIdx <= 72)
     .sort((a, b) => {
       const aDone = a.stage === 'TAMAMLANDI' ? 4 : 0;
       const bDone = b.stage === 'TAMAMLANDI' ? 4 : 0;
       const aCompact = a.endIdx - a.startIdx >= 12 && a.endIdx - a.startIdx <= 54 ? 2 : 0;
       const bCompact = b.endIdx - b.startIdx >= 12 && b.endIdx - b.startIdx <= 54 ? 2 : 0;
-      return bDone + bCompact + b.confidence - (aDone + aCompact + a.confidence);
+      const aTf = getFormationTfWeight(a);
+      const bTf = getFormationTfWeight(b);
+      return bDone + bCompact + bTf + b.confidence - (aDone + aCompact + aTf + a.confidence);
     });
 
   const deduped: MultiCandleFormation[] = [];
@@ -3291,7 +3680,10 @@ export function computeAutoChartGeometry(
     lows,
     trendlines,
     macroSwings.highs,
-    macroSwings.lows
+    macroSwings.lows,
+    wickPivots.highs,
+    wickPivots.lows,
+    timeframe
   );
   const fib = buildAutoFibonacci(
     candles,
@@ -3665,4 +4057,43 @@ export function computeAutoChartGeometry(
     neutralCount,
     subPanelConfluence: subPanelConfluence ?? undefined,
   };
+}
+
+/**
+ * Lightweight, strictly causal formation detector for closed-candle slices.
+ * Caller passes candles ending at the evaluated closed bar (no future candles).
+ */
+export function evaluateClosedBarFormationsSnapshot(
+  candles: Candle[],
+  timeframe: Timeframe,
+  precomputedAtr?: Float64Array,
+  lookbackBars = 180
+): MultiCandleFormation[] {
+  const n = candles.length;
+  if (n < 35) return [];
+  const win = Math.min(lookbackBars, n);
+  const startIdx = Math.max(0, n - win);
+  let atr = precomputedAtr;
+  if (!atr || atr.length !== n) {
+    const arr = candlesToArrays(candles);
+    atr = calcATR(arr.high, arr.low, arr.close, 14);
+  }
+  const tfSeconds = getTfSeconds(timeframe, candles);
+  const { highs, lows } = findConfirmedSwings(candles, atr, startIdx, 4);
+  const macroSwings = findConfirmedSwings(candles, atr, startIdx, 7);
+  const wickPivots = findPreciseWickPivots(candles, atr, startIdx);
+  const trendlines = fitBestTrendlines(candles, atr, wickPivots.highs, wickPivots.lows, tfSeconds);
+
+  return detectMultiCandleFormations(
+    candles,
+    atr,
+    highs,
+    lows,
+    trendlines,
+    macroSwings.highs,
+    macroSwings.lows,
+    wickPivots.highs,
+    wickPivots.lows,
+    timeframe
+  );
 }

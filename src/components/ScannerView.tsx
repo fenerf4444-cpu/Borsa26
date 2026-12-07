@@ -128,28 +128,50 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   };
 
   const { top5Buy, top5Sell } = useMemo(() => {
+    const scoreCandidate = (r: ScannerCoinRow, dir: 'AL' | 'SAT') => {
+      const dirScore = dir === 'AL' ? r.primaryScore : 100 - r.primaryScore;
+      const formBonus = r.formationLabel && r.formationLabel !== '—' ? 7 : 0;
+      const fibBonus = r.fibStatus === 'TEYİT' ? 8 : 0;
+      const temporalBonus = (r.temporalSupportPct ?? 0) * 0.12;
+      const stabilityBonus = r.stabilityTag === 'STABİL' || r.stabilityTag === 'KİLİTLİ' ? 6 : 0;
+      return (
+        (r.isConfirmed ? 28 : 10) +
+        (r.isHtfAligned ? 16 : 0) +
+        r.tfAlignmentScore * 0.25 +
+        dirScore * 0.8 +
+        r.confidence * 0.45 +
+        Math.min(Math.max(r.riskReward || 0, 0), 4) * 5 +
+        formBonus +
+        fibBonus +
+        temporalBonus +
+        stabilityBonus
+      );
+    };
+
     const buys = [...rows]
-      .filter((r) => r.regime !== 'CHOP' && (r.isConfirmed || (r.primaryScore >= 60 && r.confidence >= 66)))
-      .sort(
-        (a, b) =>
-          (b.isConfirmed ? 35 : 0) +
-          (b.isHtfAligned ? 15 : 0) +
-          b.primaryScore +
-          b.confidence * 0.5 -
-          ((a.isConfirmed ? 35 : 0) + (a.isHtfAligned ? 15 : 0) + a.primaryScore + a.confidence * 0.5)
+      .filter(
+        (r) =>
+          r.signalClass.includes('AL') &&
+          r.regime !== 'CHOP' &&
+          r.riskReward >= 1.4 &&
+          r.fibStatus !== 'ÇELİŞKİ' &&
+          r.tfAlignmentScore >= 55 &&
+          (r.isConfirmed || (r.primaryScore >= 62 && r.confidence >= 68))
       )
+      .sort((a, b) => scoreCandidate(b, 'AL') - scoreCandidate(a, 'AL') || a.symbol.localeCompare(b.symbol))
       .slice(0, 5);
 
     const sells = [...rows]
-      .filter((r) => r.regime !== 'CHOP' && (r.isConfirmed || (r.primaryScore <= 40 && r.confidence >= 66)))
-      .sort(
-        (a, b) =>
-          (b.isConfirmed ? 35 : 0) +
-          (b.isHtfAligned ? 15 : 0) +
-          (100 - b.primaryScore) +
-          b.confidence * 0.5 -
-          ((a.isConfirmed ? 35 : 0) + (a.isHtfAligned ? 15 : 0) + (100 - a.primaryScore) + a.confidence * 0.5)
+      .filter(
+        (r) =>
+          r.signalClass.includes('SAT') &&
+          r.regime !== 'CHOP' &&
+          r.riskReward >= 1.4 &&
+          r.fibStatus !== 'ÇELİŞKİ' &&
+          r.tfAlignmentScore >= 55 &&
+          (r.isConfirmed || (r.primaryScore <= 38 && r.confidence >= 68))
       )
+      .sort((a, b) => scoreCandidate(b, 'SAT') - scoreCandidate(a, 'SAT') || a.symbol.localeCompare(b.symbol))
       .slice(0, 5);
 
     return { top5Buy: buys, top5Sell: sells };
@@ -279,11 +301,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const va = getSortValue(a, sortKey);
       const vb = getSortValue(b, sortKey);
       if (typeof va === 'string' && typeof vb === 'string') {
-        return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+        const cmp = sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+        return cmp !== 0 ? cmp : a.symbol.localeCompare(b.symbol);
       }
       const na = Number(va);
       const nb = Number(vb);
-      return sortAsc ? na - nb : nb - na;
+      const diff = sortAsc ? na - nb : nb - na;
+      return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol);
     });
     return list;
   }, [rows, filters, watchlist, sortKey, sortAsc]);
@@ -607,9 +631,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               >
                                 · {hz.short}
                               </span>
+                              {r.stabilityTag && (
+                                <span className="text-[10px] font-mono text-slate-400">
+                                  · {r.stabilityTag}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] font-mono text-slate-500 truncate">
                               {hz.full} · R:R {r.riskReward} · {r.estimatedDuration}
+                              {r.fibStatus && r.fibStatus !== 'NÖTR' ? ` · Fib ${r.fibStatus}` : ''}
+                              {r.formationLabel && r.formationLabel !== '—' ? ` · ${r.formationLabel}` : ''}
                             </div>
                           </div>
                         </div>
@@ -669,9 +700,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               >
                                 · {hz.short}
                               </span>
+                              {r.stabilityTag && (
+                                <span className="text-[10px] font-mono text-slate-400">
+                                  · {r.stabilityTag}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] font-mono text-slate-500 truncate">
                               {hz.full} · R:R {r.riskReward} · {r.estimatedDuration}
+                              {r.fibStatus && r.fibStatus !== 'NÖTR' ? ` · Fib ${r.fibStatus}` : ''}
+                              {r.formationLabel && r.formationLabel !== '—' ? ` · ${r.formationLabel}` : ''}
                             </div>
                           </div>
                         </div>

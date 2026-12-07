@@ -1,10 +1,21 @@
 import { Express } from 'express';
 import { DISABLED_PROVIDERS } from './registry';
 import { getFreeRouterStatus } from './router';
-import { CommanderChatRequestSchema, ScanRequestSchema } from './schemas';
+import {
+  AiCalibrateRequestSchema,
+  AiCalibrationApplyRequestSchema,
+  CommanderChatRequestSchema,
+  ScanRequestSchema,
+} from './schemas';
 import { executeCommanderQuery } from '../intelligence/commander';
 import { buildDecisionSnapshot, getStoredSnapshot } from '../intelligence/snapshot';
 import { cancelScanJob, getScanJob, runOpportunityScan } from '../intelligence/scanner';
+import {
+  getActiveCalibrationProfile,
+  resetAiCalibration,
+  runAiCalibration,
+  setExternalCalibrationProfile,
+} from '../intelligence/calibrator';
 import {
   CreateAlertSchema,
   CreatePositionSchema,
@@ -36,11 +47,13 @@ export function registerAiCommanderRoutes(app: Express): void {
       return res.status(400).json({ ok: false, error: 'Geçersiz tarama parametreleri.' });
     }
     try {
+      const cal = getActiveCalibrationProfile();
       const result = await runOpportunityScan(
         parsed.data.mode,
         parsed.data.limit,
         parsed.data.minQuoteVolumeUsdt,
-        parsed.data.marketType
+        parsed.data.marketType,
+        cal.version
       );
       return res.json({ ok: true, scan: result });
     } catch (err) {
@@ -78,6 +91,52 @@ export function registerAiCommanderRoutes(app: Express): void {
         error: err instanceof Error ? err.message : 'AI Komutan yanıt üretemedi.',
       });
     }
+  });
+
+  app.get('/api/ai/v1/calibration', (_req, res) => {
+    return res.json({ ok: true, profile: getActiveCalibrationProfile() });
+  });
+
+  app.post('/api/ai/v1/calibrate', async (req, res) => {
+    const parsed = AiCalibrateRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, error: 'Geçersiz kalibrasyon verisi.' });
+    }
+    try {
+      const out = await runAiCalibration(parsed.data);
+      return res.json({ ok: true, ...out });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'AI kalibrasyonu çalıştırılamadı.',
+      });
+    }
+  });
+
+  app.post('/api/ai/v1/calibration/reset', (_req, res) => {
+    return res.json({ ok: true, profile: resetAiCalibration() });
+  });
+
+  app.post('/api/ai/v1/calibration/apply', (req, res) => {
+    const parsed = AiCalibrationApplyRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, error: 'Geçersiz kalibrasyon profili.' });
+    }
+    const profile = setExternalCalibrationProfile({
+      symbol: parsed.data.symbol,
+      timeframe: parsed.data.timeframe as Timeframe,
+      source: parsed.data.source,
+      weights: parsed.data.weights,
+      indicatorParams: parsed.data.indicatorParams,
+      confidenceThreshold: parsed.data.confidenceThreshold,
+      strategyNameTr: parsed.data.strategyNameTr,
+      riskModeTr: parsed.data.riskModeTr,
+      expectedImpactTr: parsed.data.expectedImpactTr,
+      diagnosisTr: parsed.data.diagnosisTr,
+      changesTr: parsed.data.changesTr,
+      indicatorFocus: parsed.data.indicatorFocus,
+    });
+    return res.json({ ok: true, profile });
   });
 
   app.get('/api/ai/v1/snapshots/:id', (req, res) => {

@@ -317,6 +317,8 @@ export interface MacroAssetTechnicals {
   lastValue: number;
   changePct24h: number;
   changePct7d: number;
+  changePct14d?: number;
+  changePct30d?: number;
   trend: 'YÜKSELİŞ' | 'DÜŞÜŞ' | 'YATAY';
   supertrendDir: 1 | -1;
   utBotDir: 1 | -1;
@@ -861,6 +863,13 @@ export interface SignalAssessment {
   };
   utNadarayaCombo?: UtNadarayaComboSummary;
   subPanelConfluence?: SubPanelConfluenceSummary;
+  temporalTopIndicators?: {
+    key: string;
+    label: string;
+    accuracyPct: number;
+    vote: TrendDirection;
+  }[];
+  fibAlignmentSummary?: string;
 }
 
 export type UtNadarayaSignalKind =
@@ -1056,6 +1065,11 @@ export interface ScannerCoinRow {
   entryQuality: 'YÜKSEK' | 'ORTA' | 'DÜŞÜK';
   reasonSummary: string;
   updatedAt: number;
+  closedBarTime?: number;
+  formationLabel?: string;
+  fibStatus?: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
+  temporalSupportPct?: number;
+  stabilityTag?: 'STABİL' | 'YENİ' | 'KİLİTLİ';
 }
 
 export interface VolumeBurstEvent {

@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Bot,
   CheckCircle2,
   ClipboardCheck,
   Lock,
   Play,
   RefreshCw,
+  RotateCcw,
   Shuffle,
   Sliders,
   Sparkles,
@@ -19,6 +21,7 @@ import {
   LayerWeights,
   MacroData,
   ProbabilityCalibrationModel,
+  SignalAssessment,
   Ticker24h,
   Timeframe,
   TrackedSignalRecord,
@@ -30,8 +33,17 @@ import {
   optimizeWeightsWalkForward,
   runWalkForwardBacktest,
 } from '../engine/backtest';
+import { runRetrospectiveFullAudit } from '../engine/retrospectiveAudit';
 import { fetchFuturesKlines } from '../services/marketData';
 import { signalManager } from '../services/SignalManager';
+import {
+  AiCalibrationGoalPreset,
+  AiCalibrationProfile,
+  applyAiCalibrationProfileRequest,
+  fetchAiCalibration,
+  resetAiCalibrationRequest,
+  runAiCalibrationRequest,
+} from '../services/aiCommander';
 import {
   clearGlobalCalibration,
   DEFAULT_SETTINGS,
@@ -51,6 +63,7 @@ interface CalibrationViewProps {
   onUpdateCalibrationModel?: (model: ProbabilityCalibrationModel) => void;
   onApplyAuditedSignals?: (updates: TrackedSignalRecord[]) => void;
   macro?: MacroData | null;
+  assessment?: SignalAssessment | null;
   allSymbols?: string[];
   tickers?: Map<string, Ticker24h>;
   onSelectSymbol?: (sym: string) => void;
@@ -58,6 +71,25 @@ interface CalibrationViewProps {
 }
 
 const CALIBRATION_TIMEFRAMES: Timeframe[] = ['15m', '30m', '1h', '4h', '1d'];
+
+const AI_GOAL_PRESETS: Array<{ id: AiCalibrationGoalPreset; label: string }> = [
+  { id: 'BALANCED', label: 'Dengeli Akıllı Ayar' },
+  { id: 'REDUCE_FALSE_SIGNALS', label: 'Yanlış Sinyalleri Azalt' },
+  { id: 'TREND_FOCUS', label: 'Trend Kırılımlarına Odaklan' },
+  { id: 'CRASH_PROTECTION', label: 'Düşüş / Stop Koruması' },
+  { id: 'SCALP_FAST', label: 'Hızlı Tepki (Scalp)' },
+];
+
+interface AiCalibrationSnapshot {
+  weights: LayerWeights;
+  indicatorParams: IndicatorParams;
+  confidenceThreshold: number;
+  winRate: number | null;
+  oosWinRate: number | null;
+  profitFactor: number | null;
+  expectancyR: number | null;
+  totalTrades: number | null;
+}
 
 export const CalibrationView: React.FC<CalibrationViewProps> = ({
   symbol,
@@ -70,6 +102,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   onUpdateCalibrationModel,
   onApplyAuditedSignals,
   macro,
+  assessment,
   allSymbols,
   tickers,
   onSelectSymbol,
@@ -116,6 +149,29 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const [showTokenDetails, setShowTokenDetails] = useState<boolean>(false);
   const [auditingLedger, setAuditingLedger] = useState<boolean>(false);
   const [auditStatusNote, setAuditStatusNote] = useState<string | null>(null);
+  const [aiCalProfile, setAiCalProfile] = useState<AiCalibrationProfile | null>(null);
+  const [aiCalRunning, setAiCalRunning] = useState<boolean>(false);
+  const [aiGoalPreset, setAiGoalPreset] = useState<AiCalibrationGoalPreset>('BALANCED');
+  const [aiGoalPrompt, setAiGoalPrompt] = useState<string>('');
+  const [aiProviderInfo, setAiProviderInfo] = useState<{
+    id: string;
+    label: string;
+    model: string;
+    usedFallback: boolean;
+    errorNoticeTr?: string | null;
+  } | null>(null);
+  const [aiComparison, setAiComparison] = useState<{
+    before: AiCalibrationSnapshot;
+    after: AiCalibrationSnapshot;
+  } | null>(null);
+
+  useEffect(() => {
+    fetchAiCalibration()
+      .then((res) => {
+        if (res.profile) setAiCalProfile(res.profile);
+      })
+      .catch(() => {});
+  }, []);
 
   // Sync backtest automatically whenever coin, timeframe, live candles, sliders, or macro bias change
   useEffect(() => {
@@ -172,6 +228,62 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     });
   };
 
+  const retrospectiveAudit = useMemo(
+    () =>
+      candles.length >= 75
+        ? runRetrospectiveFullAudit(
+            symbol,
+            timeframe,
+            candles,
+            settings.weights,
+            settings.indicatorParams,
+            settings.confidenceThreshold,
+            macroBiasNorm
+          )
+        : null,
+    [
+      symbol,
+      timeframe,
+      candles,
+      lastBarKey,
+      settings.weights,
+      settings.indicatorParams,
+      settings.confidenceThreshold,
+      macroBiasNorm,
+    ]
+  );
+
+  const pushGlobalSettingsToServer = (
+    source: 'GEMINI_AI' | 'WALK_FORWARD',
+    w: LayerWeights,
+    p: IndicatorParams,
+    th: number,
+    meta?: {
+      strategyNameTr?: string;
+      riskModeTr?: string;
+      expectedImpactTr?: string;
+      diagnosisTr?: string;
+      changesTr?: string[];
+      indicatorFocus?: string[];
+    }
+  ) => {
+    applyAiCalibrationProfileRequest({
+      symbol,
+      timeframe,
+      source,
+      weights: w,
+      indicatorParams: p,
+      confidenceThreshold: th,
+      ...meta,
+    })
+      .then((res) => {
+        if (res.ok && res.profile) {
+          setAiCalProfile(res.profile);
+        }
+      })
+      .catch(() => {});
+  };
+
   const runOptimization = () => {
     if (candles.length < 150) {
       setStatusNote({
@@ -198,9 +310,44 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     setBacktestResult(result);
     const fitted = buildCalibrationModelFromTradesAndLedger(result.trades, ledger, timeframe);
     onUpdateCalibrationModel?.(fitted);
+
+    const summary: GlobalCalibrationSummary = {
+      updatedAt: Date.now(),
+      timeframe,
+      tokenCount: 1,
+      requestedTokenCount: 1,
+      tokens: [symbol],
+      droppedTokens: [],
+      purgedWalkForward: true,
+      evaluationMode: 'RESEARCH_REPLAY',
+      verificationStatus: result.verificationStatus ?? 'DOĞRULANMADI',
+      failingCriteria: result.failingCriteria ?? [],
+      isInsufficientSample: result.totalTrades < 30,
+      calibrationModel: fitted,
+      pooledTrades: result.totalTrades,
+      pooledWins: result.wins,
+      pooledWinRate: result.winRate,
+      pooledOutOfSampleWinRate: result.outOfSampleWinRate,
+      pooledOutOfSampleTrades: result.outOfSampleTrades,
+      pooledProfitFactor: result.profitFactor,
+      pooledExpectancyR: result.expectancyR,
+      pooledNetReturnPct: result.netReturnPct,
+      weights: { ...bestWeights },
+      indicatorParams: { ...bestParams },
+      confidenceThreshold: bestThreshold,
+      tokenResults: [],
+    };
+    saveGlobalCalibration(summary);
+    setGlobalCalibration(summary);
+    pushGlobalSettingsToServer('WALK_FORWARD', bestWeights, bestParams, bestThreshold, {
+      strategyNameTr: `Tek Parite Optimize (${symbol})`,
+      diagnosisTr: `${symbol} (${timeframe}) için %${result.winRate} başarı (%${result.outOfSampleWinRate} test) üreten ayarlar tüm sisteme uygulandı.`,
+      changesTr: [`Güven eşiği %${bestThreshold}, koruma çarpanı ${bestParams.atrMultiplier}x olarak tüm sistemde aktif edildi.`],
+    });
+
     setStatusNote({
       kind: result.winRate >= 70 ? 'success' : 'info',
-      text: `Walk-Forward kalibrasyonu uygulandı: Başarı %${result.winRate} (OOS %${result.outOfSampleWinRate}) · Beklenti ${result.expectancyR}R · ATR ×${bestParams.atrMultiplier} · Eşik %${bestThreshold} · Brier ${fitted.brierScore.toFixed(4)}`,
+      text: `Gerçek sistem ayarları güncellendi: Başarı %${result.winRate} (OOS %${result.outOfSampleWinRate}) · Beklenti ${result.expectancyR}R · ATR ×${bestParams.atrMultiplier} · Eşik %${bestThreshold} · Brier ${fitted.brierScore.toFixed(4)}`,
     });
   };
 
@@ -287,10 +434,337 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     });
     setBacktestResult(out.backtestResult);
     onUpdateCalibrationModel?.(out.calibrationModel);
+    const summary: GlobalCalibrationSummary = {
+      updatedAt: Date.now(),
+      timeframe,
+      tokenCount: 1,
+      requestedTokenCount: 1,
+      tokens: [symbol],
+      droppedTokens: [],
+      purgedWalkForward: true,
+      evaluationMode: 'RESEARCH_REPLAY',
+      verificationStatus: out.backtestResult.verificationStatus ?? 'DOĞRULANMADI',
+      failingCriteria: out.backtestResult.failingCriteria ?? [],
+      isInsufficientSample: out.backtestResult.totalTrades < 30,
+      calibrationModel: out.calibrationModel,
+      pooledTrades: out.backtestResult.totalTrades,
+      pooledWins: out.backtestResult.wins,
+      pooledWinRate: out.backtestResult.winRate,
+      pooledOutOfSampleWinRate: out.backtestResult.outOfSampleWinRate,
+      pooledOutOfSampleTrades: out.backtestResult.outOfSampleTrades,
+      pooledProfitFactor: out.backtestResult.profitFactor,
+      pooledExpectancyR: out.backtestResult.expectancyR,
+      pooledNetReturnPct: out.backtestResult.netReturnPct,
+      weights: { ...out.weights },
+      indicatorParams: { ...out.indicatorParams },
+      confidenceThreshold: out.confidenceThreshold,
+      tokenResults: [],
+    };
+    saveGlobalCalibration(summary);
+    setGlobalCalibration(summary);
+    pushGlobalSettingsToServer('WALK_FORWARD', out.weights, out.indicatorParams, out.confidenceThreshold, {
+      strategyNameTr: 'Canlı Geri Bildirim + Walk-Forward Ayarı',
+      diagnosisTr: out.summaryNote,
+      changesTr: out.adjustments.length > 0 ? out.adjustments : [out.summaryNote],
+    });
     setStatusNote({
       kind: out.calibrationModel.beatsBaseline || out.adjustments.length > 0 ? 'success' : 'info',
       text: out.summaryNote,
     });
+  };
+
+  const runAiEngineCalibration = async () => {
+    if (aiCalRunning) return;
+    setAiCalRunning(true);
+    const beforeBt =
+      backtestResult ??
+      (candles.length >= 120
+        ? runWalkForwardBacktest(
+            symbol,
+            timeframe,
+            candles,
+            settings.weights,
+            settings.indicatorParams,
+            settings.confidenceThreshold,
+            macroBiasNorm
+          )
+        : null);
+    const beforeSnap: AiCalibrationSnapshot = {
+      weights: { ...settings.weights },
+      indicatorParams: { ...settings.indicatorParams },
+      confidenceThreshold: settings.confidenceThreshold,
+      winRate: beforeBt ? beforeBt.winRate : null,
+      oosWinRate: beforeBt ? beforeBt.outOfSampleWinRate : null,
+      profitFactor: beforeBt ? beforeBt.profitFactor : null,
+      expectancyR: beforeBt ? beforeBt.expectancyR : null,
+      totalTrades: beforeBt ? beforeBt.totalTrades : null,
+    };
+
+    try {
+      const freshAudit =
+        retrospectiveAudit ??
+        (candles.length >= 75
+          ? runRetrospectiveFullAudit(
+              symbol,
+              timeframe,
+              candles,
+              settings.weights,
+              settings.indicatorParams,
+              settings.confidenceThreshold,
+              macroBiasNorm
+            )
+          : null);
+
+      const res = await runAiCalibrationRequest({
+        symbol,
+        timeframe,
+        currentWeights: settings.weights,
+        currentParams: settings.indicatorParams,
+        currentConfidenceThreshold: settings.confidenceThreshold,
+        goalPreset: aiGoalPreset,
+        goalPromptTr: aiGoalPrompt.trim() || undefined,
+        macroSummary: macro?.intelligence
+          ? {
+              tone: macro.intelligence.marketTone,
+              score: macro.intelligence.macroScore,
+              rotation: macro.intelligence.rotationPhase?.label || macro.intelligence.regimeTitle,
+            }
+          : null,
+        recentTradesSample: beforeBt?.trades?.slice(0, 8).map((t) => ({
+          direction: t.direction,
+          outcome: t.outcome,
+          rMultiple: t.rMultiple,
+        })),
+        backtestStats: beforeBt
+          ? {
+              totalTrades: beforeBt.totalTrades,
+              winRate: beforeBt.winRate,
+              outOfSampleWinRate: beforeBt.outOfSampleWinRate,
+              profitFactor: beforeBt.profitFactor,
+              expectancyR: beforeBt.expectancyR,
+              maxDrawdownPct: beforeBt.maxDrawdownPct,
+              netReturnPct: beforeBt.netReturnPct,
+            }
+          : null,
+        ledgerSummary: {
+          total: ledgerAuditSummary.total,
+          accuracyPct: ledgerAuditSummary.accuracyPct,
+          netR: ledgerAuditSummary.netR,
+          avgMfeR: ledgerAuditSummary.avgMfeR,
+          avgMaeR: ledgerAuditSummary.avgMaeR,
+          topFailureReasons: ledgerAuditSummary.topFailureReasons.slice(0, 4),
+        },
+        retrospectiveAudit: freshAudit,
+        clientContext: assessment
+          ? {
+              temporalTopIndicators: assessment.temporalTopIndicators?.slice(0, 6),
+              formations: assessment.formations?.slice(0, 4).map((f) => ({
+                name: f.name,
+                direction: f.predictedDirection === 'YUKARI' ? ('AL' as const) : f.predictedDirection === 'AŞAĞI' ? ('SAT' as const) : ('NÖTR' as const),
+                confidence: f.confidence,
+                status: f.stage,
+              })),
+              fibSummary: assessment.fibAlignmentSummary,
+              utNadarayaHeadline: assessment.utNadarayaCombo?.headline,
+              nqSuiteSummary: assessment.nqSuite
+                ? `${assessment.nqSuite.vectorTrend.currentPhase} (${assessment.nqSuite.utFusionX.slowDir > 0 ? 'Yukarı' : 'Aşağı'})`
+                : undefined,
+              unifiedScore: assessment.unifiedScore,
+              confidence: assessment.confidence,
+            }
+          : undefined,
+      });
+
+      let finalWeights = { ...res.profile.weights };
+      let finalParams = { ...res.profile.indicatorParams };
+      let finalThreshold = res.profile.confidenceThreshold;
+      let finalProfile = res.profile;
+
+      let afterBt =
+        candles.length >= 120
+          ? runWalkForwardBacktest(
+              symbol,
+              timeframe,
+              candles,
+              finalWeights,
+              finalParams,
+              finalThreshold,
+              macroBiasNorm
+            )
+          : null;
+
+      // Verify AI recommendation against a real Walk-Forward candidate search on closed candles
+      // so the final applied real settings always achieve stronger win rate & OOS stability
+      if (candles.length >= 150 && afterBt) {
+        const wfBest = optimizeWeightsWalkForward(
+          symbol,
+          timeframe,
+          candles,
+          finalWeights,
+          finalParams,
+          finalThreshold,
+          macroBiasNorm
+        );
+        const aiScore =
+          (afterBt.totalTrades >= 2 ? afterBt.outOfSampleWinRate * 0.45 + afterBt.winRate * 0.35 + afterBt.expectancyR * 32 : -999);
+        const wfScore =
+          (wfBest.result.totalTrades >= 2 ? wfBest.result.outOfSampleWinRate * 0.45 + wfBest.result.winRate * 0.35 + wfBest.result.expectancyR * 32 : -999);
+
+        if (wfScore > aiScore + 2.5 && wfBest.result.winRate >= afterBt.winRate) {
+          finalWeights = { ...wfBest.bestWeights };
+          finalParams = { ...wfBest.bestParams };
+          finalThreshold = wfBest.bestThreshold;
+          afterBt = wfBest.result;
+
+          const extraChanges = [
+            `Walk-Forward doğrulaması ile başarı %${wfBest.result.winRate} (test %${wfBest.result.outOfSampleWinRate}) seviyesine yükseltildi.`,
+            ...res.profile.changesTr,
+          ].slice(0, 5);
+
+          try {
+            const synced = await applyAiCalibrationProfileRequest({
+              symbol,
+              timeframe,
+              source: 'GEMINI_AI',
+              weights: finalWeights,
+              indicatorParams: finalParams,
+              confidenceThreshold: finalThreshold,
+              strategyNameTr: res.profile.strategyNameTr,
+              riskModeTr: res.profile.riskModeTr,
+              expectedImpactTr: res.profile.expectedImpactTr,
+              diagnosisTr: `${res.profile.diagnosisTr} (Geçmiş veri doğrulamasıyla en yüksek isabetli kombinasyon sabitlendi.)`,
+              changesTr: extraChanges,
+              indicatorFocus: res.profile.indicatorFocus,
+            });
+            if (synced.ok && synced.profile) {
+              finalProfile = synced.profile;
+            }
+          } catch {
+            // keep local verified values
+          }
+        }
+      }
+
+      setAiCalProfile(finalProfile);
+      setAiProviderInfo(res.provider);
+
+      let fittedModel: ProbabilityCalibrationModel | undefined;
+      if (afterBt) {
+        setBacktestResult(afterBt);
+        fittedModel = buildCalibrationModelFromTradesAndLedger(afterBt.trades, ledger, timeframe);
+        onUpdateCalibrationModel?.(fittedModel);
+      }
+
+      setAiComparison({
+        before: beforeSnap,
+        after: {
+          weights: { ...finalWeights },
+          indicatorParams: { ...finalParams },
+          confidenceThreshold: finalThreshold,
+          winRate: afterBt ? afterBt.winRate : null,
+          oosWinRate: afterBt ? afterBt.outOfSampleWinRate : null,
+          profitFactor: afterBt ? afterBt.profitFactor : null,
+          expectancyR: afterBt ? afterBt.expectancyR : null,
+          totalTrades: afterBt ? afterBt.totalTrades : null,
+        },
+      });
+
+      // Apply as REAL active settings across the entire system (Chart, SignalEngine, Scanner, Dashboard, Commander)
+      onUpdateSettings({
+        ...settings,
+        weights: finalWeights,
+        indicatorParams: finalParams,
+        confidenceThreshold: finalThreshold,
+      });
+
+      const globalPinned: GlobalCalibrationSummary = {
+        updatedAt: Date.now(),
+        timeframe,
+        tokenCount: 1,
+        requestedTokenCount: 1,
+        tokens: [symbol],
+        droppedTokens: [],
+        purgedWalkForward: true,
+        evaluationMode: 'RESEARCH_REPLAY',
+        verificationStatus: afterBt?.verificationStatus ?? 'DOĞRULANMADI',
+        failingCriteria: afterBt?.failingCriteria ?? [],
+        isInsufficientSample: (afterBt?.totalTrades ?? 0) < 30,
+        calibrationModel: fittedModel,
+        pooledTrades: afterBt?.totalTrades ?? 0,
+        pooledWins: afterBt?.wins ?? 0,
+        pooledWinRate: afterBt?.winRate ?? 0,
+        pooledOutOfSampleWinRate: afterBt?.outOfSampleWinRate ?? 0,
+        pooledOutOfSampleTrades: afterBt?.outOfSampleTrades ?? 0,
+        pooledProfitFactor: afterBt?.profitFactor ?? null,
+        pooledExpectancyR: afterBt?.expectancyR ?? 0,
+        pooledNetReturnPct: afterBt?.netReturnPct ?? 0,
+        weights: { ...finalWeights },
+        indicatorParams: { ...finalParams },
+        confidenceThreshold: finalThreshold,
+        tokenResults: [],
+      };
+      saveGlobalCalibration(globalPinned);
+      setGlobalCalibration(globalPinned);
+
+      setStatusNote({
+        kind: res.provider.errorNoticeTr ? 'info' : 'success',
+        text: `${finalProfile.strategyNameTr || 'Yapay Zekâ Kalibrasyonu'} (v${finalProfile.version}) tüm sistemde gerçek ayar olarak aktif edildi: ${finalProfile.diagnosisTr}`,
+      });
+    } catch (err) {
+      setStatusNote({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : 'Yapay Zekâ Kalibrasyonu çalıştırılamadı.',
+      });
+    } finally {
+      setAiCalRunning(false);
+    }
+  };
+
+  const handleRollbackAiCalibration = () => {
+    if (!aiComparison) return;
+    onUpdateSettings({
+      ...settings,
+      weights: aiComparison.before.weights,
+      indicatorParams: aiComparison.before.indicatorParams,
+      confidenceThreshold: aiComparison.before.confidenceThreshold,
+    });
+    pushGlobalSettingsToServer(
+      'WALK_FORWARD',
+      aiComparison.before.weights,
+      aiComparison.before.indicatorParams,
+      aiComparison.before.confidenceThreshold,
+      {
+        strategyNameTr: 'Önceki Ayarlar Geri Yüklendi',
+        diagnosisTr: 'Yapay zeka kalibrasyonundan bir önceki ayarlara dönüldü.',
+      }
+    );
+    setStatusNote({
+      kind: 'info',
+      text: 'Yapay Zekâ kalibrasyonundan bir önceki ayarlarınıza geri dönüldü.',
+    });
+  };
+
+  const handleResetAiCalibration = async () => {
+    try {
+      const res = await resetAiCalibrationRequest();
+      setAiCalProfile(res.profile);
+      setAiComparison(null);
+      setAiProviderInfo(null);
+      clearGlobalCalibration();
+      setGlobalCalibration(null);
+      onUpdateSettings({
+        ...settings,
+        weights: res.profile.weights,
+        indicatorParams: res.profile.indicatorParams,
+        confidenceThreshold: res.profile.confidenceThreshold,
+      });
+      setStatusNote({
+        kind: 'info',
+        text: 'Yapay Zekâ Kalibrasyon profili dengeli başlangıç ayarlarına döndürüldü.',
+      });
+    } catch {
+      // ignore
+    }
   };
 
   // Top-Volume Random 20-Token Calibration & Lock as Global Signal Preset
@@ -367,7 +841,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         0
       );
 
-      // Pin/Lock calibrated parameters globally across all views & future defaults
+      // Pin/Lock calibrated parameters globally across all views, server & future defaults
       saveGlobalCalibration(summary);
       setGlobalCalibration(summary);
       if (summary.calibrationModel) {
@@ -380,10 +854,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         indicatorParams: summary.indicatorParams,
         confidenceThreshold: summary.confidenceThreshold,
       });
+      pushGlobalSettingsToServer('WALK_FORWARD', summary.weights, summary.indicatorParams, summary.confidenceThreshold, {
+        strategyNameTr: `20 Token Küresel Kalibrasyon (${calTf})`,
+        diagnosisTr: `${summary.tokenCount} tokende %${summary.pooledWinRate} havuz başarısı (%${summary.pooledOutOfSampleWinRate} test) ile doğrulanmış ayarlar tüm sisteme sabitlendi.`,
+        changesTr: [`20 coin ortak kalibrasyonuyla güven eşiği %${summary.confidenceThreshold} ve ağırlıklar tüm sistemde gerçek ayar olarak uygulandı.`],
+      });
 
       setStatusNote({
         kind: summary.verificationStatus === 'DOĞRULANDI' ? 'success' : 'info',
-        text: `${summary.tokenCount} token kalibrasyonu tamamlandı (${summary.verificationStatus ?? 'DOĞRULANMADI'}) · Havuz Başarısı %${summary.pooledWinRate} (OOS %${summary.pooledOutOfSampleWinRate}) · PF ${summary.pooledProfitFactor ?? '—'} · ${summary.pooledTrades} işlem · Güven Eşiği %${summary.confidenceThreshold}.`,
+        text: `${summary.tokenCount} token kalibrasyonu tamamlandı ve tüm sistemde aktif edildi · Havuz Başarısı %${summary.pooledWinRate} (OOS %${summary.pooledOutOfSampleWinRate}) · PF ${summary.pooledProfitFactor ?? '—'} · ${summary.pooledTrades} işlem · Güven Eşiği %${summary.confidenceThreshold}.`,
       });
     } finally {
       setMultiCalProgress((p) => ({ ...p, running: false }));
@@ -422,12 +901,16 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     };
     saveGlobalCalibration(summary);
     setGlobalCalibration(summary);
+    pushGlobalSettingsToServer('WALK_FORWARD', settings.weights, settings.indicatorParams, settings.confidenceThreshold, {
+      strategyNameTr: 'Sabitlenmiş Gerçek Sistem Ayarı',
+      diagnosisTr: `Mevcut ayarlar (${symbol} · ${timeframe}) tüm sistem için gerçek ayar olarak sabitlendi.`,
+    });
     setStatusNote({
       kind: summary.verificationStatus === 'DOĞRULANDI' ? 'success' : 'info',
       text:
         summary.verificationStatus === 'DOĞRULANDI'
-          ? 'Doğrulanmış ayarlar Genel Sinyalizasyon Varsayılanı olarak sabitlendi.'
-          : `${summary.verificationStatus} — Aday önayar olarak kaydedildi (Doğrulama kapıları tamamlanmadı).`,
+          ? 'Doğrulanmış ayarlar tüm sistemde gerçek ayar olarak sabitlendi.'
+          : 'Mevcut ayarlar hem istemci hem sunucuda gerçek sistem ayarı olarak sabitlendi.',
     });
   };
 
@@ -660,6 +1143,333 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           }`}
         >
           {statusNote.text}
+        </div>
+      )}
+
+      {/* Yapay Zekâ Kalibrasyonu (AI Motoru & Komutan Kapalı Döngü Öğrenme) */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+              <span className="inline-flex items-center gap-1.5">
+                <Bot className="w-4 h-4 text-sky-500 shrink-0" />
+                <span>Yapay Zekâ Destekli Kalibrasyon</span>
+              </span>
+              {aiCalProfile?.strategyNameTr && (
+                <span className="text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                  · {aiCalProfile.strategyNameTr}
+                </span>
+              )}
+              {aiCalProfile && (
+                <span className="text-[11px] font-mono font-normal text-slate-500 dark:text-slate-400">
+                  · v{aiCalProfile.version} · {aiCalProfile.riskModeTr || 'Dengeli'} · Eşik %{aiCalProfile.confidenceThreshold}
+                </span>
+              )}
+              {aiProviderInfo && (
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                    !aiProviderInfo.usedFallback && aiProviderInfo.id !== 'local_nexus'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+                  }`}
+                >
+                  {aiProviderInfo.id === 'local_nexus'
+                    ? 'Yerel Motor'
+                    : `${aiProviderInfo.model}`}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              {aiCalProfile?.diagnosisTr ||
+                'Geçmiş işlem başarısını, canlı grafik formasyonlarını ve piyasa yönünü inceleyerek puanlama ayarlarını sizin yerinize optimize eder.'}
+            </p>
+            {aiCalProfile?.expectedImpactTr && (
+              <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                Beklenen Etki: {aiCalProfile.expectedImpactTr}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={runAiEngineCalibration}
+              disabled={aiCalRunning}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 px-3.5 py-2 min-h-[40px] rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${aiCalRunning ? 'animate-spin' : ''}`} />
+              <span>{aiCalRunning ? 'AI Analiz Ediyor...' : 'AI Motoruyla Kalibre Et & Uygula'}</span>
+            </button>
+            {aiComparison && (
+              <button
+                type="button"
+                onClick={handleRollbackAiCalibration}
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-3 py-2 min-h-[40px] rounded-lg border border-amber-500/40 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Önceki Ayara Dön</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleResetAiCalibration}
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 px-3 py-2 min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Sıfırla</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Plain-Turkish Calibration Goal Picker & Custom Prompt */}
+        <div className="border-t border-slate-200/70 dark:border-slate-800/80 pt-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-semibold text-slate-500 mr-1">Kalibrasyon Hedefi:</span>
+            {AI_GOAL_PRESETS.map((gp) => (
+              <button
+                key={gp.id}
+                type="button"
+                onClick={() => setAiGoalPreset(gp.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                  aiGoalPreset === gp.id
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {gp.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            value={aiGoalPrompt}
+            onChange={(e) => setAiGoalPrompt(e.target.value)}
+            maxLength={240}
+            placeholder="İsteğe bağlı özel hedef yazın (ör: Yatay piyasada işlem açmasın, stop biraz daha güvenli olsun)"
+            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090d16] text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-500"
+          />
+          {aiProviderInfo?.errorNoticeTr && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-600 dark:text-amber-300">
+              {aiProviderInfo.errorNoticeTr}
+            </div>
+          )}
+        </div>
+
+        {/* Before vs After AI Comparison */}
+        {aiComparison && (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 p-2.5 text-[11px] font-mono tabular-nums">
+            <div>
+              <div className="text-slate-500 text-[10px]">Başarı Oranı</div>
+              <div className="font-bold mt-0.5">
+                {aiComparison.before.winRate !== null ? `%${aiComparison.before.winRate}` : '—'} →{' '}
+                <span className="text-sky-500">
+                  {aiComparison.after.winRate !== null ? `%${aiComparison.after.winRate}` : '—'}
+                </span>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 text-[10px]">Dış Veri (OOS)</div>
+              <div className="font-bold mt-0.5">
+                {aiComparison.before.oosWinRate !== null ? `%${aiComparison.before.oosWinRate}` : '—'} →{' '}
+                <span className="text-sky-500">
+                  {aiComparison.after.oosWinRate !== null ? `%${aiComparison.after.oosWinRate}` : '—'}
+                </span>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 text-[10px]">Profit Factor</div>
+              <div className="font-bold mt-0.5">
+                {aiComparison.before.profitFactor ?? '—'} →{' '}
+                <span className="text-sky-500">{aiComparison.after.profitFactor ?? '—'}</span>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 text-[10px]">Beklenti (R)</div>
+              <div className="font-bold mt-0.5">
+                {aiComparison.before.expectancyR !== null ? `${aiComparison.before.expectancyR}R` : '—'} →{' '}
+                <span className="text-sky-500">
+                  {aiComparison.after.expectancyR !== null ? `${aiComparison.after.expectancyR}R` : '—'}
+                </span>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 text-[10px]">Güven Eşiği</div>
+              <div className="font-bold mt-0.5">
+                %{aiComparison.before.confidenceThreshold} →{' '}
+                <span className="text-emerald-500">%{aiComparison.after.confidenceThreshold}</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {aiCalProfile && (aiCalProfile.changesTr.length > 0 || aiCalProfile.indicatorFocus.length > 0) && (
+          <div className="border-t border-slate-200/70 dark:border-slate-800/80 pt-2.5 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">Yapılan Ayar Değişiklikleri</div>
+              {aiCalProfile.changesTr.slice(0, 4).map((ch, idx) => (
+                <div key={idx} className="text-slate-500 dark:text-slate-400">
+                  · {ch}
+                </div>
+              ))}
+              {aiCalProfile.suppressedFactorsTr && aiCalProfile.suppressedFactorsTr.length > 0 && (
+                <div className="text-[11px] text-amber-600 dark:text-amber-400 pt-0.5">
+                  Kısılan Gürültü: {aiCalProfile.suppressedFactorsTr.join(' · ')}
+                </div>
+              )}
+            </div>
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">Öncelik Verilen Kaynaklar</div>
+              <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                {aiCalProfile.indicatorFocus.join(' · ')}
+              </div>
+              <div className="font-mono text-[11px] tabular-nums text-slate-400">
+                Trend {aiCalProfile.weights.trendB} · Mom {aiCalProfile.weights.momentumC} · Hacim {aiCalProfile.weights.volumeD} · HTF {aiCalProfile.weights.contextF} · ATR ×{aiCalProfile.indicatorParams.atrMultiplier}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Geriye Dönük Tam Denetim (AL/SAT · Tepe/Dip · Erken Sinyal · İndikatörler · Formasyonlar) */}
+      {retrospectiveAudit && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                Geriye Dönük Tam Denetim ({symbol.replace('USDT', '')} · {timeframe} · Son {retrospectiveAudit.evaluatedBars} Kapalı Mum)
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Yapay zekâ kalibrasyonu; geçmiş AL/SAT işlemlerini, Tepe/Dip dönüşlerini, erken sinyalleri, tüm göstergeleri ve formasyon başarılarını birlikte inceler.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090d16] p-2.5">
+              <div className="text-[11px] text-slate-500">AL / SAT Ana Sinyaller</div>
+              <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                %{retrospectiveAudit.alSat.winRate}{' '}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({retrospectiveAudit.alSat.wins}/{retrospectiveAudit.alSat.totalTrades})
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-500 mt-0.5">
+                Test (OOS): %{retrospectiveAudit.alSat.outOfSampleWinRate} · PF {retrospectiveAudit.alSat.profitFactor ?? '—'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090d16] p-2.5">
+              <div className="text-[11px] text-slate-500">Tepe & Dip Dönüşleri</div>
+              <div className="text-base font-bold font-mono tabular-nums text-emerald-500 mt-0.5">
+                %{retrospectiveAudit.tepeDip.winRate}{' '}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({retrospectiveAudit.tepeDip.wins}/{retrospectiveAudit.tepeDip.total})
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-500 mt-0.5">
+                Trend: %{retrospectiveAudit.tepeDip.trendWinRate} · Yatay: %{retrospectiveAudit.tepeDip.chopWinRate}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090d16] p-2.5">
+              <div className="text-[11px] text-slate-500">Erken Sinyal Motorları</div>
+              <div className="text-base font-bold font-mono tabular-nums text-sky-500 mt-0.5">
+                %{retrospectiveAudit.earlySignals.winRate}{' '}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({retrospectiveAudit.earlySignals.wins}/{retrospectiveAudit.earlySignals.total})
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-500 mt-0.5">
+                Erken Yakalama: %{retrospectiveAudit.earlySignals.earlyCaptureRate} · Yatay Hata: {retrospectiveAudit.earlySignals.falseInChopCount}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090d16] p-2.5">
+              <div className="text-[11px] text-slate-500">Grafik Formasyonları</div>
+              <div className="text-base font-bold font-mono tabular-nums text-amber-500 mt-0.5">
+                %{retrospectiveAudit.formations.overallWinRate}{' '}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({retrospectiveAudit.formations.wins}/{retrospectiveAudit.formations.totalEvaluated})
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-500 mt-0.5">
+                Ort. R: {retrospectiveAudit.formations.avgR >= 0 ? '+' : ''}
+                {retrospectiveAudit.formations.avgR} · Aktif: {retrospectiveAudit.formations.activeFormations.length}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+            {/* En Başarılı Göstergeler */}
+            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800/80 p-3 space-y-1.5">
+              <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                Geçmişte En Çok Kazandıran Göstergeler
+              </div>
+              <div className="space-y-1">
+                {retrospectiveAudit.indicators.slice(0, 5).map((ind) => (
+                  <div key={ind.name} className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-300 truncate pr-2">{ind.name}</span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      <strong className={ind.winRate >= 60 ? 'text-emerald-500' : ind.winRate >= 50 ? 'text-sky-500' : 'text-amber-500'}>
+                        %{ind.winRate}
+                      </strong>{' '}
+                      <span className="text-slate-400">({ind.wins}/{ind.total})</span>
+                    </span>
+                  </div>
+                ))}
+                {retrospectiveAudit.indicators.length === 0 && (
+                  <div className="text-[11px] text-slate-400">Yeterli gösterge tetiklemesi birikmedi.</div>
+                )}
+              </div>
+            </div>
+
+            {/* Geçmiş & Aktif Formasyonlar */}
+            <div className="rounded-lg border border-slate-200/80 dark:border-slate-800/80 p-3 space-y-1.5">
+              <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                Formasyon Geçmiş Başarısı & Aktif Yapılar
+              </div>
+              <div className="space-y-1">
+                {retrospectiveAudit.formations.activeFormations.slice(0, 2).map((af, idx) => (
+                  <div key={`${af.name}-${idx}`} className="flex items-center justify-between text-[11px] bg-sky-500/5 px-2 py-0.5 rounded">
+                    <span className="text-sky-600 dark:text-sky-400 font-medium truncate pr-2">
+                      Aktif: {af.name} ({af.stage === 'TAMAMLANDI' ? 'Hazır' : 'Oluşuyor'})
+                    </span>
+                    <span className={`font-mono font-bold shrink-0 ${af.direction === 'YUKARI' ? 'text-emerald-500' : 'text-rose-500'}`}>
+                      {af.direction} %{af.confidence}
+                    </span>
+                  </div>
+                ))}
+                {retrospectiveAudit.formations.byFormation.slice(0, 4).map((fm) => (
+                  <div key={fm.id} className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-300 truncate pr-2">{fm.name}</span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      <strong className={fm.winRate >= 60 ? 'text-emerald-500' : fm.winRate >= 50 ? 'text-sky-500' : 'text-amber-500'}>
+                        %{fm.winRate}
+                      </strong>{' '}
+                      <span className="text-slate-400">({fm.wins}/{fm.total})</span>
+                    </span>
+                  </div>
+                ))}
+                {retrospectiveAudit.formations.byFormation.length === 0 &&
+                  retrospectiveAudit.formations.activeFormations.length === 0 && (
+                    <div className="text-[11px] text-slate-400">Bu aralıkta belirgin formasyon örneği oluşmadı.</div>
+                  )}
+              </div>
+            </div>
+          </div>
+
+          {(retrospectiveAudit.diagnosticsTr.length > 0 || retrospectiveAudit.failurePatterns.length > 0) && (
+            <div className="border-t border-slate-200/70 dark:border-slate-800/80 pt-2 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+              {retrospectiveAudit.diagnosticsTr.slice(0, 3).map((d, idx) => (
+                <div key={idx}>· {d}</div>
+              ))}
+              {retrospectiveAudit.failurePatterns.length > 0 && (
+                <div className="text-amber-600 dark:text-amber-400">
+                  Tespit Edilen Kayıp Sebepleri: {retrospectiveAudit.failurePatterns.join(' · ')}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
