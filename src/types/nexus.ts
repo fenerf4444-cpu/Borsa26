@@ -1166,6 +1166,19 @@ export interface PriceAlertItem {
   active: boolean;
 }
 
+export type SignalNotificationDirection = 'AL' | 'SAT' | 'TEPE' | 'DİP';
+
+export interface SignalNotificationRuleConfig {
+  enabled: boolean;
+  directions: SignalNotificationDirection[];
+  timeframes: Timeframe[];
+  formations: string[];
+  layers: string[];
+  panels: string[];
+  minConfidence: number;
+  scope: 'ACTIVE' | 'WATCHLIST' | 'ALL';
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light';
   language: 'tr';
@@ -1178,7 +1191,9 @@ export interface AppSettings {
   mobileBottomNav: boolean;
   notificationsEnabled: boolean;
   vibrationEnabled?: boolean;
+  soundAlertsEnabled?: boolean;
   strongSignalAlertsOnly?: boolean;
+  alertRules?: SignalNotificationRuleConfig;
   smartEntryEnabled?: boolean;
   activeSymbol?: string;
   activeTimeframe?: Timeframe;
@@ -1250,6 +1265,7 @@ export interface AutoFibLevel {
   price: number;
   isGolden: boolean;
   isExtension?: boolean;
+  confluentTfs?: Timeframe[];
 }
 
 export interface AutoFibAnalysis {
@@ -1269,6 +1285,8 @@ export interface AutoFibAnalysis {
   distanceAtr: number;
   status: 'TEYİT' | 'ÇELİŞKİ' | 'NÖTR';
   summaryText: string;
+  htfAligned?: boolean;
+  htfReferenceLabel?: string;
 }
 
 export interface AutoTrendlineSegment {
@@ -1296,6 +1314,9 @@ export interface AutoSRZone {
   strengthScore?: number;
   volumeConfirmed?: boolean;
   roleFlipped?: boolean;
+  sharedTimeframes?: Timeframe[];
+  isMtfShared?: boolean;
+  mtfWarningText?: string;
 }
 
 export interface StructureBreakForecast {
@@ -1346,12 +1367,21 @@ export interface SystemEvidenceItem {
   chartLayer?: 'trendlines' | 'fibonacci' | 'supportResistance' | 'supertrend' | 'utBot' | 'markers' | 'patternOverlay';
 }
 
+export interface MtfSharedSrAlert {
+  kind: 'SUPPORT' | 'RESISTANCE';
+  price: number;
+  timeframes: Timeframe[];
+  warningText: string;
+  nearPrice: boolean;
+}
+
 export interface AutoChartGeometry {
   lookbackBars: number;
   geometryPatternLabel: string;
   fib: AutoFibAnalysis | null;
   trendlines: AutoTrendlineSegment[];
   srZones: AutoSRZone[];
+  mtfSharedSrAlerts?: MtfSharedSrAlert[];
   structureForecast?: StructureBreakForecast;
   formations?: MultiCandleFormation[];
   pivotPrice: number | null;

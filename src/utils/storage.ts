@@ -12,6 +12,7 @@ import {
   ProbabilityCalibrationModel,
   ScannerCoinRow,
   SignalLockRecord,
+  SignalNotificationRuleConfig,
   TrackedSignalRecord,
   V4ExecutionReport,
   VolumeBurstEvent,
@@ -52,6 +53,17 @@ export const DEFAULT_WEIGHTS: LayerWeights = {
   onChainI: 8,
 };
 
+export const DEFAULT_ALERT_RULES: SignalNotificationRuleConfig = {
+  enabled: true,
+  directions: ['AL', 'SAT', 'TEPE', 'DİP'],
+  timeframes: ['15m', '1h', '4h'],
+  formations: ['ALL'],
+  layers: ['ALL'],
+  panels: ['ALL'],
+  minConfidence: 70,
+  scope: 'ACTIVE',
+};
+
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   language: 'tr',
@@ -64,7 +76,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mobileBottomNav: true,
   notificationsEnabled: false,
   vibrationEnabled: true,
+  soundAlertsEnabled: true,
   strongSignalAlertsOnly: true,
+  alertRules: { ...DEFAULT_ALERT_RULES },
   smartEntryEnabled: true,
   activeSymbol: 'BTCUSDT',
   activeTimeframe: '1h',
@@ -279,6 +293,28 @@ export function loadSettings(): AppSettings {
     activeTimeframe: saved.activeTimeframe || DEFAULT_SETTINGS.activeTimeframe,
     subPanel1: saved.subPanel1 || DEFAULT_SETTINGS.subPanel1,
     subPanel2: saved.subPanel2 === undefined ? DEFAULT_SETTINGS.subPanel2 : saved.subPanel2,
+    soundAlertsEnabled: saved.soundAlertsEnabled ?? DEFAULT_SETTINGS.soundAlertsEnabled,
+    alertRules: {
+      ...DEFAULT_ALERT_RULES,
+      ...(saved.alertRules || {}),
+      directions:
+        saved.alertRules?.directions && saved.alertRules.directions.length > 0
+          ? saved.alertRules.directions
+          : DEFAULT_ALERT_RULES.directions,
+      timeframes: saved.alertRules?.timeframes ?? DEFAULT_ALERT_RULES.timeframes,
+      formations:
+        saved.alertRules?.formations && saved.alertRules.formations.length > 0
+          ? saved.alertRules.formations
+          : DEFAULT_ALERT_RULES.formations,
+      layers:
+        saved.alertRules?.layers && saved.alertRules.layers.length > 0
+          ? saved.alertRules.layers
+          : DEFAULT_ALERT_RULES.layers,
+      panels:
+        saved.alertRules?.panels && saved.alertRules.panels.length > 0
+          ? saved.alertRules.panels
+          : DEFAULT_ALERT_RULES.panels,
+    },
     riskPerTradePct: mergedRiskPct,
     mobileBottomNav: mergedMobileNav,
     confidenceThreshold: mergedThreshold,

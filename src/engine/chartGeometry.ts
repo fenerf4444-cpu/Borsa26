@@ -5,6 +5,7 @@ import {
   AutoSRZone,
   AutoTrendlineSegment,
   Candle,
+  MtfSharedSrAlert,
   MultiCandleFormation,
   SignalAssessment,
   StructureBreakForecast,
@@ -14,6 +15,20 @@ import {
 } from '../types/nexus';
 import { calcATR, candlesToArrays } from './indicators';
 import { formatPrice } from '../utils/format';
+
+const TF_ORDER: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
+const getTfRank = (tf: Timeframe): number => {
+  const idx = TF_ORDER.indexOf(tf);
+  return idx === -1 ? 4 : idx;
+};
+const sortTimeframes = (tfs: Timeframe[]): Timeframe[] =>
+  Array.from(new Set(tfs)).sort((a, b) => getTfRank(a) - getTfRank(b));
+
+interface MtfFibRef {
+  tf: Timeframe;
+  rank: number;
+  fib: AutoFibAnalysis;
+}
 
 interface SwingPoint {
   index: number;
@@ -106,10 +121,7 @@ function findPreciseWickPivots(
   startIdx: number
 ): { highs: WickPivot[]; lows: WickPivot[] } {
   const n = candles.length;
-  let lastClosedIdx = n - 1;
-  while (lastClosedIdx > startIdx + 4 && !candles[lastClosedIdx].isClosed) {
-    lastClosedIdx--;
-  }
+  const lastClosedIdx = n >= 10 && !candles[n - 1].isClosed ? n - 2 : n - 1;
 
   const highMap = new Map<number, WickPivot>();
   const lowMap = new Map<number, WickPivot>();
@@ -196,13 +208,14 @@ function buildAutoFibonacci(
   highs: SwingPoint[],
   lows: SwingPoint[],
   actionDir: 'AL' | 'SAT' | 'BEKLE',
-  structureBias: 'YUKARI' | 'AŞAĞI' | 'KARARSIZ' = 'KARARSIZ'
+  structureBias: 'YUKARI' | 'AŞAĞI' | 'KARARSIZ' = 'KARARSIZ',
+  timeframe: Timeframe = '1h',
+  mtfFibRefs?: MtfFibRef[]
 ): AutoFibAnalysis | null {
   const n = candles.length;
   if (n - startIdx < 24) return null;
 
-  let lastClosedIdx = n - 1;
-  while (lastClosedIdx > 2 && !candles[lastClosedIdx].isClosed) lastClosedIdx--;
+  const lastClosedIdx = n >= 10 && !candles[n - 1].isClosed ? n - 2 : n - 1;
   const lastClose = candles[lastClosedIdx].close;
   const minSpan = Math.max(atrLast * 2.8, lastClose * 0.0045);
 
@@ -284,6 +297,45 @@ function buildAutoFibonacci(
         const structureAlignBonus =
           structureBias !== 'KARARSIZ' && structureBias === legBias ? 9 : 0;
 
+        // Multi-Timeframe Fibonacci Harmony: bias candidate leg toward parent/higher-TF Fib anchors & levels
+        let mtfHarmonyBonus = 0;
+        if (mtfFibRefs && mtfFibRefs.length > 0) {
+          const curRank = getTfRank(timeframe);
+          const candDir: AutoFibAnalysis['direction'] =
+            ch.index < cl.index ? 'RETRACE_UP' : 'RETRACE_DOWN';
+          const anchorTol = Math.max(atrLast * 1.15, lastClose * 0.0065);
+          const levelTol = Math.max(atrLast * 0.85, lastClose * 0.005);
+          const checkRatios = [0.382, 0.5, 0.618, 0.65, 0.786];
+
+          for (const ref of mtfFibRefs) {
+            const isHigherTf = ref.rank > curRank;
+            const tfWeight = isHigherTf ? 1.0 : 0.45;
+            let refScore = 0;
+
+            if (ref.fib.direction === candDir) {
+              refScore += 10;
+            }
+            if (
+              Math.abs(ch.price - ref.fib.anchorHigh.price) <= anchorTol ||
+              Math.abs(cl.price - ref.fib.anchorLow.price) <= anchorTol
+            ) {
+              refScore += 11;
+            }
+
+            let levelMatches = 0;
+            for (const r of checkRatios) {
+              const candLvPrice =
+                candDir === 'RETRACE_UP' ? cl.price + span * r : ch.price - span * r;
+              const hit = ref.fib.levels.some(
+                (rl) => rl.ratio > 0 && rl.ratio < 1 && Math.abs(rl.price - candLvPrice) <= levelTol
+              );
+              if (hit) levelMatches++;
+            }
+            refScore += Math.min(14, levelMatches * 4.5);
+            mtfHarmonyBonus = Math.max(mtfHarmonyBonus, refScore * tfWeight);
+          }
+        }
+
         const score =
           Math.min(22, spanAtr * 1.65) +
           spanRatio * 26 +
@@ -291,7 +343,8 @@ function buildAutoFibonacci(
           recencyNorm * 18 +
           activeBonus +
           inOteZoneBonus +
-          structureAlignBonus;
+          structureAlignBonus +
+          mtfHarmonyBonus;
 
         if (score > bestScore) {
           bestScore = score;
@@ -427,12 +480,50 @@ function buildAutoFibonacci(
     }
   }
 
+  // Annotate Multi-Timeframe Fibonacci Confluence across sibling/parent timeframes
+  const alignedHtfList: Timeframe[] = [];
+  if (mtfFibRefs && mtfFibRefs.length > 0) {
+    const curRank = getTfRank(timeframe);
+    const lvTol = Math.max(atrLast * 0.72, lastClose * 0.0045);
+
+    const annotateLevel = (lv: AutoFibLevel) => {
+      const hits: Timeframe[] = [];
+      for (const ref of mtfFibRefs) {
+        const refAll = [...ref.fib.levels, ...(ref.fib.extensionLevels || [])];
+        if (refAll.some((rl) => Math.abs(rl.price - lv.price) <= lvTol)) {
+          hits.push(ref.tf);
+        }
+      }
+      if (hits.length > 0) {
+        lv.confluentTfs = sortTimeframes(hits);
+      }
+    };
+
+    levels.forEach(annotateLevel);
+    extensionLevels.forEach(annotateLevel);
+
+    for (const ref of mtfFibRefs) {
+      if (ref.rank <= curRank) continue;
+      const sameDir = ref.fib.direction === direction;
+      const sharedHits = levels.filter((lv) => lv.confluentTfs?.includes(ref.tf)).length;
+      if (sameDir || sharedHits >= 2) {
+        alignedHtfList.push(ref.tf);
+      }
+    }
+  }
+
+  const htfAligned = alignedHtfList.length > 0;
+  const htfReferenceLabel = htfAligned
+    ? `${sortTimeframes(alignedHtfList).join('·')} Fib Uyumlu`
+    : undefined;
+
   const ext1618 = extensionLevels[2];
   const anchorStart = chosenHigh.index < chosenLow.index ? chosenHigh : chosenLow;
   const targetSuffix = ext1618 ? ` · Hedef ${ext1618.label} ${formatPrice(ext1618.price)}` : '';
+  const harmonySuffix = htfReferenceLabel ? ` · ${htfReferenceLabel}` : '';
   const summaryText = nearestLevel
-    ? `${nearestLevel.label} (${formatPrice(nearestLevel.price)}) · Altın Cep ${formatPrice(goldenZoneBottom)}–${formatPrice(goldenZoneTop)}${targetSuffix}`
-    : `Dalga ${formatPrice(chosenLow.price)}–${formatPrice(chosenHigh.price)}${targetSuffix}`;
+    ? `${nearestLevel.label} (${formatPrice(nearestLevel.price)}) · Altın Cep ${formatPrice(goldenZoneBottom)}–${formatPrice(goldenZoneTop)}${targetSuffix}${harmonySuffix}`
+    : `Dalga ${formatPrice(chosenLow.price)}–${formatPrice(chosenHigh.price)}${targetSuffix}${harmonySuffix}`;
 
   return {
     direction,
@@ -451,6 +542,8 @@ function buildAutoFibonacci(
     distanceAtr: Number(distanceAtr.toFixed(2)),
     status,
     summaryText,
+    htfAligned,
+    htfReferenceLabel,
   };
 }
 
@@ -878,10 +971,7 @@ function buildSRZonesAndPivots(
   startIdx: number
 ): { zones: AutoSRZone[]; pivot: number; r1: number; s1: number; atrPct: number } {
   const n = candles.length;
-  let lastClosedIdx = n - 1;
-  while (lastClosedIdx > startIdx + 2 && !candles[lastClosedIdx].isClosed) {
-    lastClosedIdx--;
-  }
+  const lastClosedIdx = n >= 10 && !candles[n - 1].isClosed ? n - 2 : n - 1;
   const lastClose = candles[lastClosedIdx].close;
   const atrPct = lastClose > 0 ? Number(((atrLast / lastClose) * 100).toFixed(1)) : 0;
 
@@ -1086,8 +1176,7 @@ function predictStructureBreak(
   assessment: SignalAssessment | null
 ): StructureBreakForecast {
   const n = candles.length;
-  let lastClosedIdx = n - 1;
-  while (lastClosedIdx > 2 && !candles[lastClosedIdx].isClosed) lastClosedIdx--;
+  const lastClosedIdx = n >= 10 && !candles[n - 1].isClosed ? n - 2 : n - 1;
   const lastClose = candles[lastClosedIdx].close;
 
   const h1 = highs[highs.length - 1] ?? null;
@@ -1226,8 +1315,7 @@ function detectMultiCandleFormations(
   timeframe: Timeframe = '4h'
 ): MultiCandleFormation[] {
   const n = candles.length;
-  let lastClosedIdx = n - 1;
-  while (lastClosedIdx > 10 && !candles[lastClosedIdx].isClosed) lastClosedIdx--;
+  const lastClosedIdx = n >= 10 && !candles[n - 1].isClosed ? n - 2 : n - 1;
   if (lastClosedIdx < 20) return [];
 
   const formations: MultiCandleFormation[] = [];
@@ -3646,7 +3734,8 @@ export function computeAutoChartGeometry(
   candles: Candle[],
   timeframe: Timeframe,
   assessment: SignalAssessment | null,
-  subPanelConfluence?: SubPanelConfluenceSummary | null
+  subPanelConfluence?: SubPanelConfluenceSummary | null,
+  mtfCandles?: Partial<Record<Timeframe, Candle[]>>
 ): AutoChartGeometry | null {
   const n = candles.length;
   if (n < 35) return null;
@@ -3672,6 +3761,90 @@ export function computeAutoChartGeometry(
     startIdx
   );
 
+  // Multi-Timeframe Fib Harmony + Multi-Timeframe Shared S/R Confluence
+  const mtfFibRefs: MtfFibRef[] = [];
+  const otherSrSets: { tf: Timeframe; zones: AutoSRZone[] }[] = [];
+
+  if (mtfCandles) {
+    for (const tfKey of TF_ORDER) {
+      if (tfKey === timeframe) continue;
+      const oCandles = mtfCandles[tfKey];
+      if (!oCandles || oCandles.length < 35) continue;
+
+      const oLookback = Math.min(240, oCandles.length);
+      const oStart = Math.max(0, oCandles.length - oLookback);
+      const oArr = candlesToArrays(oCandles);
+      const oAtr = calcATR(oArr.high, oArr.low, oArr.close, 14);
+      const oAtrLast = Math.max(oAtr[oCandles.length - 1] || 0, oCandles[oCandles.length - 1].close * 0.002);
+      const oSwings = findConfirmedSwings(oCandles, oAtr, oStart, 4);
+
+      const oFib = buildAutoFibonacci(
+        oCandles,
+        oAtrLast,
+        oStart,
+        oSwings.highs,
+        oSwings.lows,
+        'BEKLE',
+        'KARARSIZ',
+        tfKey
+      );
+      if (oFib) {
+        mtfFibRefs.push({ tf: tfKey, rank: getTfRank(tfKey), fib: oFib });
+      }
+
+      const oSr = buildSRZonesAndPivots(oCandles, oAtrLast, oSwings.highs, oSwings.lows, oStart);
+      if (oSr.zones.length > 0) {
+        otherSrSets.push({ tf: tfKey, zones: oSr.zones });
+      }
+    }
+  }
+
+  const mtfSharedSrAlerts: MtfSharedSrAlert[] = [];
+  if (otherSrSets.length > 0) {
+    const curClose = candles[n - 1].close;
+    for (const z of srZones) {
+      if (z.kind === 'PIVOT') continue;
+      const matchTol = Math.max(atrLast * 0.72, z.mid * 0.0045);
+      const matchedTfs: Timeframe[] = [];
+
+      for (const other of otherSrSets) {
+        const hit = other.zones.some((oz) => {
+          if (oz.kind === 'PIVOT') return false;
+          const sameOrFlip = oz.kind === z.kind || Math.abs(oz.mid - z.mid) <= matchTol * 0.65;
+          if (!sameOrFlip) return false;
+          const midClose = Math.abs(oz.mid - z.mid) <= matchTol;
+          const bandOverlap = oz.low <= z.high + atrLast * 0.15 && oz.high >= z.low - atrLast * 0.15;
+          return midClose || bandOverlap;
+        });
+        if (hit) matchedTfs.push(other.tf);
+      }
+
+      if (matchedTfs.length >= 1) {
+        const allTfs = sortTimeframes([timeframe, ...matchedTfs]);
+        const kindLabel = z.kind === 'SUPPORT' ? 'DESTEK' : 'DİRENÇ';
+        z.sharedTimeframes = allTfs;
+        z.isMtfShared = true;
+        z.mtfWarningText = `⚠ ${allTfs.join('·')} ZAMANSALLIKTA AYNI FİYATTA ${kindLabel}`;
+        z.strengthScore = Number(((z.strengthScore ?? 0) + matchedTfs.length * 4.5).toFixed(2));
+        z.label = `[${allTfs.join('·')} AYNI FİYATTA] ${z.label}`;
+
+        mtfSharedSrAlerts.push({
+          kind: z.kind,
+          price: z.mid,
+          timeframes: allTfs,
+          warningText: z.mtfWarningText,
+          nearPrice: Math.abs(curClose - z.mid) <= Math.max(atrLast * 2.2, curClose * 0.015),
+        });
+      }
+    }
+
+    mtfSharedSrAlerts.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'SUPPORT' ? -1 : 1;
+      if (a.nearPrice !== b.nearPrice) return a.nearPrice ? -1 : 1;
+      return b.timeframes.length - a.timeframes.length;
+    });
+  }
+
   const structureForecast = predictStructureBreak(candles, atrLast, highs, lows, trendlines, assessment);
   const formations = detectMultiCandleFormations(
     candles,
@@ -3692,7 +3865,9 @@ export function computeAutoChartGeometry(
     highs,
     lows,
     actionDir,
-    structureForecast.predictedDirection
+    structureForecast.predictedDirection,
+    timeframe,
+    mtfFibRefs
   );
 
   // Classify geometric structure
@@ -3723,10 +3898,15 @@ export function computeAutoChartGeometry(
       ? 'AL'
       : 'SAT';
 
-  const supZone = srZones.find((z) => z.kind === 'SUPPORT');
-  const resZone = srZones.find((z) => z.kind === 'RESISTANCE');
-  const nearSupport = supZone ? Math.abs(lastClose - supZone.mid) <= atrLast * 1.4 : false;
-  const nearResistance = resZone ? Math.abs(lastClose - resZone.mid) <= atrLast * 1.4 : false;
+  const maxSrNearDist = Math.min(atrLast * 1.4, lastClose * 0.035);
+  const supZone = srZones.find((z) => z.kind === 'SUPPORT' && z.mid <= lastClose + atrLast * 0.35);
+  const resZone = srZones.find((z) => z.kind === 'RESISTANCE' && z.mid >= lastClose - atrLast * 0.35);
+  const supDist = supZone ? Math.abs(lastClose - supZone.mid) : Infinity;
+  const resDist = resZone ? Math.abs(lastClose - resZone.mid) : Infinity;
+  const rawNearSupport = supDist <= maxSrNearDist;
+  const rawNearResistance = resDist <= maxSrNearDist;
+  const nearSupport = rawNearSupport && (!rawNearResistance || supDist <= resDist);
+  const nearResistance = rawNearResistance && (!rawNearSupport || resDist < supDist);
 
   const trendGeoStatus: SystemEvidenceItem['status'] =
     (resLine?.broken && resLine.breakDirection === 'UP' && bias === 'AL') ||
@@ -4045,6 +4225,7 @@ export function computeAutoChartGeometry(
     fib,
     trendlines,
     srZones,
+    mtfSharedSrAlerts: mtfSharedSrAlerts.length > 0 ? mtfSharedSrAlerts : undefined,
     structureForecast,
     formations,
     pivotPrice: pivot,

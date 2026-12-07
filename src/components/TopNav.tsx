@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import {
   Activity,
+  Bell,
+  BellRing,
   Bot,
   CandlestickChart,
   Cloud,
@@ -28,6 +30,8 @@ interface TopNavProps {
   cloudUserEmail?: string | null;
   cloudSyncing?: boolean;
   onCloudAuthClick?: () => void;
+  notificationsActive?: boolean;
+  onNotificationClick?: () => void;
 }
 
 const TABS: {
@@ -60,6 +64,8 @@ export const TopNav: React.FC<TopNavProps> = ({
   cloudUserEmail,
   cloudSyncing,
   onCloudAuthClick,
+  notificationsActive,
+  onNotificationClick,
 }) => {
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -150,6 +156,27 @@ export const TopNav: React.FC<TopNavProps> = ({
               />
               <span className="hidden sm:inline">{wsConnected ? 'CANLI' : 'GECİKMELİ'}</span>
             </span>
+
+            {onNotificationClick && (
+              <button
+                type="button"
+                onClick={onNotificationClick}
+                aria-label="Bildirim sekmesini aç"
+                title="Özel Sinyal, Formasyon, Katman & Sesli Bildirim Merkezi"
+                className={`inline-flex items-center gap-1 px-2 py-1.5 min-h-[34px] text-[11px] font-semibold border rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  notificationsActive
+                    ? 'border-sky-500/45 bg-sky-500/12 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {notificationsActive ? (
+                  <BellRing className="w-3.5 h-3.5" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden lg:inline">Bildirim</span>
+              </button>
+            )}
 
             {onCloudAuthClick && (
               <button

@@ -21,6 +21,7 @@ import {
   MacroData,
   OnChainWhaleData,
   SignalAssessment,
+  SignalNotificationRuleConfig,
   TrackedSignalRecord,
   TrendDirection,
 } from '../types/nexus';
@@ -38,11 +39,22 @@ interface SignalPanelProps {
   onToggleTradePlanLines: () => void;
   notificationsEnabled?: boolean;
   vibrationEnabled?: boolean;
+  soundAlertsEnabled?: boolean;
   strongSignalAlertsOnly?: boolean;
+  alertRules?: SignalNotificationRuleConfig;
   smartEntryEnabled?: boolean;
   onToggleSmartEntry?: () => void;
   onUpdateNotificationPrefs?: (
-    patch: Partial<Pick<AppSettings, 'notificationsEnabled' | 'vibrationEnabled' | 'strongSignalAlertsOnly'>>
+    patch: Partial<
+      Pick<
+        AppSettings,
+        | 'notificationsEnabled'
+        | 'vibrationEnabled'
+        | 'soundAlertsEnabled'
+        | 'strongSignalAlertsOnly'
+        | 'alertRules'
+      >
+    >
   ) => void;
 }
 
@@ -62,7 +74,9 @@ export const SignalPanel: React.FC<SignalPanelProps> = ({
   onToggleTradePlanLines,
   notificationsEnabled = false,
   vibrationEnabled = true,
+  soundAlertsEnabled = true,
   strongSignalAlertsOnly = true,
+  alertRules,
   smartEntryEnabled = true,
   onToggleSmartEntry,
   onUpdateNotificationPrefs,
@@ -587,7 +601,9 @@ export const SignalPanel: React.FC<SignalPanelProps> = ({
           onClose={() => setNotifModalOpen(false)}
           notificationsEnabled={notificationsEnabled}
           vibrationEnabled={vibrationEnabled}
+          soundAlertsEnabled={soundAlertsEnabled}
           strongSignalAlertsOnly={strongSignalAlertsOnly}
+          alertRules={alertRules}
           onUpdatePrefs={(patch) => onUpdateNotificationPrefs?.(patch)}
           symbol={assessment.symbol}
           timeframe={assessment.timeframe}

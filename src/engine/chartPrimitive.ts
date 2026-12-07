@@ -162,14 +162,34 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
             const topY = yHigh !== null && yLow !== null ? Math.min(yHigh, yLow) : yMid - 7;
             const botY = yHigh !== null && yLow !== null ? Math.max(yHigh, yLow) : yMid + 7;
             if (botY < 0 || topY > plotH) continue;
+            const bandH = Math.max(z.isMtfShared ? 8 : 4, botY - topY);
 
-            ctx.fillStyle =
-              z.kind === 'RESISTANCE'
-                ? `rgba(244, 63, 94, ${0.09 * boost})`
-                : z.kind === 'PIVOT'
-                ? `rgba(245, 158, 11, ${0.06 * boost})`
-                : `rgba(16, 185, 129, ${0.09 * boost})`;
-            ctx.fillRect(bandStartX, topY, plotW - bandStartX, Math.max(4, botY - topY));
+            if (z.isMtfShared) {
+              ctx.fillStyle =
+                z.kind === 'RESISTANCE'
+                  ? isDark
+                    ? `rgba(159, 18, 57, ${Math.min(0.45, 0.30 * boost)})`
+                    : `rgba(190, 18, 60, ${Math.min(0.36, 0.24 * boost)})`
+                  : isDark
+                  ? `rgba(6, 95, 70, ${Math.min(0.52, 0.38 * boost)})`
+                  : `rgba(4, 120, 87, ${Math.min(0.42, 0.30 * boost)})`;
+              ctx.fillRect(bandStartX, topY, plotW - bandStartX, bandH);
+              // Subtle darker edge borders for shared multi-TF zones
+              ctx.strokeStyle =
+                z.kind === 'RESISTANCE'
+                  ? 'rgba(225, 29, 72, 0.50)'
+                  : 'rgba(5, 150, 105, 0.62)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(bandStartX, topY, plotW - bandStartX, bandH);
+            } else {
+              ctx.fillStyle =
+                z.kind === 'RESISTANCE'
+                  ? `rgba(244, 63, 94, ${0.09 * boost})`
+                  : z.kind === 'PIVOT'
+                  ? `rgba(245, 158, 11, ${0.06 * boost})`
+                  : `rgba(16, 185, 129, ${0.09 * boost})`;
+              ctx.fillRect(bandStartX, topY, plotW - bandStartX, bandH);
+            }
           }
         }
 
@@ -390,38 +410,70 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           const yMid = priceToY(z.mid);
           if (yMid === null || yMid < 2 || yMid > plotH - 2) continue;
 
+          const isShared = Boolean(z.isMtfShared);
           const strokeColor =
             z.kind === 'RESISTANCE'
-              ? isDark
+              ? isShared
+                ? isDark
+                  ? 'rgba(251, 113, 133, 0.96)'
+                  : 'rgba(190, 18, 60, 0.95)'
+                : isDark
                 ? 'rgba(251, 113, 133, 0.72)'
                 : 'rgba(225, 29, 72, 0.72)'
               : z.kind === 'PIVOT'
               ? isDark
                 ? 'rgba(251, 191, 36, 0.65)'
                 : 'rgba(217, 119, 6, 0.68)'
+              : isShared
+              ? isDark
+                ? 'rgba(52, 211, 153, 0.98)'
+                : 'rgba(4, 120, 87, 0.96)'
               : isDark
               ? 'rgba(52, 211, 153, 0.74)'
               : 'rgba(5, 150, 105, 0.74)';
 
           ctx.save();
           ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = srFocused ? 1.2 : 0.85;
-          ctx.setLineDash([3, 3]);
+          ctx.lineWidth = isShared ? (srFocused ? 2.4 : 1.9) : srFocused ? 1.2 : 0.85;
+          ctx.setLineDash(isShared ? [] : [3, 3]);
           ctx.beginPath();
           ctx.moveTo(bandStartX, yMid);
           ctx.lineTo(plotW, yMid);
           ctx.stroke();
           ctx.restore();
 
-          const lblY = reserveLabelY(yMid - 8);
+          const lblY = reserveLabelY(yMid - (isShared ? 9 : 8));
           if (lblY !== null) {
             ctx.save();
-            const textW = ctx.measureText(z.label).width;
+            const displayLabel = isShared && z.mtfWarningText
+              ? `${z.mtfWarningText} · ${formatPrice(z.mid)}`
+              : z.label;
+            ctx.font = isShared
+              ? "700 10.5px 'JetBrains Mono', monospace"
+              : "600 10px 'JetBrains Mono', monospace";
+            const textW = ctx.measureText(displayLabel).width;
             const drawX = Math.min(bandStartX + 4, Math.max(8, plotW - textW - 14));
-            ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.80)' : 'rgba(255, 255, 255, 0.86)';
-            ctx.fillRect(drawX - 3, lblY - 7, Math.min(textW + 6, plotW - drawX), 14);
-            ctx.fillStyle = strokeColor;
-            ctx.fillText(z.label, drawX, lblY);
+            if (isShared) {
+              ctx.fillStyle =
+                z.kind === 'RESISTANCE'
+                  ? isDark
+                    ? 'rgba(136, 19, 55, 0.92)'
+                    : 'rgba(190, 18, 60, 0.92)'
+                  : isDark
+                  ? 'rgba(6, 78, 59, 0.94)'
+                  : 'rgba(4, 120, 87, 0.94)';
+              ctx.fillRect(drawX - 4, lblY - 8, Math.min(textW + 8, plotW - drawX), 16);
+              ctx.strokeStyle =
+                z.kind === 'RESISTANCE' ? 'rgba(251, 113, 133, 0.7)' : 'rgba(52, 211, 153, 0.75)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(drawX - 4, lblY - 8, Math.min(textW + 8, plotW - drawX), 16);
+              ctx.fillStyle = '#ffffff';
+            } else {
+              ctx.fillStyle = isDark ? 'rgba(11, 16, 27, 0.80)' : 'rgba(255, 255, 255, 0.86)';
+              ctx.fillRect(drawX - 3, lblY - 7, Math.min(textW + 6, plotW - drawX), 14);
+              ctx.fillStyle = strokeColor;
+            }
+            ctx.fillText(displayLabel, drawX, lblY);
             ctx.restore();
           }
         }
@@ -507,7 +559,11 @@ class AutoGeoRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.restore();
 
           if (!isAnchor) {
-            const labelText = `${isNearest ? '★ ' : ''}${lv.label} ${formatPrice(lv.price)}`;
+            const mtfTag =
+              lv.confluentTfs && lv.confluentTfs.length > 0
+                ? ` [${lv.confluentTfs.join('·')} UYUM]`
+                : '';
+            const labelText = `${isNearest ? '★ ' : ''}${lv.label} ${formatPrice(lv.price)}${mtfTag}`;
             const lblY = reserveLabelY(y - 7);
             if (lblY !== null) {
               const tw = ctx.measureText(labelText).width;

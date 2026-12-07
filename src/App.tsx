@@ -17,6 +17,7 @@ import {
   ScannerTfCell,
   SignalAssessment,
   SignalLockRecord,
+  SignalNotificationDirection,
   SubPanelType,
   TabKey,
   Ticker24h,
@@ -87,6 +88,7 @@ import { signalManager } from './services/SignalManager';
 import { TopNav } from './components/TopNav';
 import { ChartWorkspace } from './components/ChartWorkspace';
 import { SignalPanel } from './components/SignalPanel';
+import { NotificationModal } from './components/NotificationModal';
 import { DashboardView } from './components/DashboardView';
 import { ScannerView } from './components/ScannerView';
 import { CalibrationView } from './components/CalibrationView';
@@ -98,6 +100,13 @@ import { fetchAiCalibration, fetchAuthSession } from './services/aiCommander';
 import { QuantIntelligenceView } from './components/QuantIntelligenceView';
 import { SettingsView } from './components/SettingsView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
+import { evaluateNotificationRulesForSnapshot } from './engine/notificationEvaluator';
+import {
+  dispatchSystemBrowserNotification,
+  ensureNotificationServiceWorker,
+  playSignalAlertSound,
+  unlockAlertAudio,
+} from './utils/soundAlert';
 
 function tfToSeconds(tf: Timeframe): number {
   switch (tf) {
@@ -161,6 +170,10 @@ export default function App() {
   const [candles, setCandles] = useState<Candle[]>([]);
   const [candles4H, setCandles4H] = useState<Candle[]>([]);
   const [candles1D, setCandles1D] = useState<Candle[]>([]);
+  const [mtfExtra, setMtfExtra] = useState<{ symbol: string; map: Partial<Record<Timeframe, Candle[]>> }>({
+    symbol: 'BTCUSDT',
+    map: {},
+  });
   const [btcCandles, setBtcCandles] = useState<Candle[]>([]);
   const [dataSource, setDataSource] = useState<string>('Binance Futures');
   const [chartLoading, setChartLoading] = useState<boolean>(true);
@@ -204,7 +217,9 @@ export default function App() {
     body: string;
     tone: 'bull' | 'bear' | 'info';
   } | null>(null);
+  const [topNavNotifModalOpen, setTopNavNotifModalOpen] = useState(false);
   const lastStrongSignalNotifiedRef = useRef<string>('');
+  const firedRuleAlertsRef = useRef<Set<string>>(new Set());
   const [aiReports, setAiReports] = useState<Record<string, AiAnalysisReport>>(() => loadAiReports());
   const [calibrationModel, setCalibrationModel] = useState<ProbabilityCalibrationModel | null>(() =>
     loadCalibrationModel()
@@ -306,7 +321,14 @@ export default function App() {
   const handleUpdateNotificationPrefs = useCallback(
     (
       patch: Partial<
-        Pick<AppSettings, 'notificationsEnabled' | 'vibrationEnabled' | 'strongSignalAlertsOnly'>
+        Pick<
+          AppSettings,
+          | 'notificationsEnabled'
+          | 'vibrationEnabled'
+          | 'soundAlertsEnabled'
+          | 'strongSignalAlertsOnly'
+          | 'alertRules'
+        >
       >
     ) => {
       setSettings((prev) => {
@@ -824,6 +846,71 @@ export default function App() {
     setHtfSettledKey('');
     loadActiveChart();
   }, [loadActiveChart]);
+
+  // Background MTF Candle Loader for Fib Harmony, MTF Shared S/R Confluence & Multi-TF Signal Alerts
+  const alertRuleTfsKey = (settings.alertRules?.timeframes ?? []).join(',');
+  useEffect(() => {
+    let cancelled = false;
+    const reqSymbol = symbol;
+    const baseSet = new Set<Timeframe>(['15m', '30m', '1h', '4h', '1d']);
+    for (const tf of settings.alertRules?.timeframes ?? []) {
+      baseSet.add(tf);
+    }
+    baseSet.delete(timeframe);
+    baseSet.delete('4h');
+    baseSet.delete('1d');
+    const fetchTfs = Array.from(baseSet);
+
+    if (fetchTfs.length === 0) {
+      setMtfExtra({ symbol: reqSymbol, map: {} });
+      return;
+    }
+
+    void Promise.allSettled(
+      fetchTfs.map(async (tf) => {
+        const res = await fetchFuturesKlines(reqSymbol, tf, 180);
+        return { tf, candles: res.candles };
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      const nextMap: Partial<Record<Timeframe, Candle[]>> = {};
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value.candles.length >= 35) {
+          nextMap[r.value.tf] = r.value.candles;
+        }
+      }
+      setMtfExtra({ symbol: reqSymbol, map: nextMap });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, timeframe, alertRuleTfsKey]);
+
+  const mtfCandles = useMemo<Partial<Record<Timeframe, Candle[]>>>(() => {
+    const out: Partial<Record<Timeframe, Candle[]>> = {};
+    if (mtfExtra.symbol === symbol) {
+      Object.assign(out, mtfExtra.map);
+    }
+    if (candles4H.length >= 35) out['4h'] = candles4H;
+    if (candles1D.length >= 35) out['1d'] = candles1D;
+    if (candles.length >= 35) out[timeframe] = candles;
+    return out;
+  }, [symbol, timeframe, candles, candles4H, candles1D, mtfExtra]);
+
+  // Register notification Service Worker & unlock Web Audio on first user interaction
+  useEffect(() => {
+    void ensureNotificationServiceWorker();
+    const unlock = () => {
+      void unlockAlertAudio();
+    };
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('keydown', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
 
   // Lazy Load Older Candles when scrolling left
   const handleLoadMoreHistory = useCallback(async () => {
@@ -1399,11 +1486,24 @@ export default function App() {
     return () => clearTimeout(t);
   }, [alertBanner]);
 
-  // Helper to dispatch browser push notification + device vibration safely
+  // Helper to dispatch browser/mobile push notification + sound alert + device vibration safely
   const dispatchPushAndVibrate = useCallback(
-    (title: string, body: string, tag: string, vibratePattern: number[] = [150, 60, 150]) => {
+    (
+      title: string,
+      body: string,
+      tag: string,
+      vibratePattern: number[] = [150, 60, 150],
+      soundKind: SignalNotificationDirection | 'ALARM' | 'TEST' = 'ALARM'
+    ) => {
       const s = settingsRef.current;
-      if (s.vibrationEnabled !== false && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      if (s.soundAlertsEnabled !== false) {
+        void playSignalAlertSound(soundKind);
+      }
+      if (
+        s.vibrationEnabled !== false &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.vibrate === 'function'
+      ) {
         try {
           navigator.vibrate(vibratePattern);
         } catch {
@@ -1416,11 +1516,12 @@ export default function App() {
         typeof Notification !== 'undefined' &&
         Notification.permission === 'granted'
       ) {
-        try {
-          new Notification(title, { body, tag });
-        } catch {
-          // ignore browser notification dispatch errors
-        }
+        void dispatchSystemBrowserNotification(
+          title,
+          body,
+          tag,
+          s.vibrationEnabled !== false ? vibratePattern : undefined
+        );
       }
     },
     []
@@ -1470,42 +1571,119 @@ export default function App() {
       body,
       tone: first.condition === 'ABOVE' ? 'bull' : 'bear',
     });
-    dispatchPushAndVibrate(title, body, `price-alert-${first.id}`, [180, 70, 180, 70, 180]);
+    dispatchPushAndVibrate(title, body, `price-alert-${first.id}`, [180, 70, 180, 70, 180], 'ALARM');
   }, [priceAlerts, candles, symbol, tickers, dispatchPushAndVibrate]);
 
-  // Trigger push notification & device vibration on strong closed-bar signals
+  // Evaluate user's customizable Notification Rules across closed bars & selected timeframes
   useEffect(() => {
-    if (!contextSettled || !assessment || lastClosedBarTime <= 0) return;
-    if (!settings.notificationsEnabled && settings.vibrationEnabled === false) return;
+    const rules = settings.alertRules;
+    if (!contextSettled || !rules?.enabled) return;
+    if (!settings.notificationsEnabled && settings.soundAlertsEnabled === false && settings.vibrationEnabled === false) {
+      return;
+    }
 
-    const action = assessment.simpleVerdict.action;
-    if (action === 'BEKLE') return;
+    const activeTfEntries = (Object.entries(mtfCandles) as [Timeframe, Candle[]][]).filter(
+      ([tf, list]) => Array.isArray(list) && list.length >= 40 && (rules.timeframes.length === 0 || rules.timeframes.includes(tf))
+    );
 
-    const isStrong =
-      assessment.finalClass === 'GÜÇLÜ AL' ||
-      assessment.finalClass === 'GÜÇLÜ SAT' ||
-      assessment.confidence >= 80;
-    if (settings.strongSignalAlertsOnly !== false && !isStrong) return;
+    const triggeredHits = [];
+    for (const [tfKey, tfCandles] of activeTfEntries) {
+      const hit = evaluateNotificationRulesForSnapshot({
+        symbol,
+        timeframe: tfKey,
+        candles: tfCandles,
+        assessment: tfKey === timeframe ? assessment : null,
+        rules,
+        mtfCandles,
+      });
+      if (hit && !firedRuleAlertsRef.current.has(hit.id)) {
+        triggeredHits.push(hit);
+      }
+    }
 
-    const sigKey = `${assessment.symbol}-${assessment.timeframe}-${lastClosedBarTime}-${assessment.finalClass}`;
-    if (lastStrongSignalNotifiedRef.current === sigKey) return;
-    lastStrongSignalNotifiedRef.current = sigKey;
+    // Check WATCHLIST / ALL scanner rows if enabled
+    if (rules.scope !== 'ACTIVE' && settledScannerRows.length > 0) {
+      const watchSet = new Set(watchlist);
+      const tfFilter = rules.timeframes.length > 0 ? rules.timeframes : (['15m', '30m', '1h', '4h', '1d', '1w'] as Timeframe[]);
+      for (const row of settledScannerRows) {
+        if (row.symbol === symbol) continue;
+        if (rules.scope === 'WATCHLIST' && !watchSet.has(row.symbol)) continue;
+        if (row.confidence < rules.minConfidence) continue;
+        for (const tfKey of tfFilter) {
+          const cell = row.tfCells[tfKey as keyof typeof row.tfCells];
+          if (!cell || cell.direction === 'NÖTR' || cell.confidence < rules.minConfidence) continue;
+          const mappedDir: SignalNotificationDirection | null =
+            cell.direction === 'AL'
+              ? row.bub3State === 'DİP' && rules.directions.includes('DİP')
+                ? 'DİP'
+                : rules.directions.includes('AL')
+                ? 'AL'
+                : null
+              : row.bub3State === 'TEPE' && rules.directions.includes('TEPE')
+              ? 'TEPE'
+              : rules.directions.includes('SAT')
+              ? 'SAT'
+              : null;
+          if (!mappedDir) continue;
+          const hitId = `SCAN|${row.symbol}|${tfKey}|${row.closedBarTime ?? 0}|${mappedDir}`;
+          if (firedRuleAlertsRef.current.has(hitId)) continue;
+          triggeredHits.push({
+            id: hitId,
+            symbol: row.symbol,
+            timeframe: tfKey,
+            barTime: row.closedBarTime ?? Date.now(),
+            direction: mappedDir,
+            confidence: cell.confidence,
+            title: `NEXUS Tarayıcı ${mappedDir} · ${row.symbol} (${tfKey})`,
+            body: `${cell.signalClass} · Güven %${cell.confidence} · ${row.formationLabel || row.reasonSummary}`,
+            sources: [cell.signalClass],
+          });
+          break;
+        }
+        if (triggeredHits.length >= 2) break;
+      }
+    }
 
-    const title = `NEXUS Sinyal · ${assessment.symbol} (${assessment.timeframe})`;
-    const body = `${assessment.finalClass} · Güven %${assessment.confidence} · Giriş $${formatPrice(assessment.tradePlan.entry)} / TP1 $${formatPrice(assessment.tradePlan.tp1)}`;
+    if (triggeredHits.length === 0) return;
+
+    // Pick highest confidence match for banner + push + sound (avoid burst spam)
+    triggeredHits.sort((a, b) => b.confidence - a.confidence);
+    for (const h of triggeredHits) {
+      firedRuleAlertsRef.current.add(h.id);
+    }
+    if (firedRuleAlertsRef.current.size > 400) {
+      firedRuleAlertsRef.current.clear();
+      firedRuleAlertsRef.current.add(triggeredHits[0].id);
+    }
+
+    const best = triggeredHits[0];
+    lastStrongSignalNotifiedRef.current = best.id;
+    const isBull = best.direction === 'AL' || best.direction === 'DİP';
+    setAlertBanner({
+      id: best.id,
+      title: best.title,
+      body: best.body,
+      tone: isBull ? 'bull' : 'bear',
+    });
     dispatchPushAndVibrate(
-      title,
-      body,
-      `signal-${sigKey}`,
-      action === 'AL' ? [120, 50, 180] : [200, 60, 200]
+      best.title,
+      best.body,
+      `rule-${best.id}`,
+      isBull ? [120, 50, 180] : [200, 60, 200],
+      best.direction
     );
   }, [
     contextSettled,
+    symbol,
+    timeframe,
     assessment,
-    lastClosedBarTime,
+    mtfCandles,
+    settledScannerRows,
+    watchlist,
+    settings.alertRules,
     settings.notificationsEnabled,
+    settings.soundAlertsEnabled,
     settings.vibrationEnabled,
-    settings.strongSignalAlertsOnly,
     dispatchPushAndVibrate,
   ]);
 
@@ -1870,6 +2048,10 @@ export default function App() {
         scanProgress={scanProgress}
         cloudUserEmail={cloudUser?.email}
         cloudSyncing={cloudSyncing}
+        notificationsActive={Boolean(
+          settings.notificationsEnabled || settings.soundAlertsEnabled !== false
+        )}
+        onNotificationClick={() => setTopNavNotifModalOpen(true)}
         onCloudAuthClick={() => {
           if (cloudUser) {
             setActiveTab('AYAR');
@@ -1877,6 +2059,19 @@ export default function App() {
             void handleGoogleSignIn();
           }
         }}
+      />
+
+      <NotificationModal
+        open={topNavNotifModalOpen}
+        onClose={() => setTopNavNotifModalOpen(false)}
+        notificationsEnabled={settings.notificationsEnabled}
+        vibrationEnabled={settings.vibrationEnabled ?? true}
+        soundAlertsEnabled={settings.soundAlertsEnabled ?? true}
+        strongSignalAlertsOnly={settings.strongSignalAlertsOnly ?? true}
+        alertRules={settings.alertRules}
+        onUpdatePrefs={handleUpdateNotificationPrefs}
+        symbol={symbol}
+        timeframe={timeframe}
       />
 
       <main className="main-scroll-area mx-auto max-w-[1600px] px-2.5 sm:px-5 pt-2.5 sm:pt-3 space-y-3 sm:space-y-4 px-safe">
@@ -1978,6 +2173,7 @@ export default function App() {
                   priceAlerts={priceAlerts}
                   onAddPriceAlert={handleAddPriceAlert}
                   onRemovePriceAlert={handleRemovePriceAlert}
+                  mtfCandles={mtfCandles}
                 />
                 {assessment && (
                   <SignalPanel
@@ -1995,7 +2191,9 @@ export default function App() {
                     }
                     notificationsEnabled={settings.notificationsEnabled}
                     vibrationEnabled={settings.vibrationEnabled ?? true}
+                    soundAlertsEnabled={settings.soundAlertsEnabled ?? true}
                     strongSignalAlertsOnly={settings.strongSignalAlertsOnly ?? true}
+                    alertRules={settings.alertRules}
                     smartEntryEnabled={settings.smartEntryEnabled ?? true}
                     onToggleSmartEntry={() =>
                       handleUpdateSettings({

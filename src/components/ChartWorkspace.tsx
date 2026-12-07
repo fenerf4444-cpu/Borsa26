@@ -334,6 +334,7 @@ interface ChartWorkspaceProps {
   priceAlerts?: PriceAlertItem[];
   onAddPriceAlert?: (alert: PriceAlertItem) => void;
   onRemovePriceAlert?: (id: string) => void;
+  mtfCandles?: Partial<Record<Timeframe, Candle[]>>;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
@@ -687,6 +688,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   priceAlerts = [],
   onAddPriceAlert,
   onRemovePriceAlert,
+  mtfCandles,
 }) => {
   const [searchText, setSearchText] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -794,6 +796,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       });
       setInspectedFormation(null);
       setInspectedMarker(null);
+      setFocusedEvidenceId(null);
       onUpdateOverlays(cleanNext);
     }
     setSubPanelsHiddenByClean(true);
@@ -876,6 +879,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const initialRangeAppliedRef = useRef(false);
   const lastRangeProgrammaticAtRef = useRef(0);
   const userScrolledHistoryRef = useRef(false);
+  const userInteractedSinceOpenRef = useRef(false);
   const programmaticSyncUntilRef = useRef(new WeakMap<IChartApi, number>());
   const unifiedRightAxisWidthRef = useRef(76);
   const isPinchingRef = useRef(false);
@@ -953,6 +957,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
     initialRangeAppliedRef.current = false;
     userScrolledHistoryRef.current = false;
+    userInteractedSinceOpenRef.current = false;
     historyRequestedRef.current = false;
     isPinchingRef.current = false;
     pinchAnchorAtLiveEdgeRef.current = false;
@@ -962,6 +967,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     prevCandlesMetaRef.current = null;
     lastFullRenderRef.current = '';
     lastRangeProgrammaticAtRef.current = Date.now();
+    if (autoOptimizeByTf) {
+      setSubPanelsHiddenByClean(false);
+    }
     setIsScrolledBack(false);
     setIsYZoomed(false);
     setInspectedMarker(null);
@@ -1111,6 +1119,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const mainChart = mainChartRef.current;
     const totalBars = latestPropsRef.current.safeCandles.length;
     if (!mainChart || totalBars === 0) return;
+    userInteractedSinceOpenRef.current = true;
     try {
       const curRange = mainChart.timeScale().getVisibleLogicalRange();
       const fallbackTo = totalBars + 6;
@@ -1144,6 +1153,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const mainChart = mainChartRef.current;
     const totalBars = latestPropsRef.current.safeCandles.length;
     if (!mainChart || totalBars === 0 || !Number.isFinite(deltaBars) || deltaBars === 0) return;
+    userInteractedSinceOpenRef.current = true;
     try {
       const curRange = mainChart.timeScale().getVisibleLogicalRange();
       const fallbackTo = totalBars + 6;
@@ -1457,6 +1467,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const lastFullRenderRef = useRef<string>('');
   const lastRenderedCandleTimeRef = useRef<number>(-Infinity);
   const lastRenderedFirstTimeRef = useRef<number>(-Infinity);
+  const lastRenderedPrevCloseRef = useRef<number>(-Infinity);
+  const hiddenClearedLinesRef = useRef<Set<string>>(new Set());
   const lastPriceFormatKeyRef = useRef<string>('');
   const closedOverlayCacheRef = useRef<{ key: string; value: ReturnType<typeof buildChartOverlays> } | null>(null);
   const closedGeoRef = useRef<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
@@ -1469,14 +1481,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const isDark = theme === 'dark';
 
-  // Ensure strictly finite, geometrically valid (high >= max(o,c), low <= min(o,c)) & ascending candles
+  // Ensure strictly finite, integer-second, geometrically valid (high >= max(o,c), low <= min(o,c)) & ascending candles
   const safeCandles = useMemo(() => {
     const out: Candle[] = [];
     let lastTime = -Infinity;
     for (const c of candles) {
+      const t = Number.isFinite(c.time) ? Math.trunc(c.time) : NaN;
       if (
-        Number.isFinite(c.time) &&
-        c.time > lastTime &&
+        Number.isFinite(t) &&
+        t > 0 &&
+        t > lastTime &&
         Number.isFinite(c.open) &&
         Number.isFinite(c.high) &&
         Number.isFinite(c.low) &&
@@ -1491,11 +1505,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const fixedLow = Math.min(c.open, c.low, c.close);
         out.push({
           ...c,
+          time: t,
           high: fixedHigh,
           low: fixedLow,
           volume: Math.max(0, c.volume),
         });
-        lastTime = c.time;
+        lastTime = t;
       }
     }
     return out;
@@ -1712,9 +1727,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       closedGeoCandles,
       timeframe,
       assessment,
-      computedOverlays?.subPanelConfluence ?? assessment?.subPanelConfluence ?? null
+      computedOverlays?.subPanelConfluence ?? assessment?.subPanelConfluence ?? null,
+      mtfCandles
     );
-  }, [closedGeoCandles, timeframe, assessment, computedOverlays?.subPanelConfluence]);
+  }, [closedGeoCandles, timeframe, assessment, computedOverlays?.subPanelConfluence, mtfCandles]);
 
   const selectedFormationId = useMemo(() => {
     const list = autoGeometry?.formations;
@@ -2503,7 +2519,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return { panelType, primary: vh, aux1: smaLine };
   };
 
-  const markProgrammaticSync = (chart: IChartApi | null | undefined, ms = 180) => {
+  const markProgrammaticSync = (chart: IChartApi | null | undefined, ms = 60) => {
     if (!chart) return;
     programmaticSyncUntilRef.current.set(chart, performance.now() + ms);
   };
@@ -2516,9 +2532,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const clampRangeBounds = (rawRange: LogicalRange, totalBars: number): LogicalRange => {
     if (totalBars <= 0) return rawRange;
-    const maxTo = totalBars + 9;
-    const minFrom = -8;
-    const rawSpan = Math.max(10, Math.min(totalBars + 12, rawRange.to - rawRange.from));
+    const rawSpan = Math.max(10, Math.min(totalBars + 32, rawRange.to - rawRange.from));
+    const maxTo = totalBars + Math.max(20, Math.round(rawSpan * 0.45));
+    const minFrom = -Math.max(20, Math.round(rawSpan * 0.35));
 
     let nextFrom = Number(rawRange.from);
     let nextTo = Number(rawRange.to);
@@ -2581,15 +2597,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const syncTimeRangeFrom = (sourceChart: IChartApi, range: LogicalRange): LogicalRange => {
     const totalBars = latestPropsRef.current.safeCandles.length;
     const boundedRange = clampRangeBounds(range, totalBars);
-    canonicalLogicalRangeRef.current = boundedRange;
-    const needsSourceAdjust =
-      Math.abs(boundedRange.from - range.from) > 0.2 || Math.abs(boundedRange.to - range.to) > 0.2;
+    const farOutOfBounds =
+      totalBars > 0 &&
+      (range.to < 2 ||
+        range.from > totalBars - 2 ||
+        range.to > boundedRange.to + 4 ||
+        range.from < boundedRange.from - 4 ||
+        (isPinchingRef.current && pinchAnchorAtLiveEdgeRef.current));
+    const rangeToBroadcast = farOutOfBounds ? boundedRange : range;
+    canonicalLogicalRangeRef.current = rangeToBroadcast;
 
-    if (syncLockRef.current) return boundedRange;
+    if (syncLockRef.current) return rangeToBroadcast;
     syncLockRef.current = true;
     try {
-      if (needsSourceAdjust) {
-        markProgrammaticSync(sourceChart, 180);
+      if (farOutOfBounds) {
+        markProgrammaticSync(sourceChart, 55);
         try {
           sourceChart.timeScale().setVisibleLogicalRange(boundedRange);
         } catch {
@@ -2601,9 +2623,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         if (!target || target === sourceChart) continue;
         if (target === sub1ChartRef.current && !sub1ReadyRef.current) continue;
         if (target === sub2ChartRef.current && !sub2ReadyRef.current) continue;
-        markProgrammaticSync(target, 180);
+        markProgrammaticSync(target, 55);
         try {
-          target.timeScale().setVisibleLogicalRange(boundedRange);
+          target.timeScale().setVisibleLogicalRange(rangeToBroadcast);
         } catch {
           // Ignore transient range errors before target receives initial data
         }
@@ -2612,23 +2634,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       syncLockRef.current = false;
     }
 
-    if (
-      sourceChart !== mainChartRef.current &&
-      initialRangeAppliedRef.current &&
-      totalBars > 0 &&
-      Date.now() - lastRangeProgrammaticAtRef.current >= 450
-    ) {
-      const scrolledIntoPast = boundedRange.to < totalBars - 8;
+    if (sourceChart !== mainChartRef.current && initialRangeAppliedRef.current && totalBars > 0) {
+      const scrolledIntoPast = rangeToBroadcast.to < totalBars - 8;
       if (scrolledIntoPast !== userScrolledHistoryRef.current) {
         userScrolledHistoryRef.current = scrolledIntoPast;
         setIsScrolledBack(scrolledIntoPast);
-      } else if (!scrolledIntoPast && boundedRange.to >= totalBars - 6) {
+      } else if (!scrolledIntoPast && rangeToBroadcast.to >= totalBars - 6) {
         userScrolledHistoryRef.current = false;
         setIsScrolledBack(false);
       }
       if (
         totalBars >= 80 &&
-        boundedRange.from < 12 &&
+        rangeToBroadcast.from < 12 &&
         !historyRequestedRef.current &&
         !latestPropsRef.current.loadingHistory
       ) {
@@ -2637,7 +2654,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
     }
 
-    return boundedRange;
+    return rangeToBroadcast;
   };
 
   const syncCrosshairFrom = (sourceChart: IChartApi, time: Time | undefined) => {
@@ -2737,9 +2754,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         safeCandles: latestCandles,
       } = latestPropsRef.current;
       const totalBars = latestCandles.length;
-      const isProgrammatic = Date.now() - lastRangeProgrammaticAtRef.current < 450;
 
-      if (!isProgrammatic && initialRangeAppliedRef.current && totalBars > 0) {
+      if (initialRangeAppliedRef.current && totalBars > 0) {
         const scrolledIntoPast = syncedRange.to < totalBars - 8;
         if (scrolledIntoPast !== userScrolledHistoryRef.current) {
           userScrolledHistoryRef.current = scrolledIntoPast;
@@ -2752,7 +2768,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
       if (
         initialRangeAppliedRef.current &&
-        !isProgrammatic &&
         totalBars >= 80 &&
         syncedRange.from < 12 &&
         !historyRequestedRef.current &&
@@ -2905,6 +2920,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
 
     const onTouchStartCapture = (ev: TouchEvent) => {
+      userInteractedSinceOpenRef.current = true;
       if (ev.touches.length >= 2) {
         axisPointerActive = false;
         beginPinchTracking();
@@ -2923,12 +2939,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
     const onMouseDownCapture = (ev: MouseEvent) => {
       if (ev.button !== 0) return;
+      userInteractedSinceOpenRef.current = true;
       startGesture(ev.clientX, ev.clientY);
     };
     const onAxisDblClick = () => {
       scheduleSyncYZoom(40);
     };
     const onWheelCheck = (ev: WheelEvent) => {
+      userInteractedSinceOpenRef.current = true;
       if (ev.shiftKey && Math.abs(ev.deltaY) > 0 && Math.abs(ev.deltaX) === 0) {
         ev.preventDefault();
         const curRange = mainChart.timeScale().getVisibleLogicalRange();
@@ -2990,6 +3008,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       lastVolumeDataKeyRef.current = '';
       lastRenderedCandleTimeRef.current = -Infinity;
       lastRenderedFirstTimeRef.current = -Infinity;
+      lastRenderedPrevCloseRef.current = -Infinity;
+      hiddenClearedLinesRef.current.clear();
       try {
         mainChart.remove();
       } catch {
@@ -3028,7 +3048,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ) {
         return;
       }
-      if (!initialRangeAppliedRef.current || Date.now() - lastRangeProgrammaticAtRef.current < 450) return;
+      if (!initialRangeAppliedRef.current) return;
       syncTimeRangeFrom(sub1Chart, range);
     });
 
@@ -3037,7 +3057,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       syncCrosshairFrom(sub1Chart, param.time);
     });
 
+    const onSubMouseDown = () => {
+      userInteractedSinceOpenRef.current = true;
+    };
+    const onSubWheel = () => {
+      userInteractedSinceOpenRef.current = true;
+    };
     const onSubPinchStart = (ev: TouchEvent) => {
+      userInteractedSinceOpenRef.current = true;
       if (ev.touches.length < 2) return;
       if (pinchReleaseTimerRef.current) {
         clearTimeout(pinchReleaseTimerRef.current);
@@ -3071,6 +3098,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const sub1TimeRow = sub1Rows && sub1Rows.length > 1 ? (sub1Rows[sub1Rows.length - 1] as HTMLElement) : undefined;
     if (sub1TimeRow) sub1TimeRow.style.touchAction = 'none';
 
+    sub1HostEl.addEventListener('mousedown', onSubMouseDown, { capture: true });
+    sub1HostEl.addEventListener('wheel', onSubWheel, { passive: true });
     sub1HostEl.addEventListener('touchstart', onSubPinchStart, { capture: true, passive: true });
     sub1HostEl.addEventListener('touchend', onSubPinchEnd, { capture: true, passive: true });
     sub1HostEl.addEventListener('touchcancel', onSubPinchEnd, { capture: true, passive: true });
@@ -3082,9 +3111,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           sub1Chart.applyOptions({ width: sub1HostEl.clientWidth });
           syncPriceScaleWidths();
           const targetRange =
-            canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+            mainChartRef.current?.timeScale().getVisibleLogicalRange() ?? canonicalLogicalRangeRef.current;
           if (targetRange && sub1ReadyRef.current) {
-            markProgrammaticSync(sub1Chart, 220);
+            markProgrammaticSync(sub1Chart, 65);
             sub1Chart.timeScale().setVisibleLogicalRange(targetRange);
           }
         }
@@ -3099,6 +3128,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       isDisposed = true;
       sub1ReadyRef.current = false;
       ro.disconnect();
+      sub1HostEl.removeEventListener('mousedown', onSubMouseDown, true);
+      sub1HostEl.removeEventListener('wheel', onSubWheel);
       sub1HostEl.removeEventListener('touchstart', onSubPinchStart, true);
       sub1HostEl.removeEventListener('touchend', onSubPinchEnd, true);
       sub1HostEl.removeEventListener('touchcancel', onSubPinchEnd, true);
@@ -3147,7 +3178,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ) {
         return;
       }
-      if (!initialRangeAppliedRef.current || Date.now() - lastRangeProgrammaticAtRef.current < 450) return;
+      if (!initialRangeAppliedRef.current) return;
       syncTimeRangeFrom(sub2Chart, range);
     });
 
@@ -3156,7 +3187,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       syncCrosshairFrom(sub2Chart, param.time);
     });
 
+    const onSubMouseDown = () => {
+      userInteractedSinceOpenRef.current = true;
+    };
+    const onSubWheel = () => {
+      userInteractedSinceOpenRef.current = true;
+    };
     const onSubPinchStart = (ev: TouchEvent) => {
+      userInteractedSinceOpenRef.current = true;
       if (ev.touches.length < 2) return;
       if (pinchReleaseTimerRef.current) {
         clearTimeout(pinchReleaseTimerRef.current);
@@ -3190,6 +3228,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const sub2TimeRow = sub2Rows && sub2Rows.length > 1 ? (sub2Rows[sub2Rows.length - 1] as HTMLElement) : undefined;
     if (sub2TimeRow) sub2TimeRow.style.touchAction = 'none';
 
+    sub2HostEl.addEventListener('mousedown', onSubMouseDown, { capture: true });
+    sub2HostEl.addEventListener('wheel', onSubWheel, { passive: true });
     sub2HostEl.addEventListener('touchstart', onSubPinchStart, { capture: true, passive: true });
     sub2HostEl.addEventListener('touchend', onSubPinchEnd, { capture: true, passive: true });
     sub2HostEl.addEventListener('touchcancel', onSubPinchEnd, { capture: true, passive: true });
@@ -3201,9 +3241,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           sub2Chart.applyOptions({ width: sub2HostEl.clientWidth });
           syncPriceScaleWidths();
           const targetRange =
-            canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+            mainChartRef.current?.timeScale().getVisibleLogicalRange() ?? canonicalLogicalRangeRef.current;
           if (targetRange && sub2ReadyRef.current) {
-            markProgrammaticSync(sub2Chart, 220);
+            markProgrammaticSync(sub2Chart, 65);
             sub2Chart.timeScale().setVisibleLogicalRange(targetRange);
           }
         }
@@ -3218,6 +3258,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       isDisposed = true;
       sub2ReadyRef.current = false;
       ro.disconnect();
+      sub2HostEl.removeEventListener('mousedown', onSubMouseDown, true);
+      sub2HostEl.removeEventListener('wheel', onSubWheel);
       sub2HostEl.removeEventListener('touchstart', onSubPinchStart, true);
       sub2HostEl.removeEventListener('touchend', onSubPinchEnd, true);
       sub2HostEl.removeEventListener('touchcancel', onSubPinchEnd, true);
@@ -3258,14 +3300,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         }
         syncPriceScaleWidths();
         const curRange =
-          canonicalLogicalRangeRef.current ?? mainChartRef.current?.timeScale().getVisibleLogicalRange();
+          mainChartRef.current?.timeScale().getVisibleLogicalRange() ?? canonicalLogicalRangeRef.current;
         if (curRange) {
           if (sub1ChartRef.current && sub1ReadyRef.current) {
-            markProgrammaticSync(sub1ChartRef.current, 240);
+            markProgrammaticSync(sub1ChartRef.current, 65);
             sub1ChartRef.current.timeScale().setVisibleLogicalRange(curRange);
           }
           if (sub2ChartRef.current && sub2ReadyRef.current) {
-            markProgrammaticSync(sub2ChartRef.current, 240);
+            markProgrammaticSync(sub2ChartRef.current, 65);
             sub2ChartRef.current.timeScale().setVisibleLogicalRange(curRange);
           }
         }
@@ -3290,8 +3332,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     subPanel2,
     subPanelsHiddenByClean,
     isCleanChart,
-    symbol,
-    timeframe,
     captureMode,
     captureOptions.showSub1,
     captureOptions.showSub2,
@@ -3377,14 +3417,17 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const renderStructKey = `${symbol}|${timeframe}|${theme}|${indicatorSig}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.isClosed ? 1 : 0}|${assessment?.timestamp ?? 0}|${alertsSig}`;
 
     // O(1) live intra-bar tick fast path: update ONLY the active candle + volume bar when all active subpanels are already synced
+    const prevClosedClose = n >= 2 ? safeCandles[n - 2]?.close ?? -Infinity : -Infinity;
     if (
       lastFullRenderRef.current === renderStructKey &&
+      lastCandleDataKeyRef.current !== '' &&
       (!sub1Chart || sub1ReadyRef.current) &&
       (!sub2Chart || sub2ReadyRef.current) &&
       lastC &&
       Number.isFinite(lastC.time) &&
       lastC.time === lastRenderedCandleTimeRef.current &&
-      safeCandles[0]?.time === lastRenderedFirstTimeRef.current
+      safeCandles[0]?.time === lastRenderedFirstTimeRef.current &&
+      prevClosedClose === lastRenderedPrevCloseRef.current
     ) {
       try {
         const stopVal = computedOverlays.ut.stop[n - 1];
@@ -3429,6 +3472,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         lastVolumeDataKeyRef.current = '';
         lastRenderedCandleTimeRef.current = -Infinity;
         lastRenderedFirstTimeRef.current = -Infinity;
+        lastRenderedPrevCloseRef.current = -Infinity;
       }
     }
 
@@ -3514,6 +3558,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       key: keyof MainSeriesSet,
       opts: Parameters<IChartApi['addLineSeries']>[0]
     ): ISeriesApi<'Line'> => {
+      hiddenClearedLinesRef.current.delete(String(key));
       const existing = mainSeries[key] as ISeriesApi<'Line'> | undefined;
       if (existing) {
         existing.applyOptions({ visible: true, autoscaleInfoProvider: overlayAutoScaleZero });
@@ -3529,16 +3574,33 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
     const setLineVisible = (key: keyof MainSeriesSet, visible: boolean) => {
       const existing = mainSeries[key] as ISeriesApi<'Line'> | undefined;
-      if (existing) existing.applyOptions({ visible });
+      if (!existing) return;
+      existing.applyOptions({ visible });
+      if (!visible && !hiddenClearedLinesRef.current.has(String(key))) {
+        try {
+          existing.setData([]);
+          hiddenClearedLinesRef.current.add(String(key));
+        } catch {
+          // ignore
+        }
+      }
     };
 
     const showOv = !isCleanChart;
     const useUtCandleColors = showOv && overlays.utBot && computedOverlays.ut.stop.length === n;
-    const midClose = safeCandles[Math.floor(n / 2)]?.close ?? 0;
-    const candleDataKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${midClose}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.open ?? 0}|${lastC?.high ?? 0}|${lastC?.low ?? 0}|${lastC?.close ?? 0}|${useUtCandleColors ? 1 : 0}`;
+    const midBar = safeCandles[Math.floor(n / 2)];
+    const prevBar = n >= 2 ? safeCandles[n - 2] : null;
+    const candleDataKey = `${symbol}|${timeframe}|${n}|${safeCandles[0]?.time ?? 0}|${safeCandles[1]?.time ?? 0}|${midBar?.time ?? 0}:${midBar?.close ?? 0}|${prevBar?.time ?? 0}:${prevBar?.close ?? 0}|${lastC?.time ?? 0}|${lastClosedT}|${lastC?.open ?? 0}|${lastC?.high ?? 0}|${lastC?.low ?? 0}|${lastC?.close ?? 0}|${useUtCandleColors ? 1 : 0}`;
     const volumeDataKey = `${symbol}|${timeframe}|${showOv ? 1 : 0}|${n}|${safeCandles[0]?.time ?? 0}|${lastC?.time ?? 0}|${lastC?.volume ?? 0}`;
 
     try {
+      let preSetDataRange: LogicalRange | null = null;
+      try {
+        preSetDataRange = mainChart.timeScale().getVisibleLogicalRange();
+      } catch {
+        preSetDataRange = null;
+      }
+
       if (lastCandleDataKeyRef.current !== candleDataKey) {
         mainSeries.candle.setMarkers([]);
         mainSeries.candle.setData(
@@ -5587,9 +5649,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       if (bounded && !useFitContent) {
         canonicalLogicalRangeRef.current = bounded;
       }
-      markProgrammaticSync(mainChart, 500);
-      markProgrammaticSync(sub1Chart, 500);
-      markProgrammaticSync(sub2Chart, 500);
+      markProgrammaticSync(mainChart, 90);
+      markProgrammaticSync(sub1Chart, 90);
+      markProgrammaticSync(sub2Chart, 90);
       try {
         if (useFitContent || !bounded) {
           mainChart.timeScale().fitContent();
@@ -5609,7 +5671,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
       requestAnimationFrame(() => {
         if (mainChartRef.current !== mainChart) return;
-        lastRangeProgrammaticAtRef.current = Date.now();
         syncPriceScaleWidths();
         const resolved = useFitContent
           ? mainChart.timeScale().getVisibleLogicalRange()
@@ -5619,7 +5680,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         }
         if (sub1Chart && sub1ChartRef.current === sub1Chart) {
           if (resolved) {
-            markProgrammaticSync(sub1Chart, 450);
+            markProgrammaticSync(sub1Chart, 65);
             try {
               sub1Chart.timeScale().setVisibleLogicalRange(resolved);
             } catch {
@@ -5630,7 +5691,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         }
         if (sub2Chart && sub2ChartRef.current === sub2Chart) {
           if (resolved) {
-            markProgrammaticSync(sub2Chart, 450);
+            markProgrammaticSync(sub2Chart, 65);
             try {
               sub2Chart.timeScale().setVisibleLogicalRange(resolved);
             } catch {
@@ -5646,6 +5707,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       viewportKeyRef.current = nextViewportKey;
       initialRangeAppliedRef.current = true;
       userScrolledHistoryRef.current = false;
+      userInteractedSinceOpenRef.current = false;
       setIsScrolledBack(false);
       manualYZoomRef.current = false;
       setIsYZoomed(false);
@@ -5663,14 +5725,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
       if (viewportSettleTimerRef.current) clearTimeout(viewportSettleTimerRef.current);
       viewportSettleTimerRef.current = setTimeout(() => {
-        if (mainChartRef.current !== mainChart || userScrolledHistoryRef.current) return;
+        if (
+          mainChartRef.current !== mainChart ||
+          userInteractedSinceOpenRef.current ||
+          userScrolledHistoryRef.current
+        ) {
+          return;
+        }
         try {
           const curRange = mainChart.timeScale().getVisibleLogicalRange();
           if (!curRange || curRange.to < totalBars - 1) {
             lastRangeProgrammaticAtRef.current = Date.now();
-            markProgrammaticSync(mainChart, 450);
-            markProgrammaticSync(sub1ChartRef.current, 450);
-            markProgrammaticSync(sub2ChartRef.current, 450);
+            markProgrammaticSync(mainChart, 90);
+            markProgrammaticSync(sub1ChartRef.current, 90);
+            markProgrammaticSync(sub2ChartRef.current, 90);
             mainChart.timeScale().setVisibleLogicalRange(liveAnchorRange);
             if (sub1ChartRef.current && sub1ReadyRef.current) {
               sub1ChartRef.current.timeScale().setVisibleLogicalRange(liveAnchorRange);
@@ -5687,7 +5755,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     } else if (prependedHistory && prevMeta) {
       const idxOfOldFirst = safeCandles.findIndex((c) => c.time === prevMeta.firstTime);
       const addedBars = idxOfOldFirst > 0 ? idxOfOldFirst : Math.max(0, totalBars - prevMeta.count);
-      const curRange = mainChart.timeScale().getVisibleLogicalRange();
+      const curRange = preSetDataRange ?? mainChart.timeScale().getVisibleLogicalRange();
       if (addedBars > 0 && curRange) {
         const shiftedRange = {
           from: curRange.from + addedBars,
@@ -5703,9 +5771,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           // ignore
         }
       }
-      const curRange = mainChart.timeScale().getVisibleLogicalRange();
-      if (!userScrolledHistoryRef.current) {
-        const curSpan = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 120;
+      const curRange = mainChart.timeScale().getVisibleLogicalRange() ?? canonicalLogicalRangeRef.current;
+      if (curRange && (userInteractedSinceOpenRef.current || userScrolledHistoryRef.current)) {
+        applyRangeToAllCharts(curRange, false);
+      } else if (!userScrolledHistoryRef.current && !userInteractedSinceOpenRef.current) {
+        const curSpan = curRange ? Math.max(35, Math.min(240, curRange.to - curRange.from)) : 110;
         if (totalBars > curSpan) {
           const snapped = { from: totalBars - curSpan, to: totalBars + 6 } as unknown as LogicalRange;
           applyRangeToAllCharts(snapped, false);
@@ -5735,12 +5805,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     lastFullRenderRef.current = renderStructKey;
     lastRenderedCandleTimeRef.current = lastC?.time ?? -Infinity;
     lastRenderedFirstTimeRef.current = safeCandles[0]?.time ?? -Infinity;
+    lastRenderedPrevCloseRef.current = n >= 2 ? safeCandles[n - 2]?.close ?? -Infinity : -Infinity;
     } catch (err) {
       lastFullRenderRef.current = '';
       lastCandleDataKeyRef.current = '';
       lastVolumeDataKeyRef.current = '';
       lastRenderedCandleTimeRef.current = -Infinity;
       lastRenderedFirstTimeRef.current = -Infinity;
+      lastRenderedPrevCloseRef.current = -Infinity;
       try {
         mainSeries.candle.setMarkers([]);
         mainSeries.candle.setData(
@@ -7430,6 +7502,34 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               </div>
             );
           })()}
+          {autoGeometry.mtfSharedSrAlerts && autoGeometry.mtfSharedSrAlerts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
+              {autoGeometry.mtfSharedSrAlerts.slice(0, 3).map((al, i) => (
+                <button
+                  key={`${al.kind}-${al.price}-${i}`}
+                  type="button"
+                  onClick={() => {
+                    setFocusedEvidenceId('memory_sr');
+                    if (!overlays.supportResistance) {
+                      onUpdateOverlays({ ...overlays, supportResistance: true });
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-mono font-bold cursor-pointer transition-colors ${
+                    al.kind === 'SUPPORT'
+                      ? 'border-emerald-700/70 bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/90'
+                      : 'border-rose-700/70 bg-rose-950/75 text-rose-300 hover:bg-rose-900/85'
+                  }`}
+                  title="Ortak zaman dilimlerinde aynı fiyata denk gelen S/R bölgesini grafikte vurgula"
+                >
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  <span>
+                    {al.timeframes.join('·')} AYNI FİYATTA {al.kind === 'SUPPORT' ? 'DESTEK' : 'DİRENÇ'}: ${formatPrice(al.price)}
+                    {al.nearPrice ? ' (YAKIN)' : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
