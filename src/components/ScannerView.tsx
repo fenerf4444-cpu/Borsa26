@@ -151,7 +151,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const buys = [...rows]
       .filter(
         (r) =>
+          !r.signalClass.includes('SAT') &&
           r.signalClass.includes('AL') &&
+          r.primaryScore >= 54 &&
           r.regime !== 'CHOP' &&
           r.riskReward >= 1.4 &&
           r.fibStatus !== 'ÇELİŞKİ' &&
@@ -164,7 +166,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const sells = [...rows]
       .filter(
         (r) =>
+          !r.signalClass.includes('AL') &&
           r.signalClass.includes('SAT') &&
+          r.primaryScore <= 46 &&
           r.regime !== 'CHOP' &&
           r.riskReward >= 1.4 &&
           r.fibStatus !== 'ÇELİŞKİ' &&
@@ -525,7 +529,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 </span>
                 <span>·</span>
                 <span>
-                  <strong className="text-sky-500">{macroJointContext.earlyBuy} Erken AL</strong>
+                  <strong className="text-emerald-500">{macroJointContext.earlyBuy} Erken AL</strong>
                 </span>
                 <span>·</span>
                 <span>
@@ -548,10 +552,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-xs font-bold tracking-wide text-slate-900 dark:text-white">
-                TARAMA SONU ÖNERİLERİ: EN İYİ 5 AL &amp; EN İYİ 5 SHORT (SAT)
+                TARAMA SONU FIRSATLARI: EN İYİ LONG &amp; EN İYİ SHORT
               </h3>
               <p className="text-[11px] font-mono text-slate-500">
-                Çoklu-TF uyumu, güven skoru ve trend sürekliliğine göre kısa veya uzun vadeli işlem önerisi
+                Çoklu-TF uyumu, formasyon onayı, güven skoru ve trend sürekliliğine göre ayrı LONG / SHORT fırsatları
               </p>
             </div>
             <span className="text-[11px] font-mono text-slate-400">
@@ -593,15 +597,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {/* TOP 5 AL */}
+            {/* EN İYİ LONG FIRSATLARI */}
             <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.03] overflow-hidden">
               <div className="flex items-center justify-between px-3 py-2 border-b border-emerald-500/20">
-                <span className="text-[11px] font-bold font-mono text-emerald-500">EN İYİ 5 AL ÖNERİSİ</span>
+                <span className="text-[11px] font-bold font-mono text-emerald-500">EN İYİ LONG FIRSATLARI</span>
                 <span className="text-[10px] font-mono text-slate-400">{top5Buy.length} / 5</span>
               </div>
               {top5Buy.length === 0 ? (
                 <div className="p-4 text-center text-[11px] text-slate-500">
-                  Şu anda kriterleri geçen güçlü AL önerisi yok.
+                  Şu anda kriterleri geçen güçlü LONG fırsatı yok.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
@@ -626,7 +630,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               </span>
                               <span
                                 className={`text-[10px] font-mono font-semibold ${
-                                  hz.isLong ? 'text-sky-500' : 'text-amber-500'
+                                  hz.isLong ? 'text-emerald-500' : 'text-rose-500'
                                 }`}
                               >
                                 · {hz.short}
@@ -662,15 +666,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               )}
             </div>
 
-            {/* TOP 5 SHORT */}
+            {/* EN İYİ SHORT FIRSATLARI */}
             <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.03] overflow-hidden">
               <div className="flex items-center justify-between px-3 py-2 border-b border-rose-500/20">
-                <span className="text-[11px] font-bold font-mono text-rose-500">EN İYİ 5 SHORT (SAT) ÖNERİSİ</span>
+                <span className="text-[11px] font-bold font-mono text-rose-500">EN İYİ SHORT FIRSATLARI</span>
                 <span className="text-[10px] font-mono text-slate-400">{top5Sell.length} / 5</span>
               </div>
               {top5Sell.length === 0 ? (
                 <div className="p-4 text-center text-[11px] text-slate-500">
-                  Şu anda kriterleri geçen güçlü SHORT önerisi yok.
+                  Şu anda kriterleri geçen güçlü SHORT fırsatı yok.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
@@ -695,7 +699,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               </span>
                               <span
                                 className={`text-[10px] font-mono font-semibold ${
-                                  hz.isLong ? 'text-sky-500' : 'text-amber-500'
+                                  hz.isLong ? 'text-emerald-500' : 'text-rose-500'
                                 }`}
                               >
                                 · {hz.short}
@@ -775,13 +779,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {filteredAndSorted.map((row) => {
             const isStar = watchlist.includes(row.symbol);
             const sigColor = row.signalClass.includes('AL')
-              ? row.isEarly
-                ? 'text-sky-400'
-                : 'text-emerald-500'
+              ? 'text-emerald-500'
               : row.signalClass.includes('SAT')
-              ? row.isEarly
-                ? 'text-amber-500'
-                : 'text-rose-500'
+              ? 'text-rose-500'
               : 'text-slate-400';
 
             return (
@@ -1029,13 +1029,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   <td
                     className={`px-2.5 py-2 font-bold ${
                       r.signalClass.includes('AL')
-                        ? r.isEarly
-                          ? 'text-sky-400'
-                          : 'text-emerald-500'
+                        ? 'text-emerald-500'
                         : r.signalClass.includes('SAT')
-                        ? r.isEarly
-                          ? 'text-amber-500'
-                          : 'text-rose-500'
+                        ? 'text-rose-500'
                         : 'text-slate-400'
                     }`}
                   >

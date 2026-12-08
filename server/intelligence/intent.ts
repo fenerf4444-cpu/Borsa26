@@ -23,6 +23,8 @@ export interface ResolvedQuery {
   symbols: string[];
   primarySymbol: string | null;
   marketType: 'SPOT' | 'PERP_RESEARCH';
+  scanRequested: boolean;
+  bidirectionalRequested: boolean;
   positionHint: {
     symbol: string | null;
     entryPrice: number | null;
@@ -41,7 +43,7 @@ const KNOWN_TICKERS = new Set([
   'ICP', 'STX', 'IMX', 'GRT', 'THETA', 'XTZ', 'EOS', 'FLOW', 'KAVA', 'CHZ',
   'HYPE', 'BONK', 'PENGU', 'TRUMP', 'BERA', 'VIRTUAL', 'MOVE', 'PNUT', 'CAKE',
   'KAS', 'EIGEN', 'STRK', 'ZK', 'ARKM', 'ORDI', 'SATS', 'FLOKI', 'BOME',
-  'NOT', 'DOGS', 'POPCAT', 'NEIRO', 'TURBO', 'PEPE',
+  'NOT', 'DOGS', 'POPCAT', 'NEIRO', 'TURBO', 'APE', 'PIXEL', 'WOO', 'GMX',
 ]);
 
 const NON_TICKER_WORDS = new Set([
@@ -59,7 +61,9 @@ export function normalizeTr(input: string): string {
     .replace(/ğ/g, 'g')
     .replace(/ü/g, 'u')
     .replace(/ö/g, 'o')
-    .replace(/ç/g, 'c');
+    .replace(/ç/g, 'c')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function extractExplicitTimeframe(norm: string): Timeframe | null {
@@ -124,9 +128,13 @@ export function resolveCommanderQuery(params: {
   const msgSymbols = extractSymbolsFromMessage(params.message);
   const explicitTf = params.explicitTimeframe || extractExplicitTimeframe(norm);
 
+  const bidirectionalRequested =
+    /\b(long\s*(?:ve|yada|ya\s*da|veya|\/|-)?\s*short|short\s*(?:ve|yada|ya\s*da|veya|\/|-)?\s*long|farketmez|fark\s*etmez|cift\s*yon|iki\s*yon|vadeli|futures|perp|kaldirac|short|long)\b/.test(
+      norm
+    );
+
   const marketType: 'SPOT' | 'PERP_RESEARCH' =
-    params.explicitMarketType ||
-    (/\b(vadeli|futures|perp|kaldirac|short|long)\b/.test(norm) ? 'PERP_RESEARCH' : 'SPOT');
+    params.explicitMarketType || (bidirectionalRequested ? 'PERP_RESEARCH' : 'SPOT');
 
   // Extract position hints like "SOL aldim 150"
   const entryMatch = params.message.match(/(?:aldım|aldim|giris|giriş|maliyet|@)\s*[:=]?\s*\$?(\d+(?:[.,]\d+)?)/i);
@@ -134,17 +142,43 @@ export function resolveCommanderQuery(params: {
   const entryPrice = entryMatch ? Number(entryMatch[1].replace(',', '.')) : null;
   const quantity = qtyMatch ? Number(qtyMatch[1].replace(',', '.')) : null;
 
+  const asksScalp =
+    /\b(scalp|skalp|vur\s*-?\s*kac|vurkac|girip\s*cik\w*|g[i]?rip\s*kar\s*al\w*|kar\s*al\w*\s*cik\w*|hizli\s*(?:bir\s*)?(?:sekilde|sekilide)?\s*(?:al\s*sat|islem|firsat|gir\w*)|kisa\s*vade(?:li)?|dakikalik)\b/.test(
+      norm
+    );
+
+  const asksAllMarketScan =
+    /\b(tum\s*(?:token|coin|piyasa)\w*|butun\s*(?:token|coin)\w*|hepsini\s*tara|piyasayi\s*tara|tokenleri\w*|coinleri\w*|altcoinleri\w*|listele|sirala|guven\s*sira\w*|en\s*uygun|en\s*ugun|en\s*iyi\s*(?:token|coin|islem|firsat)|en\s*guclu\s*(?:coin|token)|hangi\s*coin|hangi\s*token|ne\s*alayim|ne\s*alinir|takip\s*etmeliyim|tarama|tara|onerin\s*ne)\b/.test(
+      norm
+    );
+
+  const asksPositionReview =
+    Boolean(params.positionId) ||
+    /\b(aldim|tutmali|pozisyonum|stop.*degistir|kar.*koru|kapatayim|satayim mi|zarar.*kes|maliyetim|elimde var)\b/.test(
+      norm
+    );
+
   let intent: V2Intent = 'SYMBOL_REVIEW';
 
-  if (
-    params.positionId ||
-    /\b(aldim|tutmali|pozisyon|stop.*degistir|kar.*koru|kapatayim|satayim mi|zarar.*kes|maliyetim|elimde var)\b/.test(norm)
-  ) {
+  if (asksPositionReview && !asksAllMarketScan && !asksScalp) {
     intent = 'POSITION_REVIEW';
   } else if (/\b(karsilastir|hangisi daha|mi yoksa|vs)\b/.test(norm) && msgSymbols.length >= 2) {
     intent = 'COMPARE';
-  } else if (/\b(kalibrasyon|basari orani|son 30 gun|walk-forward|gecmis performans)\b/.test(norm)) {
+  } else if (/\b(kalibrasyon|basari orani|son 30 gun|walk-forward|gecmis performans)\b/.test(norm) && !asksAllMarketScan) {
     intent = 'CALIBRATION';
+  } else if (asksScalp || (asksAllMarketScan && (bidirectionalRequested || explicitTf === '1m' || explicitTf === '5m'))) {
+    intent = 'SCALP';
+  } else if (/\b(dip donusu|dip|tepe|reversal|donus|ucuz kalmis)\b/.test(norm) && (msgSymbols.length === 0 || asksAllMarketScan)) {
+    intent = 'REVERSAL';
+  } else if (/\b(kirilim|breakout|sikisma|patlama)\b/.test(norm) && (msgSymbols.length === 0 || asksAllMarketScan)) {
+    intent = 'BREAKOUT';
+  } else if (/\b(swing|haftalik|birkac gun|orta vade)\b/.test(norm) && (msgSymbols.length === 0 || asksAllMarketScan)) {
+    intent = 'SWING';
+  } else if (asksAllMarketScan && msgSymbols.length === 0) {
+    intent = 'DAY';
+  } else if (asksAllMarketScan) {
+    // e.g. user mentioned macro/BTC context while explicitly asking to scan & list all tokens
+    intent = 'DAY';
   } else if (/\b(neden|acikla|hangi indikator|karsi cikiyor|sebep)\b/.test(norm)) {
     intent = 'EXPLAIN';
   } else if (
@@ -153,24 +187,19 @@ export function resolveCommanderQuery(params: {
     )
   ) {
     intent = 'MARKET_REGIME';
-  } else if (/\b(scalp|hizli al sat|hizli firsat|kisa vade|dakikalik)\b/.test(norm)) {
-    intent = 'SCALP';
-  } else if (/\b(dip donusu|dip|tepe|reversal|donus|ucuz kalmis)\b/.test(norm)) {
-    intent = 'REVERSAL';
-  } else if (/\b(kirilim|breakout|sikisma|patlama)\b/.test(norm)) {
-    intent = 'BREAKOUT';
-  } else if (/\b(swing|haftalik|birkac gun|orta vade)\b/.test(norm)) {
-    intent = 'SWING';
   } else if (/\b(uzun vade|hodl|aylik|yatirim)\b/.test(norm)) {
     intent = 'POSITION';
-  } else if (
-    /\b(en yuksek|firsat|hangi coin|ne alayim|ne alinir|takip etmeliyim|tarama|tara|onerin ne)\b/.test(norm) &&
-    msgSymbols.length === 0
-  ) {
-    intent = 'DAY';
   } else if (msgSymbols.length >= 2) {
     intent = 'COMPARE';
   }
+
+  const scanRequested =
+    intent === 'SCALP' ||
+    intent === 'DAY' ||
+    intent === 'REVERSAL' ||
+    intent === 'BREAKOUT' ||
+    intent === 'SWING' ||
+    asksAllMarketScan;
 
   // Timeframe selection: explicit > intent default > activeTimeframe (never let chart 1h override SCALP 5m!)
   let decisionTimeframe: Timeframe = '1h';
@@ -183,8 +212,8 @@ export function resolveCommanderQuery(params: {
     triggerTimeframe = '1m';
     htfTimeframes = ['15m', '1h', '4h'];
     timeframeReason = explicitTf
-      ? `İstediğin ${explicitTf} kısa vade görünümü incelendi.`
-      : 'Hızlı al-sat sorusu olduğu için 5 dakikalık ana görünüm ile 15 dakika / 1 saat / 4 saatlik üst yön birlikte kontrol edildi.';
+      ? `İstediğin ${explicitTf} kısa vade görünümü makro, formasyon ve indikatörlerle birlikte incelendi.`
+      : 'Hızlı al-sat (scalp / vur-kaç) taraması için 5 dakikalık tetik ile 15 dk / 1 sa / 4 sa yön, grafik formasyonları ve makro veri birlikte kontrol edildi.';
   } else if (intent === 'DAY' || intent === 'BREAKOUT') {
     decisionTimeframe = explicitTf || '15m';
     triggerTimeframe = '5m';
@@ -219,13 +248,15 @@ export function resolveCommanderQuery(params: {
       : `Ekrandaki ${decisionTimeframe} zaman dilimi ile 4 saatlik / günlük büyük tablo birlikte kontrol edildi.`;
   }
 
-  // Symbol resolution: position > explicit > message > ("bu coin" ? activeSymbol : null)
+  // Symbol resolution: for multi-token scan queries keep symbols empty unless user explicitly forced one
   const refersToActiveCoin = /\b(bu coin|bu parite|aktif coin|ekrandaki)\b/.test(norm);
   let symbols: string[] = [];
   if (intent === 'POSITION_REVIEW' && params.positionSymbol) {
     symbols = [params.positionSymbol];
   } else if (params.explicitSymbol) {
     symbols = [params.explicitSymbol.toUpperCase().replace(/[^A-Z0-9]/g, '')];
+  } else if (scanRequested && asksAllMarketScan) {
+    symbols = [];
   } else if (msgSymbols.length > 0) {
     symbols = msgSymbols;
   } else if (
@@ -244,11 +275,13 @@ export function resolveCommanderQuery(params: {
     symbols,
     primarySymbol: symbols[0] || null,
     marketType,
+    scanRequested,
+    bidirectionalRequested,
     positionHint: {
       symbol: params.positionSymbol || msgSymbols[0] || null,
       entryPrice: Number.isFinite(entryPrice) ? entryPrice : null,
       quantity: Number.isFinite(quantity) ? quantity : null,
-      side: /\bshort\b/.test(norm) ? 'SHORT' : 'LONG',
+      side: /\bshort\b/.test(norm) && !/\blong\b/.test(norm) ? 'SHORT' : 'LONG',
     },
   };
 }

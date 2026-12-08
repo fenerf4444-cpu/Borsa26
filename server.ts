@@ -13,6 +13,8 @@ import {
   validateCommanderLlmResponse,
 } from './server/intelligence/commanderValidator';
 import { registerAiCommanderRoutes } from './server/ai/routes';
+import { resolveCommanderQuery } from './server/intelligence/intent';
+import { runOpportunityScan, ScanCandidate } from './server/intelligence/scanner';
 import { loadAuthRuntimeConfig, setupAuthGate } from './server/auth/gate';
 import {
   ArchiveIngestRequestSchema,
@@ -1185,6 +1187,47 @@ export async function startServer() {
           .join(' | ')
       : 'Yok';
 
+    const lastUserMessage = [...sanitizedMessages].reverse().find((m: { role: string }) => m.role === 'user')?.text || '';
+    const resolvedChatIntent = resolveCommanderQuery({
+      message: lastUserMessage,
+      activeSymbol: symbol,
+    });
+    const isMarketScalpScanQuery = resolvedChatIntent.scanRequested && resolvedChatIntent.symbols.length === 0;
+
+    let marketScanLines = '';
+    if (isMarketScalpScanQuery) {
+      try {
+        const scanMode =
+          resolvedChatIntent.intent === 'SCALP'
+            ? 'SCALP'
+            : resolvedChatIntent.intent === 'REVERSAL'
+            ? 'REVERSAL'
+            : resolvedChatIntent.intent === 'SWING'
+            ? 'SWING'
+            : 'DAY';
+        const scanMarket = 'PERP_RESEARCH' as const;
+        const scanRes = await runOpportunityScan(scanMode, 8, 10_000_000, scanMarket);
+        const combined: Array<{ tag: string; c: ScanCandidate }> = [
+          ...scanRes.candidates.map((c) => ({ tag: 'ONAYLI SCALP', c })),
+          ...scanRes.watchCandidates.slice(0, Math.max(0, 8 - scanRes.candidates.length)).map((c) => ({ tag: 'KOŞULLU İZLEME', c })),
+        ]
+          .sort((a, b) => b.c.confidence - a.c.confidence || b.c.researchRank - a.c.researchRank)
+          .slice(0, 8);
+
+        if (combined.length > 0) {
+          marketScanLines = [
+            `6. CANLI ÇOKLU TOKEN TARAMA SONUÇLARI (${scanRes.evaluatedCount} Token · ${scanRes.timeframe} · Güven Sırasına Göre):`,
+            ...combined.map(
+              ({ tag, c }, idx) =>
+                `#${idx + 1} ${c.symbol.replace('USDT', '')} [${c.direction} · ${tag} · Güven %${c.confidence} · Puan ${c.unifiedScore}/100] | Fiyat=$${c.price} | Giriş=$${c.plan.entryLow ?? c.price}-$${c.plan.entryHigh ?? c.price} | TP1=$${c.plan.tp1 ?? '—'} | TP2=$${c.plan.tp2 ?? '—'} | Stop=$${c.plan.stop ?? '—'} | Net R:R=${c.netRR ?? '—'}x | Süre=${c.scalpHoldTr} | Formasyon=${c.topFormation || 'Yok'} | İndikatör=${c.indicatorSummaryTr} | Makro=${c.macroAlignmentTr}${c.cautionNote ? ` | Not=${c.cautionNote}` : ''}`
+            ),
+          ].join('\n');
+        }
+      } catch {
+        // continue with regular bot context if bulk scan fails transiently
+      }
+    }
+
     const liveContextBlock = [
       `1. ÖNCELİKLİ MAKRO VERİLER (TAM SET):`,
       `- Makro Ton & Rejim: ${String(macro.marketTone || 'NÖTR')} | Makro Skor: ${macro.macroScore ?? '—'}/100 | Rejim: ${String(macro.regimeTitle || '—')} | Çarpan: ×${macro.multiplier ?? '1.00'} (${String(macro.status || 'NÖTR')})`,
@@ -1223,6 +1266,7 @@ export async function startServer() {
       ``,
       `5. HESAPLANMIŞ İŞLEM SEVİYELERİ:`,
       `- Yön: ${String(tradePlan.direction || 'BEKLE')} | Giriş: $${Number(tradePlan.entry || price)} (Retest Bölgesi: $${Number(tradePlan.retestZoneLow || 0)} - $${Number(tradePlan.retestZoneHigh || 0)}) | TP1: $${Number(tradePlan.tp1 || 0)} | TP2: $${Number(tradePlan.tp2 || 0)} | TP3: $${Number(tradePlan.tp3 || 0)} | İptal(SL): $${Number(tradePlan.stopLoss || 0)} | R:R=${Number(tradePlan.riskReward || 0)}`,
+      marketScanLines,
     ]
       .filter(Boolean)
       .join('\n');
@@ -1231,7 +1275,9 @@ export async function startServer() {
       .map((m: { role: string; text: string }) => `${m.role === 'user' ? 'KULLANICI' : 'NEXUS BOT'}: ${m.text}`)
       .join('\n\n');
 
-    const fullPrompt = `${liveContextBlock}\n\nSOHBET GEÇMİŞİ VE SORU:\n${conversationTranscript}\n\nNEXUS BOT olarak yukarıdaki sıraya göre önce tüm makro verileri, sonra indikatör ve alt indikatör grafiklerini profesyonel trader bakışıyla yorumla ve sonunda SADECE net Giriş, TP1, TP2 ve TP3 seviyelerini ver:`;
+    const fullPrompt = marketScanLines
+      ? `${liveContextBlock}\n\nSOHBET GEÇMİŞİ VE SORU:\n${conversationTranscript}\n\nKULLANICI TÜM TOKENLERDE LONG/SHORT SCALP ("VUR-KAÇ") TARAMASI İSTEDİ. Önce makro ortamı 1-2 cümlede özetle, sonra bölüm 6'daki canlı tarama sonuçlarını GÜVEN SIRALAMASINA göre (#1, #2, #3...) LONG/SHORT yönü, formasyon+indikatör dayanağı, Giriş, Hızlı TP1, TP2 ve Stop seviyeleriyle listele:`
+      : `${liveContextBlock}\n\nSOHBET GEÇMİŞİ VE SORU:\n${conversationTranscript}\n\nNEXUS BOT olarak yukarıdaki sıraya göre önce tüm makro verileri, sonra indikatör ve alt indikatör grafiklerini profesyonel trader bakışıyla yorumla ve sonunda SADECE net Giriş, TP1, TP2 ve TP3 seviyelerini ver:`;
 
     let lastErr: unknown = null;
     const candidateModels = [
@@ -1239,6 +1285,22 @@ export async function startServer() {
       NEXUS_CONFIG.aiModels.primary,
       NEXUS_CONFIG.aiModels.fallback,
     ];
+
+    const systemInstructionText = marketScanLines
+      ? 'Sen kurumsal düzeyde eğitilmiş profesyonel bir kripto vadeli işlem quant trader ve NEXUS QE AI Botusun. Kullanıcı çoklu token scalp ("vur-kaç", Long veya Short farketmez) taraması istediği için bölüm 6\'da verilen gerçek zamanlı tarama sonuçlarını kullan. Uydurma coin veya fiyat yazma.\n' +
+        '1) İlk paragrafta genel makro tabloyu (BTC.D, USDT.D, Risk-On/Off, F&G) kısaca özetle.\n' +
+        '2) Ardından taranan tokenleri GÜVEN SIRALAMASINA göre (#1, #2, #3...) listele. Her satır/madde için: Token adı, Yön (LONG/SHORT), Güven %, Formasyon/İndikatör/Makro özeti, Giriş, Hızlı TP1 (Kâr Al-Çık), TP2, Stop ve Net R:R bilgisini net ver.\n' +
+        'Türkçe, net ve profesyonel yanıt ver.'
+      : 'Sen kurumsal düzeyde eğitilmiş profesyonel bir kripto vadeli işlem quant trader ve NEXUS QE AI Botusun. HER YANITINDA KESİNLİKLE ŞU SIRA VE DİSİPLİNİ İZLE:\n' +
+        '1) ÖNCE MAKRO OKUMA: Tüm makro verileri (BTC.D, USDT.D, DXY, Likidite Nabzı, Rotasyon Fazı, Horizon 1D/1W/1M, Korelasyonlar, Balina/Türev akışı) okuyup piyasanın risk iştahını ve sermaye yönünü 1-2 keskin cümlede özetle.\n' +
+        '2) SONRA İNDİKATÖR VE ALT GRAFİK OKUMASI: Fiyat grafiğindeki ana göstergeleri (Ichimoku Kumo + TTM Squeeze + QQE, UT Bot/Supertrend, POC/Destek-Direnç, 100+ mum formasyonları) ve alt indikatör grafiklerini (Composite Reversal tepe/dip, TDI Pro uyumsuzluk, STC, Smart Flow/CVD, FlowPulse) çapraz okuyup profesyonel trader gözüyle kaliteli, çelişki/teyitleri yakalayan 2-3 kısa teknik tespit yaz.\n' +
+        '3) SONUÇ BÖLÜMÜ (SADECE SEVİYELER): Yorumun sonunda gereksiz uzatma, dolgu paragrafı veya ekstra kalabalık olmadan SADECE şu 4 satırlık net planı ver:\n' +
+        'Durum/Yön: [AL / SAT veya BEKLE (Koşullu Tetik)]\n' +
+        'Giriş: $...\n' +
+        'TP1: $...\n' +
+        'TP2: $...\n' +
+        'TP3: $...\n' +
+        'ASİMETRİK GÜVENLİK KURALI: Deterministik karar BEKLE iken asla aktif piyasa AL veya SAT emri uydurma; giriş satırında "Koşullu Tetik ($...)" yazarak teknik tetik seviyesini ve TP1/TP2/TP3 hedeflerini paylaş. KALİBRASYON YOK ise uydurma kazanma yüzdesi yazma. Türkçe, net, sıfır gevezelik ve profesyonel trader tonuyla yanıt ver.';
 
     for (let attempt = 0; attempt < candidateModels.length; attempt++) {
       const modelId = candidateModels[attempt];
@@ -1248,17 +1310,7 @@ export async function startServer() {
           model: modelId,
           contents: fullPrompt,
           config: {
-            systemInstruction:
-              'Sen kurumsal düzeyde eğitilmiş profesyonel bir kripto vadeli işlem quant trader ve NEXUS QE AI Botusun. HER YANITINDA KESİNLİKLE ŞU SIRA VE DİSİPLİNİ İZLE:\n' +
-              '1) ÖNCE MAKRO OKUMA: Tüm makro verileri (BTC.D, USDT.D, DXY, Likidite Nabzı, Rotasyon Fazı, Horizon 1D/1W/1M, Korelasyonlar, Balina/Türev akışı) okuyup piyasanın risk iştahını ve sermaye yönünü 1-2 keskin cümlede özetle.\n' +
-              '2) SONRA İNDİKATÖR VE ALT GRAFİK OKUMASI: Fiyat grafiğindeki ana göstergeleri (Ichimoku Kumo + TTM Squeeze + QQE, UT Bot/Supertrend, POC/Destek-Direnç, 100+ mum formasyonları) ve alt indikatör grafiklerini (Composite Reversal tepe/dip, TDI Pro uyumsuzluk, STC, Smart Flow/CVD, FlowPulse) çapraz okuyup profesyonel trader gözüyle kaliteli, çelişki/teyitleri yakalayan 2-3 kısa teknik tespit yaz.\n' +
-              '3) SONUÇ BÖLÜMÜ (SADECE SEVİYELER): Yorumun sonunda gereksiz uzatma, dolgu paragrafı veya ekstra kalabalık olmadan SADECE şu 4 satırlık net planı ver:\n' +
-              'Durum/Yön: [AL / SAT veya BEKLE (Koşullu Tetik)]\n' +
-              'Giriş: $...\n' +
-              'TP1: $...\n' +
-              'TP2: $...\n' +
-              'TP3: $...\n' +
-              'ASİMETRİK GÜVENLİK KURALI: Deterministik karar BEKLE iken asla aktif piyasa AL veya SAT emri uydurma; giriş satırında "Koşullu Tetik ($...)" yazarak teknik tetik seviyesini ve TP1/TP2/TP3 hedeflerini paylaş. KALİBRASYON YOK ise uydurma kazanma yüzdesi yazma. Türkçe, net, sıfır gevezelik ve profesyonel trader tonuyla yanıt ver.',
+            systemInstruction: systemInstructionText,
             ...(modelId === NEXUS_CONFIG.aiModels.primary
               ? {
                   thinkingConfig: {

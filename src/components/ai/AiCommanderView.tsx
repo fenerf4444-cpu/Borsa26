@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BellRing,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -12,17 +13,25 @@ import {
   Radar,
   RefreshCw,
   Send,
-  ShieldAlert,
   ShieldCheck,
+  Trash2,
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import { IndicatorParams, LayerWeights, SignalAssessment, Timeframe } from '../../types/nexus';
+import {
+  CommanderTrackedTrade,
+  IndicatorParams,
+  LayerWeights,
+  SignalAssessment,
+  TfDirectionSignal,
+  Timeframe,
+} from '../../types/nexus';
 import {
   AiStatusResponse,
   ClientEngineContext,
   CommanderChatResponse,
   PositionRecord,
+  ScanCandidate,
   ScanJobResult,
   changePassword,
   createPosition,
@@ -37,11 +46,20 @@ import {
   updatePosition,
 } from '../../services/aiCommander';
 
+export type CommanderTradeDraft = Omit<
+  CommanderTrackedTrade,
+  'id' | 'status' | 'createdAt' | 'lastPrice' | 'lastCheckedAt'
+> & { currentPrice?: number };
+
 interface AiCommanderViewProps {
   symbol: string;
   timeframe: Timeframe;
   currentPrice: number;
   assessment?: SignalAssessment | null;
+  trackedTrades?: CommanderTrackedTrade[];
+  onTrackTrade?: (draft: CommanderTradeDraft) => CommanderTrackedTrade;
+  onCloseTrackedTrade?: (id: string) => void;
+  onRemoveTrackedTrade?: (id: string) => void;
   onApplyAiCalibration?: (patch: {
     weights: LayerWeights;
     indicatorParams: IndicatorParams;
@@ -60,6 +78,63 @@ function formatMoney(p: number | null | undefined): string {
   if (p >= 1) return `$${p.toFixed(4)}`;
   if (p >= 0.01) return `$${p.toFixed(5)}`;
   return `$${p.toFixed(6)}`;
+}
+
+function renderColoredDirectionText(text: string): React.ReactNode {
+  if (!text) return null;
+  const regex =
+    /(?<![A-ZÇĞİÖŞÜa-zçğıöşü])(GÜÇLÜ AL|ERKEN AL|GÜÇLÜ SAT|ERKEN SAT|LONG|SHORT|AL|SAT)(?![A-ZÇĞİÖŞÜa-zçğıöşü])/g;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let k = 0;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    const isGreen = token === 'AL' || token === 'LONG' || token === 'GÜÇLÜ AL' || token === 'ERKEN AL';
+    parts.push(
+      <span
+        key={`tok-${k++}`}
+        className={isGreen ? 'text-emerald-500 font-bold' : 'text-rose-500 font-bold'}
+      >
+        {token}
+      </span>
+    );
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return parts;
+}
+
+function calcStopRiskPct(entry: number | null | undefined, stop: number | null | undefined): number | null {
+  if (!entry || !stop || entry <= 0 || stop <= 0) return null;
+  return Number(((Math.abs(entry - stop) / entry) * 100).toFixed(2));
+}
+
+function renderTfStrip(tfSignals?: TfDirectionSignal[]) {
+  if (!tfSignals || tfSignals.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono tabular-nums">
+      <span className="text-slate-500 dark:text-slate-400 font-sans font-semibold">Zamansallık:</span>
+      {tfSignals.map((item) => {
+        const cls =
+          item.signal === 'AL'
+            ? 'text-emerald-500 border-emerald-500/30 bg-emerald-500/10'
+            : item.signal === 'SAT'
+            ? 'text-rose-500 border-rose-500/30 bg-rose-500/10'
+            : 'text-slate-500 dark:text-slate-400 border-slate-300/60 dark:border-slate-700 bg-slate-100/60 dark:bg-slate-800/40';
+        return (
+          <span key={item.tf} className={`px-1.5 py-0.5 rounded border font-bold ${cls}`}>
+            {item.tf} {item.signal}
+          </span>
+        );
+      })}
+    </div>
+  );
 }
 
 function decisionHeadlineTr(decision: string): { label: string; tone: 'good' | 'watch' | 'warn' | 'info' } {
@@ -82,27 +157,6 @@ function decisionHeadlineTr(decision: string): { label: string; tone: 'good' | '
     case 'BEKLE':
     default:
       return { label: 'Şu An Beklemek En Güvenlisi', tone: 'warn' };
-  }
-}
-
-function directionLabelTr(dir: 'LONG' | 'SHORT' | 'NO_TRADE'): string {
-  if (dir === 'LONG') return 'Yükseliş Beklentisi';
-  if (dir === 'SHORT') return 'Düşüş Beklentisi';
-  return 'Şu An İşlem Önerilmiyor';
-}
-
-function classificationLabelTr(c: string): string {
-  switch (c) {
-    case 'ACTIONABLE_RESEARCH':
-      return 'Fırsat Uygun';
-    case 'WATCH':
-      return 'İzlemeye Uygun';
-    case 'VETOED':
-      return 'Beklemede Kal';
-    case 'DATA_MISSING':
-      return 'Veri Eksik';
-    default:
-      return 'Değerlendirildi';
   }
 }
 
@@ -132,6 +186,10 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
   timeframe,
   currentPrice,
   assessment,
+  trackedTrades = [],
+  onTrackTrade,
+  onCloseTrackedTrade,
+  onRemoveTrackedTrade,
   onApplyAiCalibration,
   weakPasswordWarning,
   onOpenCoinChart,
@@ -139,12 +197,12 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
   const shortCoin = symbol.replace('USDT', '');
 
   const QUICK_PROMPTS = [
+    'Tüm tokenleri makro, formasyon ve indikatörlerle tara; Long/Short farketmez en uygun vur-kaç scalp fırsatlarını güven sıralamasına göre listele',
     `${shortCoin} şu an alınır mı, yoksa beklemek mi iyi?`,
     'Bugün genel piyasa nasıl, yön nereye gidiyor?',
     'Şu anda yükselme potansiyeli en güçlü coinler hangileri?',
     'Hızlı kısa vadeli işlem fırsatı var mı?',
     'Dipten dönüş sinyali veren coin var mı?',
-    'Sert düşüş veya tuzak riski var mı?',
   ];
 
   const [subTab, setSubTab] = useState<CommanderSubTab>('CHAT');
@@ -153,12 +211,14 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
   const [question, setQuestion] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [chatHistory, setChatHistory] = useState<Array<{ q: string; res: CommanderChatResponse }>>([]);
+  const [chatHistory, setChatHistory] = useState<
+    Array<{ q: string; res?: CommanderChatResponse; trackedNotice?: CommanderTrackedTrade }>
+  >([]);
   const [expandedExperts, setExpandedExperts] = useState<Record<number, boolean>>({});
 
   // Radar state
-  const [scanMode, setScanMode] = useState<'SCALP' | 'DAY' | 'SWING' | 'REVERSAL'>('DAY');
-  const [scanMarketType, setScanMarketType] = useState<'SPOT' | 'PERP_RESEARCH'>('SPOT');
+  const [scanMode, setScanMode] = useState<'SCALP' | 'DAY' | 'SWING' | 'REVERSAL'>('SCALP');
+  const [scanMarketType, setScanMarketType] = useState<'SPOT' | 'PERP_RESEARCH'>('PERP_RESEARCH');
   const [scanLoading, setScanLoading] = useState(false);
   const [scanResult, setScanResult] = useState<ScanJobResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -206,9 +266,197 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
     loadAll();
   }, []);
 
+  const buildDraftFromCandidate = (c: ScanCandidate): CommanderTradeDraft => {
+    const entry =
+      c.plan.entryLow && c.plan.entryHigh
+        ? Number(((c.plan.entryLow + c.plan.entryHigh) / 2).toFixed(6))
+        : c.plan.entryLow || c.price;
+    const isLong = c.direction !== 'SHORT';
+    const tp1 = c.plan.tp1 || Number((entry * (isLong ? 1.012 : 0.988)).toFixed(6));
+    const stopLoss = c.plan.stop || Number((entry * (isLong ? 0.992 : 1.008)).toFixed(6));
+    const conf = Math.round(c.confidence);
+    return {
+      symbol: c.symbol,
+      side: isLong ? 'LONG' : 'SHORT',
+      timeframe: c.timeframe,
+      marketType: c.marketType,
+      entryPrice: entry,
+      tp1,
+      tp2: c.plan.tp2 || null,
+      stopLoss,
+      confidence: conf,
+      riskPct: c.riskPct ?? Math.max(4, Math.min(95, 100 - conf)),
+      currentPrice: c.price,
+      note: c.topFormation || undefined,
+    };
+  };
+
+  const handleTrackCandidate = (c: ScanCandidate) => {
+    if (!onTrackTrade) return;
+    const created = onTrackTrade(buildDraftFromCandidate(c));
+    setChatHistory((prev) => [{ q: `${c.symbol.replace('USDT', '')} ${created.side} işleme girdim`, trackedNotice: created }, ...prev]);
+  };
+
+  const handleTrackSnapshot = (snap: CommanderChatResponse['snapshot']) => {
+    if (!onTrackTrade) return;
+    const entry =
+      snap.plan.entryLow && snap.plan.entryHigh
+        ? Number(((snap.plan.entryLow + snap.plan.entryHigh) / 2).toFixed(6))
+        : snap.plan.entryLow || snap.price;
+    const isLong =
+      snap.plan.direction === 'LONG'
+        ? true
+        : snap.plan.direction === 'SHORT'
+        ? false
+        : !(assessment?.symbol === snap.symbol && assessment.finalClass.includes('SAT'));
+    const tp1 = snap.plan.tp1 || Number((entry * (isLong ? 1.012 : 0.988)).toFixed(6));
+    const stopLoss = snap.plan.stop || Number((entry * (isLong ? 0.992 : 1.008)).toFixed(6));
+    const conf = snap.confidence ?? Math.round(assessment?.confidence ?? 65);
+    const created = onTrackTrade({
+      symbol: snap.symbol,
+      side: isLong ? 'LONG' : 'SHORT',
+      timeframe: snap.timeframe,
+      marketType: snap.marketType,
+      entryPrice: entry,
+      tp1,
+      tp2: snap.plan.tp2 || null,
+      stopLoss,
+      confidence: conf,
+      riskPct: snap.riskPct ?? Math.max(4, Math.min(95, 100 - conf)),
+      currentPrice: snap.price,
+    });
+    setChatHistory((prev) => [{ q: `${snap.symbol.replace('USDT', '')} ${created.side} işleme girdim`, trackedNotice: created }, ...prev]);
+  };
+
+  const tryHandleGirdimCommand = (msg: string): CommanderTrackedTrade | null => {
+    if (!onTrackTrade) return null;
+    const lower = msg.toLowerCase();
+    const isEntryIntent = /\b(girdim|işleme girdim|islem girdim|aldım|aldim|işlem açtım|islem actim|short açtım|long açtım|takip et)\b/i.test(
+      lower
+    );
+    if (!isEntryIntent) return null;
+
+    // Collect candidates from latest scan in chat or radar
+    const latestChatWithScan = chatHistory.find((h) => h.res?.scan);
+    const scanObj = latestChatWithScan?.res?.scan || scanResult;
+    const allCands: ScanCandidate[] = scanObj
+      ? [
+          ...scanObj.candidates,
+          ...scanObj.watchCandidates.filter((w) => w.direction !== 'NO_TRADE'),
+        ]
+      : [];
+
+    // 1. Rank reference (#1, #2, 1., 2.)
+    const rankMatch = msg.match(/(?:#|no\.?\s*|sıra\s*)(\d+)|^(\d+)\s*[.)]?\s*(?:girdim|aldım)/i);
+    if (rankMatch && allCands.length > 0) {
+      const idx = Number(rankMatch[1] || rankMatch[2]) - 1;
+      if (idx >= 0 && idx < allCands.length) {
+        return onTrackTrade(buildDraftFromCandidate(allCands[idx]));
+      }
+    }
+
+    // 2. Symbol token in message
+    const stopWords = new Set([
+      'GIRDIM', 'GİRDİM', 'ISLEM', 'İŞLEM', 'ISLEME', 'İŞLEME', 'ALDIM', 'ACTIM', 'AÇTIM',
+      'LONG', 'SHORT', 'AL', 'SAT', 'TAKIP', 'TAKİP', 'ET', 'BEN', 'SU', 'ŞU', 'AN',
+      'DOLARDAN', 'DOLAR', 'USDT', 'FİYATTAN', 'FIYATTAN', 'NE', 'YAPAYIM',
+    ]);
+    const rawTokens = msg.toUpperCase().match(/\b[A-Z0-9]{2,12}\b/g) || [];
+    const matchedTickerToken = rawTokens.find((t) => !stopWords.has(t) && !/^\d+$/.test(t));
+    const parsedSym = matchedTickerToken
+      ? matchedTickerToken.endsWith('USDT')
+        ? matchedTickerToken
+        : `${matchedTickerToken}USDT`
+      : null;
+
+    if (parsedSym) {
+      const candMatch = allCands.find((c) => c.symbol === parsedSym);
+      if (candMatch) {
+        const draft = buildDraftFromCandidate(candMatch);
+        // Check if user specified explicit price or side
+        if (/\b(short|sat)\b/i.test(lower)) draft.side = 'SHORT';
+        else if (/\b(long|al)\b/i.test(lower)) draft.side = 'LONG';
+        const pxMatch = msg.match(/(?:^|\s)(\d+(?:[.,]\d+)?)(?:\s*(?:usd|usdt|dolar|dolardan|\$))?(?:\s|$)/i);
+        const explicitPx = pxMatch ? Number(pxMatch[1].replace(',', '.')) : NaN;
+        if (Number.isFinite(explicitPx) && explicitPx > 0) {
+          draft.entryPrice = explicitPx;
+        }
+        return onTrackTrade(draft);
+      }
+    }
+
+    // 3. Fallback to latest chat snapshot or active chart coin
+    const latestSnap = chatHistory.find((h) => h.res?.snapshot)?.res?.snapshot;
+    const targetSym = parsedSym || (allCands[0]?.symbol ?? latestSnap?.symbol ?? symbol);
+    const matchingCand = allCands.find((c) => c.symbol === targetSym);
+    if (matchingCand && !parsedSym) {
+      return onTrackTrade(buildDraftFromCandidate(matchingCand));
+    }
+
+    const explicitSide: 'LONG' | 'SHORT' | null = /\b(short|sat|düşüş)\b/i.test(lower)
+      ? 'SHORT'
+      : /\b(long|al|yükseliş)\b/i.test(lower)
+      ? 'LONG'
+      : null;
+
+    const pxMatch = msg.match(/(?:^|\s)(\d+(?:[.,]\d+)?)(?:\s*(?:usd|usdt|dolar|dolardan|\$))?(?:\s|$)/i);
+    const explicitPx = pxMatch ? Number(pxMatch[1].replace(',', '.')) : NaN;
+
+    const refSnap = latestSnap && latestSnap.symbol === targetSym ? latestSnap : null;
+    const refPx =
+      Number.isFinite(explicitPx) && explicitPx > 0
+        ? explicitPx
+        : refSnap?.price || (targetSym === symbol && currentPrice > 0 ? currentPrice : 0);
+
+    if (refPx <= 0) return null;
+
+    const side: 'LONG' | 'SHORT' =
+      explicitSide ||
+      (refSnap?.plan.direction === 'SHORT'
+        ? 'SHORT'
+        : refSnap?.plan.direction === 'LONG'
+        ? 'LONG'
+        : assessment?.symbol === targetSym && assessment.finalClass.includes('SAT')
+        ? 'SHORT'
+        : 'LONG');
+
+    const tp1 =
+      refSnap?.plan.tp1 && !explicitPx
+        ? refSnap.plan.tp1
+        : Number((refPx * (side === 'LONG' ? 1.012 : 0.988)).toFixed(6));
+    const stopLoss =
+      refSnap?.plan.stop && !explicitPx
+        ? refSnap.plan.stop
+        : Number((refPx * (side === 'LONG' ? 0.992 : 1.008)).toFixed(6));
+    const conf = refSnap?.confidence ?? Math.round(assessment?.confidence ?? 68);
+
+    return onTrackTrade({
+      symbol: targetSym,
+      side,
+      timeframe: refSnap?.timeframe || timeframe,
+      marketType: side === 'SHORT' ? 'PERP_RESEARCH' : 'SPOT',
+      entryPrice: refPx,
+      tp1,
+      tp2: refSnap?.plan.tp2 || Number((refPx * (side === 'LONG' ? 1.022 : 0.978)).toFixed(6)),
+      stopLoss,
+      confidence: conf,
+      riskPct: refSnap?.riskPct ?? Math.max(4, Math.min(95, 100 - conf)),
+      currentPrice: refPx,
+    });
+  };
+
   const handleAsk = async (textOverride?: string) => {
     const msg = (textOverride ?? question).trim();
     if (!msg || chatLoading) return;
+
+    const trackedNow = tryHandleGirdimCommand(msg);
+    const alsoAsksQuestion = /\?|ne yapay|durum|analiz|nasıl|nasil|öner|oneri/i.test(msg);
+    if (trackedNow && !alsoAsksQuestion) {
+      setChatHistory((prev) => [{ q: msg, trackedNotice: trackedNow }, ...prev]);
+      if (!textOverride) setQuestion('');
+      return;
+    }
+
     setChatLoading(true);
     setChatError(null);
     try {
@@ -240,7 +488,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
         activeTimeframe: timeframe,
         clientContext,
       });
-      setChatHistory((prev) => [{ q: msg, res }, ...prev]);
+      setChatHistory((prev) => [{ q: msg, res, trackedNotice: trackedNow || undefined }, ...prev]);
       if (!textOverride) setQuestion('');
       if (res.calibrationUpdate && onApplyAiCalibration) {
         onApplyAiCalibration({
@@ -251,7 +499,11 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       }
       fetchAiStatus().then(setStatus).catch(() => {});
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Şu an yanıt alınamadı, lütfen tekrar deneyin.');
+      if (trackedNow) {
+        setChatHistory((prev) => [{ q: msg, trackedNotice: trackedNow }, ...prev]);
+      } else {
+        setChatError(err instanceof Error ? err.message : 'Şu an yanıt alınamadı, lütfen tekrar deneyin.');
+      }
     } finally {
       setChatLoading(false);
     }
@@ -409,6 +661,145 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
         })}
       </div>
 
+      {/* Live Background Trade Tracker Strip (TP1 & Stop Alerts across browser) */}
+      {trackedTrades.length > 0 && (subTab === 'CHAT' || subTab === 'RADAR' || subTab === 'POSITIONS') && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+              <BellRing className="h-4 w-4 text-emerald-500" />
+              <span>Arka Plan İşlem Takipçisi ({trackedTrades.filter((t) => t.status === 'OPEN').length} Aktif)</span>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Tarayıcı arka planında 10 sn aralıkla izlenir · TP1 ve Stop yaklaşımında sesli + push uyarı verir
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+            {trackedTrades.slice(0, 9).map((t) => {
+              const isLong = t.side === 'LONG';
+              const pnlPct =
+                t.entryPrice > 0 && t.lastPrice > 0
+                  ? ((isLong ? t.lastPrice - t.entryPrice : t.entryPrice - t.lastPrice) / t.entryPrice) * 100
+                  : 0;
+              const statusLabel =
+                t.status === 'TP1_HIT'
+                  ? 'TP1 Hedefine Ulaşıldı'
+                  : t.status === 'STOP_HIT'
+                  ? 'Stop Tetiklendi'
+                  : t.status === 'CLOSED'
+                  ? 'Kapatıldı'
+                  : t.stopApproachingWarned
+                  ? 'Stop Yaklaştı · Uyarı'
+                  : t.tp1ApproachingWarned
+                  ? 'TP1 Yaklaştı · Kâr Al'
+                  : 'İzleniyor';
+              const statusTone =
+                t.status === 'TP1_HIT' || t.tp1ApproachingWarned
+                  ? 'text-emerald-500'
+                  : t.status === 'STOP_HIT' || t.stopApproachingWarned
+                  ? 'text-rose-500'
+                  : 'text-sky-500';
+
+              const fullSpan = Math.abs(t.tp1 - t.stopLoss);
+              const progressRatio =
+                fullSpan > 0
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          ((isLong ? t.lastPrice - t.stopLoss : t.stopLoss - t.lastPrice) / fullSpan) * 100
+                        )
+                      )
+                    )
+                  : 50;
+
+              return (
+                <div
+                  key={t.id}
+                  className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 p-2.5 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenCoinChart(t.symbol)}
+                        className="font-bold text-slate-900 dark:text-white hover:underline cursor-pointer"
+                      >
+                        {t.symbol.replace('USDT', '')}
+                      </button>
+                      <span className={isLong ? 'text-emerald-500 font-bold' : 'text-rose-500 font-bold'}>
+                        {isLong ? 'AL (LONG)' : 'SAT (SHORT)'}
+                      </span>
+                      <span className="text-[10px] text-slate-400">· {t.timeframe}</span>
+                    </div>
+                    <span className={`text-[11px] font-semibold ${statusTone}`}>{statusLabel}</span>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1 tabular-nums text-[11px]">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Giriş</div>
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">{formatMoney(t.entryPrice)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Anlık</div>
+                      <div className={`font-bold ${pnlPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
+                        {formatMoney(t.lastPrice)} ({pnlPct >= 0 ? '+' : ''}
+                        {pnlPct.toFixed(2)}%)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Satış (TP1)</div>
+                      <div className="font-semibold text-emerald-500">{formatMoney(t.tp1)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Zarar Kes</div>
+                      <div className="font-semibold text-rose-500">{formatMoney(t.stopLoss)}</div>
+                    </div>
+                  </div>
+
+                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        progressRatio >= 50 ? 'bg-emerald-500' : 'bg-rose-500'
+                      }`}
+                      style={{ width: `${progressRatio}%` }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span>
+                      Güven %{t.confidence} · Risk %{t.riskPct}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {t.status === 'OPEN' && onCloseTrackedTrade && (
+                        <button
+                          type="button"
+                          onClick={() => onCloseTrackedTrade(t.id)}
+                          className="text-slate-600 dark:text-slate-300 hover:text-sky-500 font-semibold cursor-pointer"
+                        >
+                          Kapat
+                        </button>
+                      )}
+                      {onRemoveTrackedTrade && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveTrackedTrade(t.id)}
+                          className="inline-flex items-center text-slate-400 hover:text-rose-500 cursor-pointer"
+                          title="Takibi Sil"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* TAB 1: CHAT */}
       {subTab === 'CHAT' && (
         <div className="space-y-4">
@@ -441,7 +832,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                 type="text"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder={`Örn: "${shortCoin} güvenli mi?" veya "SOL aldım 150 dolardan, ne yapayım?"`}
+                placeholder={`Örn: "${shortCoin} güvenli mi?", "#1 girdim" veya "ETH short girdim" (TP1/Stop otomatik takip edilir)`}
                 className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white outline-none focus:border-sky-500"
               />
               <button
@@ -474,131 +865,390 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
           )}
 
           {chatHistory.map((item, idx) => {
-            const r = item.res;
+            if (!item.res && item.trackedNotice) {
+              const tr = item.trackedNotice;
+              const isLong = tr.side === 'LONG';
+              return (
+                <div
+                  key={`tracked_${tr.id}_${idx}`}
+                  className="rounded-xl border border-emerald-500/35 bg-white dark:bg-[#0e1525] p-4 space-y-2 text-xs"
+                >
+                  <div className="text-slate-500 dark:text-slate-400">Komut: {item.q}</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <BellRing className="h-4 w-4 text-emerald-500" />
+                      <span>
+                        {tr.symbol.replace('USDT', '')}{' '}
+                        <span className={isLong ? 'text-emerald-500' : 'text-rose-500'}>
+                          {isLong ? 'AL (LONG)' : 'SAT (SHORT)'}
+                        </span>{' '}
+                        Arka Plan Takibine Alındı
+                      </span>
+                    </div>
+                    <span className="tabular-nums text-slate-500">
+                      Güven %{tr.confidence} · Risk %{tr.riskPct}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-2.5 tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Giriş</div>
+                      <div className="font-bold text-slate-900 dark:text-white">{formatMoney(tr.entryPrice)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Satış (TP1)</div>
+                      <div className="font-bold text-emerald-500">{formatMoney(tr.tp1)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Zarar Kes (Stop)</div>
+                      <div className="font-bold text-rose-500">{formatMoney(tr.stopLoss)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Uyarı Sistemi</div>
+                      <div className="font-semibold text-emerald-500">TP1 &amp; Stop Bildirimi Açık</div>
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            const r = item.res!;
             const verdict = decisionHeadlineTr(r.narrative.decision);
             const verdictColor =
               verdict.tone === 'good'
-                ? 'text-emerald-600 dark:text-emerald-400'
+                ? 'text-emerald-500'
                 : verdict.tone === 'warn'
-                ? 'text-amber-600 dark:text-amber-400'
+                ? 'text-rose-500'
                 : verdict.tone === 'watch'
-                ? 'text-sky-600 dark:text-sky-400'
+                ? 'text-sky-500'
                 : 'text-slate-700 dark:text-slate-200';
             const expertsOpen = Boolean(expandedExperts[idx]);
             const macroH = r.snapshot.macroContext.horizons;
+            const snapConf = r.snapshot.confidence ?? Math.round(assessment?.confidence ?? 65);
+            const snapRisk = r.snapshot.riskPct ?? Math.max(4, Math.min(95, 100 - snapConf));
+            const snapStopRisk =
+              r.snapshot.stopRiskPct ?? calcStopRiskPct(r.snapshot.plan.entryLow || r.snapshot.price, r.snapshot.plan.stop);
+            const snapAlreadyTracked = trackedTrades.some(
+              (t) => t.symbol === r.snapshot.symbol && t.status === 'OPEN'
+            );
 
             return (
-              <div key={`${r.snapshot.id}_${idx}`} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-4 sm:p-5 space-y-4">
-                {/* Clean Header without pill clutter */}
-                <div className="border-b border-slate-200 dark:border-slate-800 pb-3 space-y-1.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Sorun: {item.q}</div>
+              <div key={`${r.snapshot.id}_${idx}`} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-4 sm:p-5 space-y-3.5">
+                {/* Clean Concise Header */}
+                <div className="border-b border-slate-200 dark:border-slate-800 pb-2.5 space-y-1">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div className={`text-base sm:text-lg font-bold ${verdictColor}`}>
-                      {verdict.label}
+                      {renderColoredDirectionText(verdict.label)}
                     </div>
                     <div className="text-xs tabular-nums font-medium text-slate-600 dark:text-slate-300">
                       {r.snapshot.symbol.replace('USDT', '')} · {formatMoney(r.snapshot.price)} · {r.decisionTimeframe} Grafik ·{' '}
-                      {classificationLabelTr(r.snapshot.classification)}
+                      <span className="text-emerald-500 font-semibold">Güven %{snapConf}</span> ·{' '}
+                      <span className="text-rose-500 font-semibold">Risk %{snapRisk}</span>
                     </div>
                   </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {r.timeframeReason}
-                  </div>
+                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-snug">
+                    {renderColoredDirectionText(r.narrative.summaryTr)}
+                  </p>
                 </div>
 
-                {/* Plain Summary */}
-                <p className="text-sm sm:text-[15px] leading-relaxed text-slate-800 dark:text-slate-100">
-                  {r.narrative.summaryTr}
-                </p>
+                {/* Primary Coin Multi-Timeframe AL / SAT Row */}
+                {r.snapshot.tfSignals && r.snapshot.tfSignals.length > 0 && !r.scan && (
+                  <div className="py-1">{renderTfStrip(r.snapshot.tfSignals)}</div>
+                )}
 
                 {/* Macro 4-Horizon Glance when available */}
                 {macroH && (
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300 border-y border-slate-100 dark:border-slate-800/80 py-2">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">Genel Piyasa Yönü:</span>
-                    <span>4 Saatlik: <strong>{horizonTr(macroH.fourHour?.direction)}</strong></span>
-                    <span>Günlük: <strong>{horizonTr(macroH.daily?.direction)}</strong></span>
-                    <span>Haftalık: <strong>{horizonTr(macroH.weekly?.direction)}</strong></span>
-                    <span>Aylık: <strong>{horizonTr(macroH.monthly?.direction)}</strong></span>
+                    <span>
+                      4 Saatlik:{' '}
+                      <strong className={macroH.fourHour?.direction === 'YUKARI' ? 'text-emerald-500' : macroH.fourHour?.direction === 'AŞAĞI' ? 'text-rose-500' : ''}>
+                        {horizonTr(macroH.fourHour?.direction)}
+                      </strong>
+                    </span>
+                    <span>
+                      Günlük:{' '}
+                      <strong className={macroH.daily?.direction === 'YUKARI' ? 'text-emerald-500' : macroH.daily?.direction === 'AŞAĞI' ? 'text-rose-500' : ''}>
+                        {horizonTr(macroH.daily?.direction)}
+                      </strong>
+                    </span>
+                    <span>
+                      Haftalık:{' '}
+                      <strong className={macroH.weekly?.direction === 'YUKARI' ? 'text-emerald-500' : macroH.weekly?.direction === 'AŞAĞI' ? 'text-rose-500' : ''}>
+                        {horizonTr(macroH.weekly?.direction)}
+                      </strong>
+                    </span>
+                    <span>
+                      Aylık:{' '}
+                      <strong className={macroH.monthly?.direction === 'YUKARI' ? 'text-emerald-500' : macroH.monthly?.direction === 'AŞAĞI' ? 'text-rose-500' : ''}>
+                        {horizonTr(macroH.monthly?.direction)}
+                      </strong>
+                    </span>
                   </div>
                 )}
 
-                {/* Safety warnings in plain Turkish */}
-                {r.snapshot.vetoes.length > 0 && (
-                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-1">
-                    <div className="font-bold flex items-center gap-1.5">
-                      <ShieldAlert className="h-4 w-4 shrink-0" /> Dikkat Edilmesi Gerekenler
-                    </div>
-                    {r.snapshot.vetoes.map((v) => (
-                      <div key={v}>• {v}</div>
-                    ))}
-                  </div>
-                )}
+                {/* Ranked multi-token scan list with Zamansallık AL/SAT, Giriş, Satış, Güven%, Risk%, and Track Button */}
+                {r.scan && (() => {
+                  const rankedItems = [
+                    ...r.scan.candidates.map((c) => ({ ...c, _tier: 'ONAYLI' as const })),
+                    ...r.scan.watchCandidates
+                      .filter((w) => w.direction !== 'NO_TRADE')
+                      .slice(0, Math.max(0, 8 - r.scan.candidates.length))
+                      .map((c) => ({ ...c, _tier: 'KOSULLU' as const })),
+                  ].sort((a, b) => {
+                    if (a._tier !== b._tier) return a._tier === 'ONAYLI' ? -1 : 1;
+                    return b.confidence - a.confidence || b.researchRank - a.researchRank;
+                  });
 
-                {/* Actionable Plain-Language Plan & Risks */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
-                    <div className="font-bold text-sm text-slate-900 dark:text-white">Örnek Yol Haritası</div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Durum</span>
-                      <span className="font-semibold text-slate-900 dark:text-white">{directionLabelTr(r.snapshot.plan.direction)}</span>
+                  if (rankedItems.length === 0) return null;
+
+                  return (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <Radar className="h-4 w-4 text-sky-500" />
+                          Zamansallık, Giriş / Satış, Güven &amp; Risk Sıralaması
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {r.scan.evaluatedCount} token · {r.scan.timeframe} ·{' '}
+                          {r.scan.marketType === 'PERP_RESEARCH' ? 'Long & Short Vadeli' : 'Spot'}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {rankedItems.map((c, cIdx) => {
+                          const isLong = c.direction === 'LONG';
+                          const riskPct = c.riskPct ?? Math.max(4, Math.min(95, 100 - c.confidence));
+                          const stopRiskPct =
+                            c.stopRiskPct ?? calcStopRiskPct(c.plan.entryLow || c.price, c.plan.stop);
+                          const isTracked = trackedTrades.some(
+                            (t) => t.symbol === c.symbol && t.side === (isLong ? 'LONG' : 'SHORT') && t.status === 'OPEN'
+                          );
+                          return (
+                            <div
+                              key={c.candidateId}
+                              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-2 text-xs"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono font-bold text-slate-500 dark:text-slate-400">
+                                    #{cIdx + 1}
+                                  </span>
+                                  <span className="font-bold text-sm text-slate-900 dark:text-white">
+                                    {c.symbol.replace('USDT', '')}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded font-bold text-[11px] ${
+                                      isLong
+                                        ? 'bg-emerald-500/15 text-emerald-500'
+                                        : 'bg-rose-500/15 text-rose-500'
+                                    }`}
+                                  >
+                                    {isLong ? 'AL · LONG' : 'SAT · SHORT'}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-semibold ${
+                                      c._tier === 'ONAYLI' ? 'text-emerald-500' : 'text-amber-500'
+                                    }`}
+                                  >
+                                    {c._tier === 'ONAYLI' ? 'Onaylı' : 'Koşullu'}
+                                  </span>
+                                </div>
+                                <div className="text-right tabular-nums shrink-0 font-mono">
+                                  <span className="font-bold text-emerald-500">Güven %{c.confidence}</span>
+                                  <span className="text-slate-400 mx-1">·</span>
+                                  <span className="font-bold text-rose-500">Risk %{riskPct}</span>
+                                </div>
+                              </div>
+
+                              {/* Multi-timeframe AL / SAT strip */}
+                              {renderTfStrip(c.tfSignals)}
+
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-2 tabular-nums">
+                                <div>
+                                  <div className="text-[10px] text-slate-500">Giriş</div>
+                                  <div className="font-semibold text-slate-900 dark:text-white">
+                                    {c.plan.entryLow ? formatMoney(c.plan.entryLow) : formatMoney(c.price)}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[10px] text-slate-500">Satış / Kâr Al (TP1)</div>
+                                  <div className="font-semibold text-emerald-500">
+                                    {c.plan.tp1 ? formatMoney(c.plan.tp1) : '—'}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[10px] text-slate-500">Zarar Kes (Stop)</div>
+                                  <div className="font-semibold text-rose-500">
+                                    {c.plan.stop ? formatMoney(c.plan.stop) : '—'}
+                                    {stopRiskPct !== null ? ` (-%${stopRiskPct})` : ''}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[10px] text-slate-500">R:R · Süre</div>
+                                  <div className="font-semibold text-slate-900 dark:text-white">
+                                    {c.netRR ? `${c.netRR}x` : '—'} · {c.scalpHoldTr || '10–35 dk'}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="space-y-0.5 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                                {c.topFormation && (
+                                  <div>
+                                    <span className="font-semibold text-slate-800 dark:text-slate-200">Formasyon:</span>{' '}
+                                    {renderColoredDirectionText(c.topFormation)}
+                                  </div>
+                                )}
+                                {c.indicatorSummaryTr && (
+                                  <div>
+                                    <span className="font-semibold text-slate-800 dark:text-slate-200">İndikatör:</span>{' '}
+                                    {renderColoredDirectionText(c.indicatorSummaryTr)}
+                                  </div>
+                                )}
+                                {c.cautionNote && (
+                                  <div className="text-amber-500">Not: {renderColoredDirectionText(c.cautionNote)}</div>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                                <span className="tabular-nums text-slate-500">
+                                  Anlık: {formatMoney(c.price)}
+                                  {c.plan.tp2 ? ` · TP2: ${formatMoney(c.plan.tp2)}` : ''}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {onTrackTrade && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTrackCandidate(c)}
+                                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-semibold cursor-pointer ${
+                                        isTracked
+                                          ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/35'
+                                          : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                                      }`}
+                                    >
+                                      <BellRing className="h-3 w-3" />
+                                      {isTracked ? 'Takipte' : 'Girdim · Takip Et'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenCoinChart(c.symbol)}
+                                    className="font-semibold text-sky-500 hover:underline cursor-pointer"
+                                  >
+                                    Grafik →
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Uygun Alış Aralığı</span>
-                      <span className="font-semibold tabular-nums text-slate-900 dark:text-white">
-                        {r.snapshot.plan.entryLow ? `${formatMoney(r.snapshot.plan.entryLow)} - ${formatMoney(r.snapshot.plan.entryHigh)}` : 'Beklemede'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Zarar Durdurma Sınırı</span>
-                      <span className="font-semibold tabular-nums text-rose-600 dark:text-rose-400">
-                        {r.snapshot.plan.stop ? formatMoney(r.snapshot.plan.stop) : 'Yok'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Kâr Hedefleri</span>
-                      <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {r.snapshot.plan.tp1 ? `1. Hedef ${formatMoney(r.snapshot.plan.tp1)} · 2. Hedef ${formatMoney(r.snapshot.plan.tp2)}` : 'Yok'}
-                      </span>
-                    </div>
-                    {r.snapshot.plan.netRR !== null && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-500 dark:text-slate-400">Kazanç / Risk Dengesi</span>
-                        <span className="font-semibold tabular-nums text-slate-900 dark:text-white">
-                          Kazanç, riskin {r.snapshot.plan.netRR} katı
+                  );
+                })()}
+
+                {/* Single-Coin Structured Plan Card (when not a multi-token scan) */}
+                {!r.scan && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sm text-slate-900 dark:text-white">
+                          İşlem Planı ({r.snapshot.symbol.replace('USDT', '')})
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            r.snapshot.plan.direction === 'LONG'
+                              ? 'text-emerald-500'
+                              : r.snapshot.plan.direction === 'SHORT'
+                              ? 'text-rose-500'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {r.snapshot.plan.direction === 'LONG'
+                            ? 'AL · LONG'
+                            : r.snapshot.plan.direction === 'SHORT'
+                            ? 'SAT · SHORT'
+                            : 'BEKLE'}
                         </span>
                       </div>
-                    )}
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800/80">
-                      {r.snapshot.plan.costBreakdown}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-2.5 tabular-nums">
+                        <div>
+                          <div className="text-[10px] text-slate-500">Giriş</div>
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {r.snapshot.plan.entryLow ? formatMoney(r.snapshot.plan.entryLow) : formatMoney(r.snapshot.price)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">Satış (TP1)</div>
+                          <div className="font-semibold text-emerald-500">
+                            {r.snapshot.plan.tp1 ? formatMoney(r.snapshot.plan.tp1) : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">Zarar Kes (Stop)</div>
+                          <div className="font-semibold text-rose-500">
+                            {r.snapshot.plan.stop ? formatMoney(r.snapshot.plan.stop) : '—'}
+                            {snapStopRisk !== null ? ` (-%${snapStopRisk})` : ''}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500">Güven / Risk</div>
+                          <div className="font-semibold">
+                            <span className="text-emerald-500">%{snapConf}</span> /{' '}
+                            <span className="text-rose-500">%{snapRisk}</span>
+                          </div>
+                        </div>
+                      </div>
+                      {r.snapshot.vetoes.length > 0 && (
+                        <div className="text-[11px] text-amber-500">
+                          Uyarı: {renderColoredDirectionText(r.snapshot.vetoes[0])}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        {onTrackTrade && (
+                          <button
+                            type="button"
+                            onClick={() => handleTrackSnapshot(r.snapshot)}
+                            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-semibold cursor-pointer ${
+                              snapAlreadyTracked
+                                ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/35'
+                                : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                            }`}
+                          >
+                            <BellRing className="h-3.5 w-3.5" />
+                            {snapAlreadyTracked ? 'Arka Planda Takipte' : 'Girdim · TP1/Stop Takip Et'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenCoinChart(r.snapshot.symbol)}
+                          className="font-semibold text-sky-500 hover:underline cursor-pointer"
+                        >
+                          Grafiği Aç →
+                        </button>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
-                    <div className="font-bold text-sm text-slate-900 dark:text-white">Hangi Şartta Ne Yapmalı?</div>
-                    <div>
-                      <span className="font-semibold text-slate-700 dark:text-slate-200">Harekete Geçme Şartı: </span>
-                      <span className="text-slate-600 dark:text-slate-300">{r.narrative.conditionalTriggerTr}</span>
-                    </div>
-                    <div>
-                      <span className="font-semibold text-slate-700 dark:text-slate-200">Plan Ne Zaman İptal Olur: </span>
-                      <span className="text-slate-600 dark:text-slate-300">{r.narrative.invalidationTr}</span>
-                    </div>
-                    <div>
-                      <span className="font-semibold text-slate-700 dark:text-slate-200">B Planı: </span>
-                      <span className="text-slate-600 dark:text-slate-300">{r.narrative.alternativeScenarioTr}</span>
-                    </div>
-                    <div className="pt-1 flex items-center justify-between text-[11px] text-slate-500">
-                      <span>Güncelleme: {new Date(r.snapshot.asOf).toLocaleTimeString('tr-TR')}</span>
-                      <button
-                        type="button"
-                        onClick={() => onOpenCoinChart(r.snapshot.symbol)}
-                        className="font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-                      >
-                        Grafiği Aç →
-                      </button>
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
+                      <div className="font-bold text-sm text-slate-900 dark:text-white">Şartlar &amp; Risk Kuralı</div>
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">Tetik: </span>
+                        <span className="text-slate-600 dark:text-slate-300">
+                          {renderColoredDirectionText(r.narrative.conditionalTriggerTr)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">İptal: </span>
+                        <span className="text-slate-600 dark:text-slate-300">
+                          {renderColoredDirectionText(r.narrative.invalidationTr)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        TP2: {r.snapshot.plan.tp2 ? formatMoney(r.snapshot.plan.tp2) : '—'} · Net R:R:{' '}
+                        {r.snapshot.plan.netRR ? `${r.snapshot.plan.netRR}x` : '—'}
+                      </div>
                     </div>
                   </div>
-                </div>
+                )}
 
                 {/* Comparison list if present */}
                 {r.comparison && r.comparison.length >= 2 && (
@@ -610,7 +1260,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                           <span className="tabular-nums">{formatMoney(cmp.price)}</span>
                         </div>
                         <div className="text-slate-500 dark:text-slate-400">
-                          Uyum Puanı: <strong>{cmp.unifiedScore}/100</strong> · {cmp.vetoes.length > 0 ? 'Beklemek Güvenli' : 'İzlemeye Uygun'}
+                          Puan: <strong>{cmp.unifiedScore}/100</strong> · {cmp.vetoes.length > 0 ? 'Beklemek Güvenli' : 'İzlemeye Uygun'}
                         </div>
                       </div>
                     ))}
@@ -635,20 +1285,16 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                         <div key={ag.agent} className="rounded-lg border border-slate-200 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-900/40 p-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-white">
                             <span>{ag.agent}</span>
-                            <span className="text-sky-600 dark:text-sky-400 shrink-0">{ag.verdict}</span>
+                            <span className="text-sky-500 shrink-0">{renderColoredDirectionText(ag.verdict)}</span>
                           </div>
-                          <div className="text-slate-500 dark:text-slate-400 mt-1 leading-snug">{ag.detail}</div>
+                          <div className="text-slate-500 dark:text-slate-400 mt-1 leading-snug">
+                            {renderColoredDirectionText(ag.detail)}
+                          </div>
                         </div>
                       ))}
                     </div>
                   )}
                 </div>
-
-                {r.calibrationUpdate && (
-                  <div className="border-t border-slate-100 dark:border-slate-800/80 pt-2 text-[11px] text-slate-500 dark:text-slate-400">
-                    Akıllı Öğrenme (#{r.calibrationUpdate.learningCount}): {r.calibrationUpdate.noteTr}
-                  </div>
-                )}
               </div>
             );
           })}
@@ -693,7 +1339,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
                         : 'text-slate-600 dark:text-slate-300'
                     }`}
                   >
-                    {mt === 'SPOT' ? 'Spot Piyasa' : 'Vadeli Piyasa'}
+                    {mt === 'SPOT' ? 'Spot Piyasa' : 'Vadeli (Long & Short)'}
                   </button>
                 ))}
               </div>
@@ -719,7 +1365,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 <span>
-                  İncelenen Coin: <strong>{scanResult.evaluatedCount}</strong> · Uygun Aday: <strong>{scanResult.passedCount}</strong> · İzlemede:{' '}
+                  İncelenen Token: <strong>{scanResult.evaluatedCount}</strong> · Onaylı Aday: <strong>{scanResult.passedCount}</strong> · Koşullu İzleme:{' '}
                   <strong>{scanResult.watchCount}</strong> · Beklemeye Alınan: <strong>{scanResult.vetoedCount}</strong>
                 </span>
               </div>
@@ -732,49 +1378,111 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
 
               {scanResult.candidates.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400">Öne Çıkan Uygun Adaylar</div>
+                  <div className="text-xs font-bold text-emerald-500">Güven Sırasına Göre Öne Çıkan Adaylar</div>
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {scanResult.candidates.map((c) => (
-                      <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 space-y-2.5 text-xs">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <span className="font-bold text-sm text-slate-900 dark:text-white">{c.symbol.replace('USDT', '')}</span>
-                          <span className="font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                            {c.direction === 'LONG' ? 'Yükseliş Adayı' : 'Düşüş Adayı'} · Puan {c.unifiedScore}/100
-                          </span>
+                    {scanResult.candidates.map((c, idx) => {
+                      const isLong = c.direction === 'LONG';
+                      const riskPct = c.riskPct ?? Math.max(4, Math.min(95, 100 - c.confidence));
+                      const stopRiskPct = c.stopRiskPct ?? calcStopRiskPct(c.plan.entryLow || c.price, c.plan.stop);
+                      const isTracked = trackedTrades.some(
+                        (t) => t.symbol === c.symbol && t.side === (isLong ? 'LONG' : 'SHORT') && t.status === 'OPEN'
+                      );
+                      return (
+                        <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 space-y-2 text-xs">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="font-bold text-sm text-slate-900 dark:text-white">
+                              #{idx + 1} {c.symbol.replace('USDT', '')} ·{' '}
+                              <span className={isLong ? 'text-emerald-500' : 'text-rose-500'}>
+                                {isLong ? 'AL · LONG' : 'SAT · SHORT'}
+                              </span>
+                            </span>
+                            <span className="font-mono font-bold tabular-nums">
+                              <span className="text-emerald-500">Güven %{c.confidence}</span> ·{' '}
+                              <span className="text-rose-500">Risk %{riskPct}</span>
+                            </span>
+                          </div>
+                          {renderTfStrip(c.tfSignals)}
+                          <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-2 tabular-nums">
+                            <div>
+                              <div className="text-[10px] text-slate-500">Giriş</div>
+                              <div className="font-semibold text-slate-900 dark:text-white">
+                                {formatMoney(c.plan.entryLow || c.price)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500">Satış (TP1)</div>
+                              <div className="font-semibold text-emerald-500">{formatMoney(c.plan.tp1)}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500">Zarar Kes</div>
+                              <div className="font-semibold text-rose-500">
+                                {formatMoney(c.plan.stop)}
+                                {stopRiskPct !== null ? ` (-%${stopRiskPct})` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          {c.topFormation && (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                              Formasyon: <strong>{renderColoredDirectionText(c.topFormation)}</strong>
+                            </div>
+                          )}
+                          <div className="flex items-center gap-2 pt-0.5">
+                            {onTrackTrade && (
+                              <button
+                                type="button"
+                                onClick={() => handleTrackCandidate(c)}
+                                className={`flex-1 inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold cursor-pointer ${
+                                  isTracked
+                                    ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/35'
+                                    : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                                }`}
+                              >
+                                <BellRing className="h-3.5 w-3.5" />
+                                {isTracked ? 'Takipte' : 'Girdim · Takip Et'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenCoinChart(c.symbol)}
+                              className="px-3 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500 cursor-pointer"
+                            >
+                              Grafik
+                            </button>
+                          </div>
                         </div>
-                        <div className="tabular-nums text-slate-600 dark:text-slate-300">
-                          Fiyat: <strong>{formatMoney(c.price)}</strong>
-                          {c.netRR ? ` · Kazanç/Risk: ${c.netRR} kat` : ''}
-                        </div>
-                        {c.reasons[0] && (
-                          <div className="text-slate-500 dark:text-slate-400 leading-snug">{c.reasons[0]}</div>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenCoinChart(c.symbol)}
-                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500 cursor-pointer"
-                        >
-                          Grafikte İncele
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
               {scanResult.watchCandidates.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-xs font-bold text-sky-600 dark:text-sky-400">Yakından İzlenebilecekler</div>
+                  <div className="text-xs font-bold text-sky-600 dark:text-sky-400">Koşullu Yakın İzleme (Güven Sıralı)</div>
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {scanResult.watchCandidates.map((c) => (
+                    {scanResult.watchCandidates.map((c, idx) => (
                       <div key={c.candidateId} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3 space-y-1.5 text-xs">
-                        <div className="flex items-center justify-between">
-                          <span className="font-bold text-slate-900 dark:text-white">{c.symbol.replace('USDT', '')}</span>
-                          <span className="font-semibold text-sky-600 dark:text-sky-400 tabular-nums">Puan {c.unifiedScore}/100</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            #{idx + 1} {c.symbol.replace('USDT', '')}{' '}
+                            {c.direction !== 'NO_TRADE' && (
+                              <span className={c.direction === 'LONG' ? 'text-emerald-500' : 'text-rose-500'}>
+                                ({c.direction})
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-semibold text-sky-600 dark:text-sky-400 tabular-nums">Güven %{c.confidence}</span>
                         </div>
                         <div className="tabular-nums text-slate-500 dark:text-slate-400">
-                          {formatMoney(c.price)} {c.netRR ? `· Kazanç/Risk: ${c.netRR} kat` : ''}
+                          {formatMoney(c.price)}
+                          {c.plan.tp1 ? ` · TP1: ${formatMoney(c.plan.tp1)}` : ''}
+                          {c.netRR ? ` · ${c.netRR}x` : ''}
                         </div>
+                        {c.cautionNote && (
+                          <div className="text-[11px] text-amber-600 dark:text-amber-400 leading-snug">
+                            {c.cautionNote}
+                          </div>
+                        )}
                         <button type="button" onClick={() => onOpenCoinChart(c.symbol)} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 py-1 font-semibold hover:border-sky-500 cursor-pointer">
                           Grafikte İncele
                         </button>

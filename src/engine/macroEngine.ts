@@ -31,12 +31,15 @@ import {
   calcSupertrend,
   calcUTBot,
   candlesToArrays,
+  detectCandlePatterns,
 } from './indicators';
 import {
   computeCompositeReversalOscillator,
   computeQQEMod,
   computeSchaffTrendCycle,
 } from './quantumOscillators';
+import { computeTdiPro } from './tdiPro';
+import { computeUtNadarayaCombo } from './utNadarayaCombo';
 
 function interpretAssetSignal(key: MacroAssetKey, trend: 'YÜKSELİŞ' | 'DÜŞÜŞ' | 'YATAY', bub3Val: number): string {
   if (key === 'BTCDOM') {
@@ -276,6 +279,8 @@ function evaluateSingleHorizon(
       keyLevels: { support: null, pivot: null, resistance: null },
       rsi: null,
       trendTag: 'VERİ YOK',
+      formationTag: null,
+      indicatorConsensusTag: null,
       consensusLabel: 'Veri Bekleniyor',
       factors: [],
     };
@@ -314,7 +319,11 @@ function evaluateSingleHorizon(
   const comp = computeCompositeReversalOscillator(workingCandles, arr, (macroScore - 50) / 50);
   const stc = computeSchaffTrendCycle(workingCandles, arr);
   const qqe = computeQQEMod(workingCandles, arr);
+  const tdi = n >= 40 ? computeTdiPro(workingCandles, arr) : null;
+  const utNw = n >= 30 ? computeUtNadarayaCombo({ candles: workingCandles, arr }) : null;
   const structure = analyzeStructureAndSR(arr.high, arr.low, arr.close, atr, 3);
+  const candlePattern = detectCandlePatterns(workingCandles, horizon === '1M' ? '1w' : horizon);
+  const geo = computeAutoChartGeometry(workingCandles, horizon === '1M' ? '1w' : horizon, null);
 
   const lastClose = arr.close[evalIdx];
   const prevClose = arr.close[Math.max(0, evalIdx - 1)] || lastClose;
@@ -338,38 +347,38 @@ function evaluateSingleHorizon(
   const factors: HorizonComparisonFactor[] = [];
   let score = 50;
 
-  // 1. Trend & Moving Averages + EMA50 Slope + ADX/DI (max ±19)
+  // 1. Trend & Moving Averages + EMA50 Slope + ADX/DI (max ±17)
   let trendScore = 0;
-  trendScore += stDir * 5;
-  trendScore += utDir * 4;
-  trendScore += lastClose > ema21[evalIdx] ? 3 : -3;
-  trendScore += ema21[evalIdx] > ema50[evalIdx] ? 3 : -3;
-  if (ema200) trendScore += lastClose > ema200[evalIdx] ? 2.5 : -2.5;
+  trendScore += stDir * 4.5;
+  trendScore += utDir * 3.5;
+  trendScore += lastClose > ema21[evalIdx] ? 2.5 : -2.5;
+  trendScore += ema21[evalIdx] > ema50[evalIdx] ? 2.5 : -2.5;
+  if (ema200) trendScore += lastClose > ema200[evalIdx] ? 2 : -2;
   trendScore += lastClose > mcGinley[evalIdx] ? 1.5 : -1.5;
   if (ema50NormSlope >= 0.12) trendScore += 2;
   else if (ema50NormSlope <= -0.12) trendScore -= 2;
   if (adxVal >= 20) {
-    trendScore += diPlus > diMinus ? 3 : -3;
+    trendScore += diPlus > diMinus ? 2.5 : -2.5;
   }
-  trendScore = Math.max(-19, Math.min(19, Math.round(trendScore)));
+  trendScore = Math.max(-17, Math.min(17, Math.round(trendScore)));
   score += trendScore;
   factors.push({
     label: 'Trend (ST·UT·EMA)',
-    vote: trendScore >= 5 ? 'AL' : trendScore <= -5 ? 'SAT' : 'NÖTR',
+    vote: trendScore >= 4 ? 'AL' : trendScore <= -4 ? 'SAT' : 'NÖTR',
     valueText: `ST:${stDir === 1 ? 'AL' : 'SAT'} · UT:${utDir === 1 ? 'AL' : 'SAT'} · ADX ${adxVal.toFixed(0)}`,
   });
 
-  // 2. Confirmed 3L/3R Market Structure (HH/HL vs LH/LL, BOS, CHoCH, Sweep) (max ±10)
+  // 2. Confirmed 3L/3R Market Structure (HH/HL vs LH/LL, BOS, CHoCH, Sweep) (max ±9)
   let structScore = 0;
-  if (structure.structureLabel === 'BOĞA (HH/HL)') structScore += 5;
-  else if (structure.structureLabel === 'AYI (LH/LL)') structScore -= 5;
-  if (structure.bosBullish) structScore += 2.5;
-  if (structure.bosBearish) structScore -= 2.5;
-  if (structure.chochBullish) structScore += 3;
-  if (structure.chochBearish) structScore -= 3;
-  if (structure.sweepBullish && !structure.sweepBearish) structScore += 2;
-  if (structure.sweepBearish && !structure.sweepBullish) structScore -= 2;
-  structScore = Math.max(-10, Math.min(10, Math.round(structScore)));
+  if (structure.structureLabel === 'BOĞA (HH/HL)') structScore += 4.5;
+  else if (structure.structureLabel === 'AYI (LH/LL)') structScore -= 4.5;
+  if (structure.bosBullish) structScore += 2;
+  if (structure.bosBearish) structScore -= 2;
+  if (structure.chochBullish) structScore += 2.5;
+  if (structure.chochBearish) structScore -= 2.5;
+  if (structure.sweepBullish && !structure.sweepBearish) structScore += 1.5;
+  if (structure.sweepBearish && !structure.sweepBullish) structScore -= 1.5;
+  structScore = Math.max(-9, Math.min(9, Math.round(structScore)));
   score += structScore;
   const structVoteTag =
     structure.chochBullish
@@ -387,34 +396,94 @@ function evaluateSingleHorizon(
     valueText: `${structure.structureLabel} · ${structVoteTag}`,
   });
 
-  // 3. Multi-Oscillator Momentum: STC + QQE Mod + MACD + RSI + Composite (max ±14)
-  let momScore = 0;
-  if (macdHist > 0 && macdHist >= macdPrev) momScore += 3.5;
-  else if (macdHist < 0 && macdHist <= macdPrev) momScore -= 3.5;
-  else if (macdHist > macdPrev) momScore += 1.5;
-  else if (macdHist < macdPrev) momScore -= 1.5;
+  // 3. Candlestick & Chart Formations + AutoFib Consortium (max ±10)
+  let formScore = 0;
+  const activeFormations = geo?.formations ?? [];
+  const bullFormations = activeFormations.filter((f) => f.predictedDirection === 'YUKARI');
+  const bearFormations = activeFormations.filter((f) => f.predictedDirection === 'AŞAĞI');
+  const topChartFormation = activeFormations.length > 0
+    ? [...activeFormations].sort((a, b) => b.confidence - a.confidence)[0]
+    : null;
 
-  if (rsiVal >= 54 && rsiVal <= 74) momScore += 2.5;
-  else if (rsiVal <= 46 && rsiVal >= 26) momScore -= 2.5;
+  if (bullFormations.length > bearFormations.length) {
+    formScore += Math.min(5.5, 3 + (bullFormations[0]?.confidence ?? 70) * 0.025);
+  } else if (bearFormations.length > bullFormations.length) {
+    formScore -= Math.min(5.5, 3 + (bearFormations[0]?.confidence ?? 70) * 0.025);
+  }
+
+  if (candlePattern) {
+    if (candlePattern.direction === 'AL') formScore += 3;
+    else if (candlePattern.direction === 'SAT') formScore -= 3;
+  }
+
+  const inGoldenZone = Boolean(
+    geo?.fib && lastClose >= geo.fib.goldenZoneBottom * 0.996 && lastClose <= geo.fib.goldenZoneTop * 1.004
+  );
+  if (geo?.fib) {
+    if (geo.fib.direction === 'RETRACE_DOWN' && lastClose >= geo.fib.goldenZoneBottom * 0.995) {
+      formScore += inGoldenZone ? 2 : 1;
+    } else if (geo.fib.direction === 'RETRACE_UP' && lastClose <= geo.fib.goldenZoneTop * 1.005) {
+      formScore -= inGoldenZone ? 2 : 1;
+    }
+  }
+  formScore = Math.max(-10, Math.min(10, Math.round(formScore)));
+  score += formScore;
+
+  const formationTag = topChartFormation
+    ? `${topChartFormation.name} (${topChartFormation.predictedDirection === 'YUKARI' ? 'AL' : topChartFormation.predictedDirection === 'AŞAĞI' ? 'SAT' : 'NÖTR'} %${Math.round(topChartFormation.confidence)})`
+    : candlePattern
+    ? `${candlePattern.name} (${candlePattern.direction})`
+    : inGoldenZone
+    ? 'AutoFib Altın Bölge'
+    : null;
+
+  factors.push({
+    label: 'Mum & Formasyon',
+    vote: formScore >= 3 ? 'AL' : formScore <= -3 ? 'SAT' : 'NÖTR',
+    valueText: formationTag || (candlePattern ? candlePattern.name : 'Aktif net formasyon yok'),
+  });
+
+  // 4. Powerful Leading Indicators Consortium: UT+NW · TDI Pro · STC · QQE Mod · MACD · RSI · Composite (max ±14)
+  let momScore = 0;
+  if (macdHist > 0 && macdHist >= macdPrev) momScore += 2.5;
+  else if (macdHist < 0 && macdHist <= macdPrev) momScore -= 2.5;
+  else if (macdHist > macdPrev) momScore += 1;
+  else if (macdHist < macdPrev) momScore -= 1;
+
+  if (rsiVal >= 54 && rsiVal <= 74) momScore += 2;
+  else if (rsiVal <= 46 && rsiVal >= 26) momScore -= 2;
   else if (rsiVal < 26) momScore -= 1.5;
 
-  if (stc.currentStc >= 55 || stc.lastSignal?.type === 'STC AL') momScore += 3;
-  else if (stc.currentStc <= 45 || stc.lastSignal?.type === 'STC SAT') momScore -= 3;
+  if (stc.currentStc >= 55 || stc.lastSignal?.type === 'STC AL') momScore += 2.5;
+  else if (stc.currentStc <= 45 || stc.lastSignal?.type === 'STC SAT') momScore -= 2.5;
 
-  if (qqe.currentHist > 1.5) momScore += 2.5;
-  else if (qqe.currentHist < -1.5) momScore -= 2.5;
+  if (qqe.currentHist > 1.5) momScore += 2;
+  else if (qqe.currentHist < -1.5) momScore -= 2;
+
+  if (utNw) {
+    if (utNw.currentDirection === 'AL') momScore += 2.5;
+    else if (utNw.currentDirection === 'SAT') momScore -= 2.5;
+  }
+
+  if (tdi) {
+    if (tdi.currentPl > tdi.currentTsl && tdi.currentPl >= tdi.currentMbl) momScore += 2;
+    else if (tdi.currentPl < tdi.currentTsl && tdi.currentPl <= tdi.currentMbl) momScore -= 2;
+  }
 
   const compVal = comp.currentComposite;
   const compSig = comp.lastSignal && comp.lastSignal.barsAgo <= 2 ? comp.lastSignal.type : null;
-  if (compSig === 'DİP AL' || compVal > comp.currentSignalLine + 4) momScore += 2.5;
-  else if (compSig === 'TEPE SAT' || compVal < comp.currentSignalLine - 4) momScore -= 2.5;
+  if (compSig === 'DİP AL' || compVal > comp.currentSignalLine + 4) momScore += 1.5;
+  else if (compSig === 'TEPE SAT' || compVal < comp.currentSignalLine - 4) momScore -= 1.5;
 
   momScore = Math.max(-14, Math.min(14, Math.round(momScore)));
   score += momScore;
+  const tdiDirTag = tdi ? (tdi.currentPl >= tdi.currentTsl ? 'AL' : 'SAT') : '—';
+  const utNwDirTag = utNw ? utNw.currentDirection : '—';
+  const indicatorConsensusTag = `ST:${stDir === 1 ? 'AL' : 'SAT'} · UT+NW:${utNwDirTag} · TDI:${tdiDirTag} · STC:${stc.currentStc.toFixed(0)}`;
   factors.push({
-    label: 'Momentum (STC·QQE)',
+    label: 'İndikatör (UT+NW·TDI·STC)',
     vote: momScore >= 4 ? 'AL' : momScore <= -4 ? 'SAT' : 'NÖTR',
-    valueText: `STC ${stc.currentStc.toFixed(0)} · QQE ${qqe.currentHist >= 0 ? '+' : ''}${qqe.currentHist.toFixed(1)} · RSI ${rsiVal.toFixed(0)}`,
+    valueText: `UT+NW:${utNwDirTag} · TDI:${tdiDirTag} · STC ${stc.currentStc.toFixed(0)} · RSI ${rsiVal.toFixed(0)}`,
   });
 
   // 4. Volume, Institutional Cost (Oto Swing AVWAP) & Money Flow (CMF + OBV) (max ±10)
@@ -530,7 +599,7 @@ function evaluateSingleHorizon(
     valueText: `Makro ${macroScore}/100${macro?.fearGreedValue !== null && macro?.fearGreedValue !== undefined ? ` · F&G ${macro.fearGreedValue}` : ''}`,
   });
 
-  // 7. Scanner Breadth (4H/1D/1W) + On-Chain / Whale Cycle Layer (max ±7)
+  // 7. Scanner Breadth + Formation Consensus (4H/1D/1W) + On-Chain / Whale Cycle Layer (max ±7)
   let chainBreadthScore = 0;
   let breadthNote = '';
   const factorParts: string[] = [];
@@ -538,18 +607,27 @@ function evaluateSingleHorizon(
   if (horizon !== '1M' && scannerRows && scannerRows.length >= 15) {
     const buys = scannerRows.filter((r) => r.primaryScore >= 58).length;
     const sells = scannerRows.filter((r) => r.primaryScore <= 42).length;
+    const bullForms = scannerRows.filter(
+      (r) => r.formationLabel && r.formationLabel !== '—' && r.formationLabel.includes('(AL)')
+    ).length;
+    const bearForms = scannerRows.filter(
+      (r) => r.formationLabel && r.formationLabel !== '—' && r.formationLabel.includes('(SAT)')
+    ).length;
     const htfBull = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore >= 56).length;
     const htfBear = scannerRows.filter((r) => r.isHtfAligned && r.primaryScore <= 44).length;
     const netPct = ((buys - sells) / scannerRows.length) * 100;
-    if (netPct >= 14) chainBreadthScore += 3.5;
-    else if (netPct <= -14) chainBreadthScore -= 3.5;
+    if (netPct >= 14) chainBreadthScore += 3;
+    else if (netPct <= -14) chainBreadthScore -= 3;
     else if (netPct >= 6) chainBreadthScore += 1.5;
     else if (netPct <= -6) chainBreadthScore -= 1.5;
+
+    if (bullForms > bearForms + 5) chainBreadthScore += 1;
+    else if (bearForms > bullForms + 5) chainBreadthScore -= 1;
 
     if (htfBull > htfBear + 8) chainBreadthScore += 1;
     else if (htfBear > htfBull + 8) chainBreadthScore -= 1;
 
-    breadthNote = ` · Tarayıcı: ${buys} AL / ${sells} SAT`;
+    breadthNote = ` · Tarayıcı: ${buys} AL / ${sells} SAT (Formasyon ${bullForms}↑/${bearForms}↓)`;
     factorParts.push(`${buys}A/${sells}S`);
   }
 
@@ -593,11 +671,6 @@ function evaluateSingleHorizon(
   score = Math.round(Math.max(4, Math.min(96, score)));
 
   // Key S/R + AutoFib geometry levels computed strictly on closed candles
-  const geo = computeAutoChartGeometry(
-    workingCandles,
-    horizon === '1M' ? '1w' : horizon,
-    null
-  );
   const supportZone = geo?.srZones.find((z) => z.kind === 'SUPPORT');
   const resZone = geo?.srZones.find((z) => z.kind === 'RESISTANCE');
   const support = supportZone?.mid ?? structure.supports[0] ?? geo?.s1Price ?? Math.round(lastClose - lastAtr * 1.5);
@@ -664,19 +737,16 @@ function evaluateSingleHorizon(
       : 'Kararsız Bant · Seçici İşlem';
 
   const trendTag = `ST:${stDir === 1 ? 'AL' : 'SAT'} · ${structure.structureLabel} · STC:${stc.currentStc.toFixed(0)}`;
-  const inGolden = Boolean(
-    geo?.fib && lastClose >= geo.fib.goldenZoneBottom * 0.996 && lastClose <= geo.fib.goldenZoneTop * 1.004
-  );
-  const fibPart = geo?.fib?.nearestLevel
-    ? ` · AutoFib %${Math.round(geo.fib.nearestLevel.ratio * 100)} (${
-        inGolden ? 'Altın Bölge' : geo.fib.direction === 'RETRACE_DOWN' ? 'Boğa Bacağı' : 'Ayı Bacağı'
+  const autoFibLegText = geo?.fib?.nearestLevel
+    ? `AutoFib %${Math.round(geo.fib.nearestLevel.ratio * 100)} (${
+        inGoldenZone ? 'Altın Bölge' : geo.fib.direction === 'RETRACE_DOWN' ? 'Boğa Bacağı' : 'Ayı Bacağı'
       })`
-    : '';
+    : null;
+  const fibPart = autoFibLegText ? ` · ${autoFibLegText}` : '';
+  const formSummaryPart = formationTag ? ` · Formasyon: ${formationTag}` : '';
   const summary = `${label} kapanmış mum $${Math.round(lastClose).toLocaleString('en-US')} (${
     barChangePct >= 0 ? '+' : ''
-  }${barChangePct.toFixed(1)}%) · ${structure.structureLabel} · EMA21 ${
-    lastClose > ema21[evalIdx] ? 'üstünde' : 'altında'
-  } · ${avwapPos} · STC ${stc.currentStc.toFixed(0)}${fibPart}${breadthNote}.`;
+  }${barChangePct.toFixed(1)}%) · ${structure.structureLabel} · ${indicatorConsensusTag}${formSummaryPart} · ${avwapPos}${fibPart}${breadthNote}.`;
 
   return {
     horizon,
@@ -698,6 +768,9 @@ function evaluateSingleHorizon(
       pivot: Number(pivot.toFixed(2)),
       resistance: Number(resistance.toFixed(2)),
     },
+    autoFibLegText,
+    formationTag,
+    indicatorConsensusTag,
     rsi: rsiVal,
     trendTag,
     consensusLabel,

@@ -5,6 +5,7 @@ import {
   AgentJournalRecord,
   AiAnalysisReport,
   AppSettings,
+  CommanderTrackedTrade,
   GlobalCalibrationSummary,
   LayerWeights,
   ManualPositionRecord,
@@ -40,6 +41,7 @@ const KEYS = {
   AGENT_JOURNAL: 'nexus_agent_journal_v1',
   AGENT_SAFETY: 'nexus_agent_safety_v1',
   SETTINGS_TS: 'nexus_qe_settings_ts_v1',
+  COMMANDER_TRADES: 'nexus_qe_commander_trades_v1',
 };
 
 export const DEFAULT_WEIGHTS: LayerWeights = {
@@ -530,6 +532,15 @@ export function loadAgentSafetyConfig(): AgentExecutionSafetyConfig {
 
 export function saveAgentSafetyConfig(cfg: AgentExecutionSafetyConfig): void {
   safeWrite(KEYS.AGENT_SAFETY, cfg);
+}
+
+export function loadCommanderTrades(): CommanderTrackedTrade[] {
+  const arr = safeRead<CommanderTrackedTrade[]>(KEYS.COMMANDER_TRADES, []);
+  return Array.isArray(arr) ? arr.slice(0, 60) : [];
+}
+
+export function saveCommanderTrades(trades: CommanderTrackedTrade[]): void {
+  safeWrite(KEYS.COMMANDER_TRADES, trades.slice(0, 60));
 }
 
 export function exportAllLocalData(): string {

@@ -1,6 +1,6 @@
 import { AiNarrative, AiNarrativeSchema, DecisionClass } from '../ai/schemas';
 import { routeFreeAiCall } from '../ai/router';
-import { buildDecisionSnapshot, DecisionSnapshot } from './snapshot';
+import { buildDecisionSnapshot, DecisionSnapshot, TfDirectionItem } from './snapshot';
 import { runOpportunityScan, ScanJobResult, ScanMode } from './scanner';
 import { getPosition, listPositions, reviewPositionWithSnapshot } from './positions';
 import { resolveCommanderQuery, V2Intent } from './intent';
@@ -12,27 +12,24 @@ import {
 } from './calibrator';
 import { IndicatorParams, LayerWeights, Timeframe } from '../../src/types/nexus';
 
-const COMMANDER_SYSTEM_PROMPT = `Sen KOMUTAN, günlük konuşma dilinde net ve güvenilir piyasa rehberisin.
-Kullanıcıların teknik analiz bilmediğini varsay.
-ASLA teknik terim veya kısaltma kullanma (örneğin RSI, ADX, RVOL, CVD, MACD, bps, Funding Z, OI, OOS, Brüt/Net R:R, Snapshot, Rejim, Diverjans, Likidite, Volatilite kelimelerini YAZMA).
-Bunun yerine herkesin hemen anlayacağı sade Türkçe kullan:
-- "alıcılar güçlü / satıcılar baskın / fiyat kararsız"
-- "işlem hacmi yüksek / düşük"
-- "olası kazanç, göze alınan riskin X katı"
-- "koruma sınırı / hedef bölge"
-Sadece verilen güncel verilere dayan; bilmediğin fiyatı veya garantiyi uydurma. 'Kesin kazanır', 'garanti' deme ve olasılık yüzdesi uydurma.
-Güvenlik engeli (veto) varsa ASLA "AL_ADAYI" seçme; "NO_TRADE" veya "TAKIP" / "BEKLE" seç.
+const COMMANDER_SYSTEM_PROMPT = `Sen KOMUTAN, sade ve net piyasa rehberisin.
+ASLA uzun paragraflar veya token listesi tekrarı yazma! Arayüz zaten zaman dilimlerini (AL/SAT), giriş/TP/stop, güven % ve risk % değerlerini kartlarda gösterir.
+ASLA uydurma fiyat veya "%100 kesin" gibi garanti vaatleri verme.
+Kurallar:
+1) summaryTr EN FAZLA 1-2 kısa cümle olsun (makro ton + tek cümle ana sonuç). Asla "#1 ... #2 ... #3 ..." listesini summaryTr içine yazma!
+2) "AL" / "SAT" / "LONG" / "SHORT" yönünü net belirt.
+3) Güvenlik engeli (veto) varsa ve hiçbir temiz aday yoksa ASLA "AL_ADAYI" seçme; "TAKIP" veya "NO_TRADE" seç.
 Yanıtını SADECE şu JSON şemasında döndür:
 {
   "snapshotId": "string",
   "candidateId": "string|null",
   "decision": "AL_ADAYI|TAKIP|BEKLE|POZISYONU_KORU_ADAYI|KAR_ALMA_ADAYI|RISK_AZALTMA_ADAYI|CIKIS_ADAYI|NO_TRADE|RESEARCH",
-  "summaryTr": "string (sade, günlük Türkçe ile net karar özeti; teknik terim kullanma)",
+  "summaryTr": "string (1-2 kısa net cümle; listeleme yok)",
   "bullishEvidenceIds": ["ev_..."],
   "bearishEvidenceIds": ["ev_..."],
-  "conditionalTriggerTr": "string (sade Türkçe ile hangi şart gerçekleşirse harekete geçileceği)",
-  "invalidationTr": "string (sade Türkçe ile fikrin ne zaman iptal olacağı)",
-  "alternativeScenarioTr": "string (sade Türkçe ile alternatif güvenli plan)",
+  "conditionalTriggerTr": "string (kısa tetik şartı)",
+  "invalidationTr": "string (kısa iptal şartı)",
+  "alternativeScenarioTr": "string (kısa B planı)",
   "limitations": ["string"]
 }`;
 
@@ -82,6 +79,10 @@ export interface CommanderResponse {
     evidence: DecisionSnapshot['evidence'];
     missing: string[];
     plan: DecisionSnapshot['plan'];
+    confidence: number;
+    riskPct: number;
+    stopRiskPct: number | null;
+    tfSignals?: TfDirectionItem[];
     derivatives: DecisionSnapshot['derivatives'];
     macroContext: SharedMacroContext;
   };
@@ -207,9 +208,9 @@ function buildTwelveAgentReports(
     {
       agent: 'Fırsat Tarayıcı',
       role: 'Piyasadaki öne çıkanlar',
-      verdict: scan ? `${scan.passedCount} UYGUN` : 'TEK COİN',
+      verdict: scan ? `${scan.passedCount} TEMİZ · ${scan.watchCount} İZLEME` : 'TEK COİN',
       detail: scan
-        ? `Yüksek hacimli ${scan.evaluatedCount} coin tarandı; ${scan.passedCount} uygun aday bulundu.`
+        ? `Yüksek hacimli ${scan.evaluatedCount} token tarandı (${scan.marketType === 'PERP_RESEARCH' ? 'Long & Short Vadeli' : 'Spot'}); ${scan.passedCount} temiz aday ve ${scan.watchCount} koşullu aday güven puanına göre sıralandı.`
         : `${snap.symbol.replace('USDT', '')} için ayrıntılı inceleme yapıldı.`,
     },
     {
@@ -290,12 +291,20 @@ export function buildDeterministicNarrative(
     .filter((e) => e.direction === 'SAT' || e.direction === 'MISSING')
     .map((e) => e.id)
     .slice(0, 4);
-  const topCand = scan?.candidates[0];
+  const topCand = scan?.candidates[0] || scan?.watchCandidates[0];
   const coinName = snap.symbol.replace('USDT', '');
 
   let decision: DecisionClass = 'BEKLE';
   if (posReview) {
     decision = posReview.recommendation;
+  } else if (scan) {
+    if (scan.candidates.length > 0) {
+      decision = scan.candidates[0].direction === 'LONG' ? 'AL_ADAYI' : 'TAKIP';
+    } else if (scan.watchCandidates.length > 0) {
+      decision = 'TAKIP';
+    } else {
+      decision = 'NO_TRADE';
+    }
   } else if (intent === 'MARKET_REGIME' || intent === 'CALIBRATION' || intent === 'EXPLAIN') {
     decision = 'RESEARCH';
   } else if (snap.vetoes.length > 0 || snap.plan.direction === 'NO_TRADE') {
@@ -336,41 +345,37 @@ export function buildDeterministicNarrative(
     });
     summaryParts.push(`Karşılaştırma özeti: ${lines.join(' · ')}.`);
   } else if (scan) {
-    summaryParts.push(`Piyasadaki yüksek hacimli ${scan.evaluatedCount} coin tek tek incelendi.`);
-    if (topCand) {
-      summaryParts.push(
-        `Şu an en düzenli duran aday ${topCand.symbol.replace('USDT', '')} (fiyat ${formatPriceSimple(topCand.price)}, uyum puanı ${topCand.unifiedScore}/100${
-          topCand.netRR ? `, olası kazanç riskin ${topCand.netRR} katı` : ''
-        }).`
-      );
-    } else if (scan.noTradeMessage) {
-      summaryParts.push(scan.noTradeMessage);
-    }
+    const m = snap.macroContext;
+    const macroToneTxt =
+      m.marketTone === 'RISK_OFF'
+        ? 'Makro ortam Risk-Off (SAT baskılı); Short veya hızlı kâr al-çık disiplini öne çıkıyor.'
+        : m.marketTone === 'RISK_ON'
+        ? 'Makro ortam Risk-On (AL destekli); yukarı yönlü fırsatlar öne çıkıyor.'
+        : 'Makro ortam dengeli; seçici fırsatlar listelendi.';
+    const totalCount = scan.candidates.length + scan.watchCandidates.filter((w) => w.direction !== 'NO_TRADE').length;
+    summaryParts.push(
+      totalCount > 0
+        ? `${scan.evaluatedCount} token (${scan.timeframe}) tarandı. ${macroToneTxt}`
+        : scan.noTradeMessage || `${scan.evaluatedCount} token tarandı, şu an net işlem yok.`
+    );
   } else {
     const dirWord =
       snap.plan.direction === 'LONG'
-        ? 'yükseliş yönlü izlemeye uygun'
+        ? 'AL (LONG) yönünde uygun'
         : snap.plan.direction === 'SHORT'
-        ? 'düşüş yönlü riskli bölgede'
-        : 'şu an yeni giriş için uygun değil';
+        ? 'SAT (SHORT) yönünde uygun'
+        : snap.assessment.finalClass.includes('AL')
+        ? 'AL eğilimli (teyit bekleniyor)'
+        : snap.assessment.finalClass.includes('SAT')
+        ? 'SAT eğilimli (baskı altında)'
+        : 'kararsız / beklemede';
     summaryParts.push(
-      `${coinName} güncel fiyatı ${formatPriceSimple(snap.price)}. Yapılan çok katmanlı incelemede durum "${dirWord}" görünüyor (uyum puanı ${snap.assessment.unifiedScore}/100).`
+      `${coinName} (${formatPriceSimple(snap.price)}) ${snap.timeframe} yapısında ${dirWord} — Güven %${snap.assessment.confidence}.`
     );
-    if (snap.plan.direction !== 'NO_TRADE' && snap.plan.netRR) {
-      summaryParts.push(
-        `Örnek planda masraflar çıktıktan sonraki kazanç beklentisi, göze alınan riskin ${snap.plan.netRR} katı.`
-      );
-    }
-    const topForm = snap.assessment.formations?.[0];
-    if (topForm) {
-      summaryParts.push(
-        `Grafik yapısında ${topForm.predictedDirection === 'YUKARI' ? 'yükseliş' : topForm.predictedDirection === 'AŞAĞI' ? 'düşüş' : 'denge'} işaret eden bir fiyat şekli oluşmuş.`
-      );
-    }
   }
 
-  if (snap.vetoes.length > 0 && !posReview) {
-    summaryParts.push(`Önemli uyarı: ${snap.vetoes[0]}`);
+  if (!scan && snap.vetoes.length > 0 && !posReview) {
+    summaryParts.push(`Uyarı: ${snap.vetoes[0]}`);
   }
 
   return {
@@ -380,14 +385,14 @@ export function buildDeterministicNarrative(
     summaryTr: summaryParts.join(' ').slice(0, 1550),
     bullishEvidenceIds: bullishIds.length > 0 ? bullishIds : snap.evidence.slice(0, 2).map((e) => e.id),
     bearishEvidenceIds: bearishIds,
-    conditionalTriggerTr: snap.plan.trigger,
-    invalidationTr: snap.plan.invalidation,
+    conditionalTriggerTr: topCand ? topCand.plan.trigger : snap.plan.trigger,
+    invalidationTr: topCand ? topCand.plan.invalidation : snap.plan.invalidation,
     alternativeScenarioTr:
-      'Beklediğin fiyat tepkisi netleşmezse veya piyasa aniden sertleşirse işlem açmadan beklemek en güvenli seçenektir.',
+      'Hızlı scalp işlemlerinde TP1 seviyesine ulaşınca kârın büyük kısmını alıp stop seviyesini girişe çekmek, ters harekette hemen çıkmak esastır.',
     limitations: [
-      'Bu değerlendirme yalnızca bilgilendirme amaçlıdır; hiçbir gösterge kesin kazanç garantisi vermez.',
+      'Bu sıralama mevcut canlı piyasa verileri, formasyonlar ve göstergelerin güven skorunu yansıtır; kesin kazanç garantisi vermez.',
       ...(snap.missing.length > 0
-        ? ['Bazı yardımcı piyasa verilerine şu an erişilemediği için mevcut olan net verilerle karar verildi.']
+        ? ['Bazı yardımcı piyasa verilerine şu an erişilemediği için mevcut olan net verilerle değerlendirme yapıldı.']
         : []),
     ],
   };
@@ -472,6 +477,7 @@ export async function executeCommanderQuery(params: {
 
   let scan: ScanJobResult | null = null;
   const isScanIntent =
+    resolved.scanRequested ||
     resolved.intent === 'SCALP' ||
     resolved.intent === 'DAY' ||
     resolved.intent === 'REVERSAL' ||
@@ -488,7 +494,7 @@ export async function executeCommanderQuery(params: {
         : resolved.intent === 'SWING'
         ? 'SWING'
         : 'DAY');
-    scan = await runOpportunityScan(scanMode, 5, 10_000_000, resolved.marketType, activeCal.version);
+    scan = await runOpportunityScan(scanMode, 8, 10_000_000, resolved.marketType, activeCal.version);
   }
 
   let primarySymbol = resolved.primarySymbol;
@@ -500,7 +506,8 @@ export async function executeCommanderQuery(params: {
     primarySymbol,
     resolved.decisionTimeframe,
     resolved.marketType,
-    sharedMacro
+    sharedMacro,
+    { isScalpScan: resolved.intent === 'SCALP', includeMultiTf: true }
   );
 
   let comparison: ComparisonItem[] | null = null;
@@ -603,13 +610,42 @@ export async function executeCommanderQuery(params: {
       interpretation: e.interpretation,
     })),
     plan: snap.plan,
-    topScanCandidates: scan?.candidates.slice(0, 3).map((c) => ({
+    topScanCandidates: scan?.candidates.slice(0, 8).map((c, idx) => ({
+      rank: idx + 1,
       symbol: c.symbol,
       price: c.price,
       direction: c.direction,
+      confidence: c.confidence,
       score: c.unifiedScore,
       netRR: c.netRR,
+      entryLow: c.plan.entryLow,
+      entryHigh: c.plan.entryHigh,
+      stop: c.plan.stop,
+      tp1: c.plan.tp1,
+      tp2: c.plan.tp2,
+      topFormation: c.topFormation,
+      indicatorSummaryTr: c.indicatorSummaryTr,
+      macroAlignmentTr: c.macroAlignmentTr,
+      scalpHoldTr: c.scalpHoldTr,
       reasons: c.reasons,
+    })),
+    watchScanCandidates: scan?.watchCandidates.slice(0, 6).map((c, idx) => ({
+      rank: idx + 1,
+      symbol: c.symbol,
+      price: c.price,
+      direction: c.direction,
+      confidence: c.confidence,
+      score: c.unifiedScore,
+      netRR: c.netRR,
+      entryLow: c.plan.entryLow,
+      entryHigh: c.plan.entryHigh,
+      stop: c.plan.stop,
+      tp1: c.plan.tp1,
+      tp2: c.plan.tp2,
+      topFormation: c.topFormation,
+      indicatorSummaryTr: c.indicatorSummaryTr,
+      macroAlignmentTr: c.macroAlignmentTr,
+      cautionNote: c.cautionNote,
     })),
     comparison,
     positionReview: posReview,
@@ -618,7 +654,7 @@ export async function executeCommanderQuery(params: {
   const aiResult = await routeFreeAiCall(
     {
       intent: resolved.intent,
-      cacheKey: `cmd_v3_${resolved.intent}_${resolved.marketType}_${resolved.decisionTimeframe}_${snap.hash}_${params.message.slice(0, 60)}`,
+      cacheKey: `cmd_v4_${resolved.intent}_${resolved.marketType}_${resolved.decisionTimeframe}_${snap.hash}_${scan?.jobId || 'single'}_${params.message.slice(0, 60)}`,
       cacheTtlMs: resolved.decisionTimeframe === '1m' || resolved.decisionTimeframe === '5m' ? 30_000 : 120_000,
       expectJson: true,
       messages: [
@@ -635,6 +671,22 @@ export async function executeCommanderQuery(params: {
     detNarrative,
     resolved.primarySymbol
   );
+
+  // Enforce concise non-redundant summary on scans & long LLM paragraphs
+  if (scan || /#1\s+[A-Z0-9]+/.test(narrative.summaryTr) || narrative.summaryTr.length > 240) {
+    narrative.summaryTr = detNarrative.summaryTr;
+  }
+
+  const snapConfidence = Math.max(20, Math.min(96, Math.round(snap.assessment.confidence)));
+  const snapRiskPct = Math.max(4, Math.min(95, 100 - snapConfidence));
+  const snapEntryRef =
+    snap.plan.entryLow && snap.plan.entryHigh
+      ? (snap.plan.entryLow + snap.plan.entryHigh) / 2
+      : snap.plan.entryLow || snap.price;
+  const snapStopRiskPct =
+    snapEntryRef > 0 && snap.plan.stop && snap.plan.stop > 0
+      ? Number(((Math.abs(snapEntryRef - snap.plan.stop) / snapEntryRef) * 100).toFixed(2))
+      : null;
 
   const learned = applyCommanderSearchLearning({
     message: params.message,
@@ -670,6 +722,10 @@ export async function executeCommanderQuery(params: {
       evidence: snap.evidence,
       missing: snap.missing,
       plan: snap.plan,
+      confidence: snapConfidence,
+      riskPct: snapRiskPct,
+      stopRiskPct: snapStopRiskPct,
+      tfSignals: snap.tfSignals,
       derivatives: snap.derivatives,
       macroContext: snap.macroContext,
     },

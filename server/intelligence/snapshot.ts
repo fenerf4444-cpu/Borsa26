@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { fetchNormalizedCandlesFromProvider } from '../dataBrain';
 import { evaluateSignalEngine } from '../../src/engine/signalEngine';
-import { candlesToArrays } from '../../src/engine/indicators';
+import { calcEMA, calcSupertrend, candlesToArrays } from '../../src/engine/indicators';
 import { computeUtNadarayaCombo } from '../../src/engine/utNadarayaCombo';
 import { DEFAULT_SETTINGS, DEFAULT_WEIGHTS } from '../../src/utils/storage';
 import { NEXUS_CONFIG } from '../../src/config/nexusConfig';
@@ -88,6 +88,12 @@ export interface UtNadarayaSnapshotSummary {
   alignedCount: number;
 }
 
+export interface TfDirectionItem {
+  tf: Timeframe;
+  signal: 'AL' | 'SAT' | 'NÖTR';
+  score: number;
+}
+
 export interface DecisionSnapshot {
   id: string;
   hash: string;
@@ -115,6 +121,24 @@ export interface DecisionSnapshot {
   macroContext: SharedMacroContext;
   assessment: SignalAssessment;
   utNadaraya?: UtNadarayaSnapshotSummary;
+  tfSignals?: TfDirectionItem[];
+}
+
+export interface PrefetchedSnapshotHint {
+  tickerInfo?: {
+    lastPrice: number | null;
+    change24hPct: number | null;
+    quoteVolume24hUsdt: number | null;
+    spreadBps: number | null;
+    observedAt: string | null;
+  };
+  skipFullDerivatives?: boolean;
+  premiumMark?: {
+    fundingRate: number | null;
+    basisPct: number | null;
+  };
+  isScalpScan?: boolean;
+  includeMultiTf?: boolean;
 }
 
 const snapshotStore = new Map<string, DecisionSnapshot>();
@@ -178,6 +202,50 @@ export function computeClosedRvol(candles: Candle[]): { closedRvol: number | nul
     openPreview = Number((lastRaw.volume / median).toFixed(2));
   }
   return { closedRvol, openPreview };
+}
+
+export function classifyCandlesFast(candles: Candle[]): { signal: 'AL' | 'SAT' | 'NÖTR'; score: number } {
+  const closed = candles.filter((c) => c.isClosed !== false);
+  if (closed.length < 30) return { signal: 'NÖTR', score: 50 };
+  const arr = candlesToArrays(closed);
+  const ema21 = calcEMA(arr.close, 21);
+  const ema50 = calcEMA(arr.close, 50);
+  const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
+  const idx = arr.n - 1;
+  const raw =
+    (arr.close[idx] > ema50[idx] ? 1 : -1) +
+    (ema21[idx] > ema50[idx] ? 1 : -1) +
+    (arr.close[idx] > ema21[idx] ? 1 : -1) +
+    st.direction[idx] * 2;
+  const score = Math.max(5, Math.min(95, Math.round(50 + raw * 8)));
+  const signal: 'AL' | 'SAT' | 'NÖTR' = raw >= 2 ? 'AL' : raw <= -2 ? 'SAT' : 'NÖTR';
+  return { signal, score };
+}
+
+const MULTI_TF_LIST: Timeframe[] = ['5m', '15m', '1h', '4h', '1d'];
+
+export async function fetchMultiTimeframeSignals(
+  symbol: string,
+  marketType: 'SPOT' | 'PERP_RESEARCH',
+  existing: Partial<Record<Timeframe, Candle[]>> = {}
+): Promise<TfDirectionItem[]> {
+  const provider = marketType === 'SPOT' ? 'binance_spot' : 'binance_futures';
+  const results = await Promise.all(
+    MULTI_TF_LIST.map(async (tf): Promise<TfDirectionItem> => {
+      try {
+        let tfCandles = existing[tf];
+        if (!tfCandles || tfCandles.length < 35) {
+          const res = await fetchNormalizedCandlesFromProvider(provider, symbol, tf, 90);
+          tfCandles = toEngineCandles(res.candles);
+        }
+        const cls = classifyCandlesFast(tfCandles);
+        return { tf, signal: cls.signal, score: cls.score };
+      } catch {
+        return { tf, signal: 'NÖTR', score: 50 };
+      }
+    })
+  );
+  return results;
 }
 
 function formatPricePlain(p: number | null | undefined): string {
@@ -369,32 +437,35 @@ export async function buildDecisionSnapshot(
   rawSymbol: string,
   timeframe: Timeframe = '1h',
   marketType: 'SPOT' | 'PERP_RESEARCH' = 'SPOT',
-  sharedMacro?: SharedMacroContext
+  sharedMacro?: SharedMacroContext,
+  prefetched?: PrefetchedSnapshotHint
 ): Promise<DecisionSnapshot> {
   const symbol = rawSymbol.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'BTCUSDT';
   const provider = marketType === 'SPOT' ? 'binance_spot' : 'binance_futures';
   const venue = marketType === 'SPOT' ? 'Binance Spot' : 'Binance Futures';
+
+  const defaultEmptyDeriv: DerivativesTelemetry = {
+    fundingRate: prefetched?.premiumMark?.fundingRate ?? null,
+    fundingZScore: null,
+    fundingSampleSize: 0,
+    openInterest: null,
+    openInterestDeltaPct: null,
+    longShortRatio: null,
+    takerBuySellRatio: null,
+    basisPct: prefetched?.premiumMark?.basisPct ?? null,
+    observedAt: null,
+    missing: marketType === 'SPOT' ? ['not_applicable_spot'] : prefetched?.skipFullDerivatives ? [] : ['derivatives_skipped'],
+  };
 
   const [candleRes, htfRes, tickerInfo, derivatives, macroContext] = await Promise.all([
     fetchNormalizedCandlesFromProvider(provider, symbol, timeframe, 240),
     timeframe !== '4h'
       ? fetchNormalizedCandlesFromProvider(provider, symbol, '4h', 120).catch(() => null)
       : Promise.resolve(null),
-    fetchVenueTickerAndBook(symbol, marketType),
-    marketType === 'PERP_RESEARCH'
+    prefetched?.tickerInfo ? Promise.resolve(prefetched.tickerInfo) : fetchVenueTickerAndBook(symbol, marketType),
+    marketType === 'PERP_RESEARCH' && !prefetched?.skipFullDerivatives
       ? fetchRealDerivativesTelemetry(symbol)
-      : Promise.resolve<DerivativesTelemetry>({
-          fundingRate: null,
-          fundingZScore: null,
-          fundingSampleSize: 0,
-          openInterest: null,
-          openInterestDeltaPct: null,
-          longShortRatio: null,
-          takerBuySellRatio: null,
-          basisPct: null,
-          observedAt: null,
-          missing: ['not_applicable_spot'],
-        }),
+      : Promise.resolve<DerivativesTelemetry>(defaultEmptyDeriv),
     sharedMacro ? Promise.resolve(sharedMacro) : getSharedMacroContext(),
   ]);
 
@@ -541,7 +612,7 @@ export async function buildDecisionSnapshot(
     }
   }
 
-  const minRR = timeframe === '1m' || timeframe === '5m' ? 1.3 : 1.5;
+  const minRR = prefetched?.isScalpScan ? 1.12 : timeframe === '1m' || timeframe === '5m' ? 1.25 : 1.5;
   if (hasRawPlan && netRR !== null && netRR < minRR) {
     vetoes.push(`Komisyon düştükten sonra beklenen kazanç, alınan riske göre düşük kalıyor (${netRR} kat).`);
   }
@@ -596,6 +667,8 @@ export async function buildDecisionSnapshot(
       ? 'DATA_MISSING'
       : vetoes.length > 0 || direction === 'NO_TRADE'
       ? 'VETOED'
+      : assessment.unifiedScore >= 58 || assessment.confidence >= 62
+      ? 'ACTIONABLE_RESEARCH'
       : 'WATCH';
 
   const configHash = crypto
@@ -835,6 +908,14 @@ export async function buildDecisionSnapshot(
     .digest('hex')
     .slice(0, 16);
 
+  let tfSignals: TfDirectionItem[] | undefined;
+  if (prefetched?.includeMultiTf) {
+    tfSignals = await fetchMultiTimeframeSignals(symbol, marketType, {
+      [timeframe]: candles,
+      ...(candles4H ? { '4h': candles4H } : {}),
+    });
+  }
+
   const id = `snap_${symbol}_${marketType}_${timeframe}_${hash}`;
   const snapshot: DecisionSnapshot = {
     id,
@@ -863,6 +944,7 @@ export async function buildDecisionSnapshot(
     macroContext,
     assessment,
     utNadaraya,
+    tfSignals,
   };
 
   if (snapshotStore.size > 120) {

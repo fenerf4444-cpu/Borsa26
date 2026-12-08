@@ -1,4 +1,4 @@
-import { IndicatorParams, LayerWeights, Timeframe } from '../types/nexus';
+import { IndicatorParams, LayerWeights, TfDirectionSignal, Timeframe } from '../types/nexus';
 
 export interface ClientEngineContext {
   temporalTopIndicators?: Array<{
@@ -174,6 +174,15 @@ export interface ScanCandidate {
   vetoes: string[];
   reasons: string[];
   bearishReasons: string[];
+  topFormation?: string | null;
+  topFormationDirection?: 'AL' | 'SAT' | 'NÖTR' | null;
+  indicatorSummaryTr?: string;
+  macroAlignmentTr?: string;
+  scalpHoldTr?: string;
+  cautionNote?: string | null;
+  riskPct?: number;
+  stopRiskPct?: number | null;
+  tfSignals?: TfDirectionSignal[];
   plan: {
     direction: 'LONG' | 'SHORT' | 'NO_TRADE';
     entryLow: number | null;
@@ -266,6 +275,10 @@ export interface CommanderChatResponse {
     }>;
     missing: string[];
     plan: ScanCandidate['plan'];
+    confidence?: number;
+    riskPct?: number;
+    stopRiskPct?: number | null;
+    tfSignals?: TfDirectionSignal[];
     derivatives: {
       fundingRate: number | null;
       fundingZScore: number | null;

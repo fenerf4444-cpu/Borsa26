@@ -5,6 +5,7 @@ import {
   AiAnalysisReport,
   AppSettings,
   Candle,
+  CommanderTrackedTrade,
   DerivativesData,
   MacroAssetKey,
   MacroData,
@@ -47,6 +48,7 @@ import {
   getSettingsUpdatedAt,
   loadAiReports,
   loadCalibrationModel,
+  loadCommanderTrades,
   loadGlobalCalibration,
   loadPriceAlerts,
   loadScannerCache,
@@ -58,6 +60,7 @@ import {
   loadWatchlist,
   saveAiReports,
   saveCalibrationModel,
+  saveCommanderTrades,
   saveGlobalCalibration,
   savePriceAlerts,
   saveScannerCache,
@@ -211,6 +214,11 @@ export default function App() {
   const [signalLocks, setSignalLocks] = useState<Record<string, SignalLockRecord>>(() => loadSignalLocks());
   const [volumeBursts, setVolumeBursts] = useState<VolumeBurstEvent[]>(() => loadVolumeBursts());
   const [priceAlerts, setPriceAlerts] = useState<PriceAlertItem[]>(() => loadPriceAlerts());
+  const [commanderTrades, setCommanderTrades] = useState<CommanderTrackedTrade[]>(() =>
+    loadCommanderTrades()
+  );
+  const commanderTradesRef = useRef<CommanderTrackedTrade[]>(commanderTrades);
+  commanderTradesRef.current = commanderTrades;
   const [alertBanner, setAlertBanner] = useState<{
     id: string;
     title: string;
@@ -1493,7 +1501,8 @@ export default function App() {
       body: string,
       tag: string,
       vibratePattern: number[] = [150, 60, 150],
-      soundKind: SignalNotificationDirection | 'ALARM' | 'TEST' = 'ALARM'
+      soundKind: SignalNotificationDirection | 'ALARM' | 'TEST' = 'ALARM',
+      forceBrowserPush = false
     ) => {
       const s = settingsRef.current;
       if (s.soundAlertsEnabled !== false) {
@@ -1511,7 +1520,7 @@ export default function App() {
         }
       }
       if (
-        s.notificationsEnabled &&
+        (forceBrowserPush || s.notificationsEnabled) &&
         typeof window !== 'undefined' &&
         typeof Notification !== 'undefined' &&
         Notification.permission === 'granted'
@@ -1526,6 +1535,294 @@ export default function App() {
     },
     []
   );
+
+  const evaluateCommanderTrades = useCallback(
+    (extraPrices?: Map<string, number>) => {
+      const currentList = commanderTradesRef.current;
+      const openList = currentList.filter((t) => t.status === 'OPEN');
+      if (openList.length === 0) return;
+
+      const activeChartClose = candlesRef.current[candlesRef.current.length - 1]?.close ?? 0;
+      const now = Date.now();
+      let changed = false;
+      const notificationsToFire: Array<{
+        id: string;
+        title: string;
+        body: string;
+        tone: 'bull' | 'bear' | 'info';
+        sound: SignalNotificationDirection | 'ALARM';
+        vibrate: number[];
+      }> = [];
+
+      const nextList = currentList.map((t) => {
+        if (t.status !== 'OPEN') return t;
+        const symPrice =
+          extraPrices?.get(t.symbol) ??
+          (t.symbol === symbol && activeChartClose > 0
+            ? activeChartClose
+            : tickers.get(t.symbol)?.lastPrice ?? 0);
+
+        if (!Number.isFinite(symPrice) || symPrice <= 0) return t;
+
+        const isLong = t.side === 'LONG';
+        let updated: CommanderTrackedTrade = t;
+        if (Math.abs(symPrice - t.lastPrice) > 1e-12 || now - t.lastCheckedAt > 8000) {
+          updated = { ...t, lastPrice: symPrice, lastCheckedAt: now };
+          changed = true;
+        }
+
+        const hitTp1 = isLong ? symPrice >= t.tp1 : symPrice <= t.tp1;
+        const hitStop = isLong ? symPrice <= t.stopLoss : symPrice >= t.stopLoss;
+
+        if (hitTp1 && !t.tp1HitNotified) {
+          changed = true;
+          updated = {
+            ...updated,
+            status: 'TP1_HIT',
+            tp1HitNotified: true,
+            tp1ApproachingWarned: true,
+          };
+          notificationsToFire.push({
+            id: `cmd-tp1-${t.id}`,
+            title: `${t.symbol} TP1 Hedefine Ulaştı`,
+            body: `${t.side} işlemin TP1 ($${formatPrice(t.tp1)}) hedefine geldi · Anlık: $${formatPrice(symPrice)}`,
+            tone: 'bull',
+            sound: 'AL',
+            vibrate: [220, 80, 220, 80, 260],
+          });
+          return updated;
+        }
+
+        if (hitStop && !t.stopHitNotified) {
+          changed = true;
+          updated = {
+            ...updated,
+            status: 'STOP_HIT',
+            stopHitNotified: true,
+            stopApproachingWarned: true,
+          };
+          notificationsToFire.push({
+            id: `cmd-stop-${t.id}`,
+            title: `${t.symbol} Zarar Kes (Stop) Tetiklendi`,
+            body: `${t.side} işlemin Stop ($${formatPrice(t.stopLoss)}) sınırına ulaştı · Anlık: $${formatPrice(symPrice)}`,
+            tone: 'bear',
+            sound: 'SAT',
+            vibrate: [280, 80, 280, 80, 280],
+          });
+          return updated;
+        }
+
+        const tpSpan = Math.abs(t.tp1 - t.entryPrice);
+        const tpProgress = tpSpan > 0 ? (isLong ? symPrice - t.entryPrice : t.entryPrice - symPrice) / tpSpan : 0;
+        const tpDistPct = symPrice > 0 ? (Math.abs(t.tp1 - symPrice) / symPrice) * 100 : 99;
+        if (!t.tp1ApproachingWarned && (tpProgress >= 0.8 || tpDistPct <= 0.35)) {
+          changed = true;
+          updated = { ...updated, tp1ApproachingWarned: true };
+          notificationsToFire.push({
+            id: `cmd-tp1-near-${t.id}`,
+            title: `${t.symbol} TP1 Hedefine Yaklaşıyor`,
+            body: `Anlık $${formatPrice(symPrice)} · TP1 $${formatPrice(t.tp1)} — Kâr almaya hazırlan`,
+            tone: 'bull',
+            sound: 'AL',
+            vibrate: [160, 60, 160],
+          });
+        }
+
+        const slSpan = Math.abs(t.entryPrice - t.stopLoss);
+        const slProgress = slSpan > 0 ? (isLong ? t.entryPrice - symPrice : symPrice - t.entryPrice) / slSpan : 0;
+        const slDistPct = symPrice > 0 ? (Math.abs(symPrice - t.stopLoss) / symPrice) * 100 : 99;
+        if (!t.stopApproachingWarned && (slProgress >= 0.72 || slDistPct <= 0.35)) {
+          changed = true;
+          updated = { ...updated, stopApproachingWarned: true };
+          notificationsToFire.push({
+            id: `cmd-sl-near-${t.id}`,
+            title: `${t.symbol} Zarar Kes Sınırına Yaklaşıyor!`,
+            body: `Anlık $${formatPrice(symPrice)} · Stop $${formatPrice(t.stopLoss)} — Zarar kes olacak!`,
+            tone: 'bear',
+            sound: 'SAT',
+            vibrate: [240, 70, 240],
+          });
+        }
+
+        return updated;
+      });
+
+      if (changed) {
+        commanderTradesRef.current = nextList;
+        setCommanderTrades(nextList);
+        saveCommanderTrades(nextList);
+      }
+
+      if (notificationsToFire.length > 0) {
+        const first = notificationsToFire[0];
+        setAlertBanner({
+          id: first.id,
+          title: first.title,
+          body: first.body,
+          tone: first.tone,
+        });
+        for (const n of notificationsToFire) {
+          dispatchPushAndVibrate(n.title, n.body, n.id, n.vibrate, n.sound, true);
+        }
+      }
+    },
+    [dispatchPushAndVibrate, symbol, tickers]
+  );
+
+  const handleTrackCommanderTrade = useCallback(
+    (
+      draft: Omit<
+        CommanderTrackedTrade,
+        'id' | 'status' | 'createdAt' | 'lastPrice' | 'lastCheckedAt'
+      > & { currentPrice?: number }
+    ): CommanderTrackedTrade => {
+      unlockAlertAudio();
+      void ensureNotificationServiceWorker();
+      if (typeof window !== 'undefined' && typeof Notification !== 'undefined') {
+        if (Notification.permission === 'default') {
+          void Notification.requestPermission().then((perm) => {
+            if (perm === 'granted' && !settingsRef.current.notificationsEnabled) {
+              handleUpdateNotificationPrefs({ notificationsEnabled: true });
+            }
+          });
+        } else if (Notification.permission === 'granted' && !settingsRef.current.notificationsEnabled) {
+          handleUpdateNotificationPrefs({ notificationsEnabled: true });
+        }
+      }
+
+      const now = Date.now();
+      const sym = draft.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const livePx =
+        draft.currentPrice && draft.currentPrice > 0
+          ? draft.currentPrice
+          : tickers.get(sym)?.lastPrice || draft.entryPrice;
+
+      const created: CommanderTrackedTrade = {
+        id: `cmd_tr_${sym}_${now}`,
+        symbol: sym,
+        side: draft.side,
+        timeframe: draft.timeframe,
+        marketType: draft.marketType,
+        entryPrice: draft.entryPrice,
+        tp1: draft.tp1,
+        tp2: draft.tp2,
+        stopLoss: draft.stopLoss,
+        confidence: draft.confidence,
+        riskPct: draft.riskPct,
+        status: 'OPEN',
+        createdAt: now,
+        lastPrice: livePx,
+        lastCheckedAt: now,
+        note: draft.note,
+      };
+
+      setCommanderTrades((prev) => {
+        const filtered = prev.filter((p) => !(p.symbol === sym && p.side === draft.side && p.status === 'OPEN'));
+        const next = [created, ...filtered].slice(0, 50);
+        commanderTradesRef.current = next;
+        saveCommanderTrades(next);
+        return next;
+      });
+
+      setAlertBanner({
+        id: `track-${created.id}`,
+        title: `${sym} ${draft.side} Arka Plan Takibi Başladı`,
+        body: `Giriş $${formatPrice(draft.entryPrice)} · TP1 $${formatPrice(draft.tp1)} · Stop $${formatPrice(draft.stopLoss)} izleniyor.`,
+        tone: draft.side === 'LONG' ? 'bull' : 'bear',
+      });
+
+      return created;
+    },
+    [handleUpdateNotificationPrefs, tickers]
+  );
+
+  const handleCloseCommanderTrade = useCallback((id: string) => {
+    setCommanderTrades((prev) => {
+      const next = prev.map((t) => (t.id === id ? { ...t, status: 'CLOSED' as const } : t));
+      commanderTradesRef.current = next;
+      saveCommanderTrades(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemoveCommanderTrade = useCallback((id: string) => {
+    setCommanderTrades((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      commanderTradesRef.current = next;
+      saveCommanderTrades(next);
+      return next;
+    });
+  }, []);
+
+  // Live reactive evaluation when chart candles or 24h tickers update
+  useEffect(() => {
+    if (commanderTradesRef.current.some((t) => t.status === 'OPEN')) {
+      evaluateCommanderTrades();
+    }
+  }, [candles, tickers, evaluateCommanderTrades]);
+
+  // Persistent 10s background price poller for open tracked trades (works across all tabs & browser background)
+  const hasOpenCommanderTrade = commanderTrades.some((t) => t.status === 'OPEN');
+  useEffect(() => {
+    if (!hasOpenCommanderTrade) return;
+    let cancelled = false;
+
+    const pollOpenTrades = async () => {
+      const open = commanderTradesRef.current.filter((t) => t.status === 'OPEN');
+      if (open.length === 0 || cancelled) return;
+      const priceMap = new Map<string, number>();
+
+      await Promise.allSettled(
+        open.map(async (t) => {
+          const base =
+            t.marketType === 'SPOT'
+              ? 'https://api.binance.com/api/v3'
+              : 'https://fapi.binance.com/fapi/v1';
+          try {
+            const res = await fetch(`${base}/ticker/price?symbol=${encodeURIComponent(t.symbol)}`, {
+              signal: AbortSignal.timeout(4500),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { price?: string };
+              const px = Number(data.price);
+              if (Number.isFinite(px) && px > 0) {
+                priceMap.set(t.symbol, px);
+                return;
+              }
+            }
+          } catch {
+            // fallback to spot endpoint if futures fails
+          }
+          if (t.marketType !== 'SPOT') {
+            try {
+              const res = await fetch(
+                `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(t.symbol)}`,
+                { signal: AbortSignal.timeout(4500) }
+              );
+              if (res.ok) {
+                const data = (await res.json()) as { price?: string };
+                const px = Number(data.price);
+                if (Number.isFinite(px) && px > 0) priceMap.set(t.symbol, px);
+              }
+            } catch {
+              // ignore network hiccup
+            }
+          }
+        })
+      );
+
+      if (!cancelled && priceMap.size > 0) {
+        evaluateCommanderTrades(priceMap);
+      }
+    };
+
+    void pollOpenTrades();
+    const timer = setInterval(pollOpenTrades, 10_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [hasOpenCommanderTrade, evaluateCommanderTrades]);
 
   // Evaluate active user price alerts against live chart price & 24h tickers
   useEffect(() => {
@@ -2317,6 +2614,10 @@ export default function App() {
               timeframe={timeframe}
               currentPrice={candles[candles.length - 1]?.close || 0}
               assessment={assessment}
+              trackedTrades={commanderTrades}
+              onTrackTrade={handleTrackCommanderTrade}
+              onCloseTrackedTrade={handleCloseCommanderTrade}
+              onRemoveTrackedTrade={handleRemoveCommanderTrade}
               onApplyAiCalibration={(patch) => {
                 const nextSettings: AppSettings = {
                   ...settingsRef.current,

@@ -31,28 +31,70 @@ interface AlignedPoint {
 
 const PAIR_META: Record<
   CorrelationPairKey,
-  { label: string; aLabel: string; bLabel: string; aColor: string; bColor: string }
+  {
+    label: string;
+    aLabel: string;
+    bLabel: string;
+    aColor: string;
+    bColor: string;
+    aMeaning: string;
+    bMeaning: string;
+    aboveZeroLabel: string;
+    belowZeroLabel: string;
+    spreadAboveLabel: string;
+    spreadBelowLabel: string;
+    aboveIsBearish: boolean;
+    spreadAboveIsBullish: boolean;
+    ruleSummary: string;
+  }
 > = {
   BTCD_USDTD: {
     label: 'BTC.D ↔ USDT.D',
     aLabel: 'BTC.D',
     bLabel: 'USDT.D',
     aColor: '#38bdf8',
-    bColor: '#f59e0b',
+    bColor: '#f43f5e',
+    aMeaning: 'BTC.D = Bitcoin Pazar Payı',
+    bMeaning: 'USDT.D = Stablecoin / Nakde Kaçış Oranı',
+    aboveZeroLabel: '▲ %0 Üstü: Nakde Çıkış / BTC Baskısı (Altcoinlerde SAT Baskısı)',
+    belowZeroLabel: '▼ %0 Altı: Nakit Piyasaya Giriyor (Altcoinlere Likidite · AL)',
+    spreadAboveLabel: '▲ Fark > 0: BTC.D, USDT.D’den Hızlı Artıyor (BTC Hakim)',
+    spreadBelowLabel: '▼ Fark < 0: USDT.D Daha Hızlı Artıyor (Nakde Kaçış · SAT)',
+    aboveIsBearish: true,
+    spreadAboveIsBullish: true,
+    ruleSummary: 'İki çizgi de %0 altına inerken (USDT.D↓ + BTC.D↓) altcoinlerde AL fırsatları güçlenir; ikisi yukarı çıkarsa nakde kaçış (SAT) baskısı artar.',
   },
   BTC_USDTD: {
     label: 'BTC ↔ USDT.D',
     aLabel: 'BTC',
     bLabel: 'USDT.D',
     aColor: '#10b981',
-    bColor: '#f59e0b',
+    bColor: '#f43f5e',
+    aMeaning: 'BTC = Bitcoin Fiyat Değişimi',
+    bMeaning: 'USDT.D = Nakde Çıkış Oranı',
+    aboveZeroLabel: '▲ %0 Üstü: BTC↑ Alıcı Gücü (AL) · USDT.D↑ Nakde Çıkış (SAT)',
+    belowZeroLabel: '▼ %0 Altı: USDT.D↓ Nakit Girişi (AL) · BTC↓ Fiyat Zayıflıyor (SAT)',
+    spreadAboveLabel: '▲ Fark > 0: BTC > USDT.D (Alıcı Akışı Hakim · AL Desteği)',
+    spreadBelowLabel: '▼ Fark < 0: USDT.D > BTC (Nakde Kaçış Baskısı · SAT)',
+    aboveIsBearish: false,
+    spreadAboveIsBullish: true,
+    ruleSummary: 'Yeşil (BTC) yukarı, kırmızı (USDT.D) aşağı ayrışırsa sağlıklı yükseliş (AL) teyit olur; kırmızı yukarı açılırsa düşüş (SAT) baskısı doğar.',
   },
   BTCD_OTHERSD: {
     label: 'BTC.D ↔ OTHERS.D',
     aLabel: 'BTC.D',
     bLabel: 'OTHERS.D',
     aColor: '#38bdf8',
-    bColor: '#a855f7',
+    bColor: '#10b981',
+    aMeaning: 'BTC.D = Bitcoin Pazar Payı',
+    bMeaning: 'OTHERS.D = Altcoin Sepeti Pazar Payı',
+    aboveZeroLabel: '▲ %0 Üstü: OTHERS.D↑ Altcoin Rallisi (AL) · BTC.D↑ Sermaye BTC’de',
+    belowZeroLabel: '▼ %0 Altı: BTC.D↓ Altcoinlere Pay Devri · OTHERS.D↓ Altcoin Çıkışı',
+    spreadAboveLabel: '▲ Fark > 0: BTC.D > OTHERS.D (Sermaye BTC’de Toplanıyor)',
+    spreadBelowLabel: '▼ Fark < 0: OTHERS.D > BTC.D (Altcoin Rotasyonu · AL Desteği)',
+    aboveIsBearish: false,
+    spreadAboveIsBullish: false,
+    ruleSummary: 'Yeşil (OTHERS.D) çizgisi mavi (BTC.D) çizgisinin üzerine çıktığında altcoin sepetine sermaye rotasyonu (AL) hızlanır.',
   },
   BTC_DXY: {
     label: 'BTC ↔ DXY',
@@ -60,6 +102,15 @@ const PAIR_META: Record<
     bLabel: 'DXY',
     aColor: '#10b981',
     bColor: '#f43f5e',
+    aMeaning: 'BTC = Bitcoin Fiyat Değişimi',
+    bMeaning: 'DXY = Küresel Dolar Gücü Endeksi',
+    aboveZeroLabel: '▲ %0 Üstü: DXY↑ Küresel Dolar Sıkılaşması (SAT Baskısı)',
+    belowZeroLabel: '▼ %0 Altı: DXY↓ Dolar Gevşemesi (Kriptoya Likidite · AL)',
+    spreadAboveLabel: '▲ Fark > 0: BTC > DXY (Kripto Dolar Baskısını Aşıyor · AL)',
+    spreadBelowLabel: '▼ Fark < 0: DXY > BTC (Dolar Baskısı Hakim · SAT)',
+    aboveIsBearish: false,
+    spreadAboveIsBullish: true,
+    ruleSummary: 'Dolar endeksi (kırmızı) aşağı giderken BTC (yeşil) yukarı çıkarsa küresel likidite desteği (AL) oluşur.',
   },
 };
 
@@ -368,9 +419,10 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
 
     const { points } = analysis;
     const isDark = theme === 'dark';
-    const height = 228;
-    const margin = { top: 14, right: 16, bottom: 28, left: 46 };
-    const innerW = Math.max(180, width - margin.left - margin.right);
+    const height = 248;
+    const rightMargin = width < 480 ? 82 : 104;
+    const margin = { top: 22, right: rightMargin, bottom: 28, left: 46 };
+    const innerW = Math.max(160, width - margin.left - margin.right);
     const innerH = height - margin.top - margin.bottom;
 
     const svg = d3.select(svgEl);
@@ -388,13 +440,14 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
 
     const minVal = d3.min(allVals) ?? -2;
     const maxVal = d3.max(allVals) ?? 2;
-    const pad = Math.max((maxVal - minVal) * 0.16, 0.4);
+    const pad = Math.max((maxVal - minVal) * 0.2, 0.55);
     const yScale = d3
       .scaleLinear()
       .domain([minVal - pad, maxVal + pad])
       .range([innerH, 0]);
 
     const zeroY = yScale(0);
+    const topIsGreen = viewMode === 'SPREAD' ? meta.spreadAboveIsBullish : !meta.aboveIsBearish;
 
     if (zeroY > 0 && zeroY < innerH) {
       g.append('rect')
@@ -402,14 +455,32 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         .attr('y', zeroY)
         .attr('width', innerW)
         .attr('height', innerH - zeroY)
-        .attr('fill', isDark ? 'rgba(16,185,129,0.045)' : 'rgba(16,185,129,0.055)');
+        .attr(
+          'fill',
+          topIsGreen
+            ? isDark
+              ? 'rgba(244,63,94,0.04)'
+              : 'rgba(244,63,94,0.045)'
+            : isDark
+            ? 'rgba(16,185,129,0.045)'
+            : 'rgba(16,185,129,0.055)'
+        );
 
       g.append('rect')
         .attr('x', 0)
         .attr('y', 0)
         .attr('width', innerW)
         .attr('height', zeroY)
-        .attr('fill', isDark ? 'rgba(244,63,94,0.035)' : 'rgba(244,63,94,0.04)');
+        .attr(
+          'fill',
+          topIsGreen
+            ? isDark
+              ? 'rgba(16,185,129,0.045)'
+              : 'rgba(16,185,129,0.055)'
+            : isDark
+            ? 'rgba(244,63,94,0.04)'
+            : 'rgba(244,63,94,0.045)'
+        );
     }
 
     const yTicks = yScale.ticks(5);
@@ -586,24 +657,137 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
     }
 
     const lastPt = points[points.length - 1];
+
+    // On-chart explanatory zone labels (top & bottom meanings + %0 anchor)
+    const upperTxt = viewMode === 'SPREAD' ? meta.spreadAboveLabel : meta.aboveZeroLabel;
+    const lowerTxt = viewMode === 'SPREAD' ? meta.spreadBelowLabel : meta.belowZeroLabel;
+
+    g.append('text')
+      .attr('x', 6)
+      .attr('y', -6)
+      .attr('fill', topIsGreen ? (isDark ? '#34d399' : '#059669') : isDark ? '#fb7185' : '#e11d48')
+      .style('font-family', "'JetBrains Mono', monospace")
+      .style('font-size', width < 520 ? '9px' : '10px')
+      .style('font-weight', '600')
+      .text(upperTxt);
+
+    g.append('text')
+      .attr('x', 6)
+      .attr('y', innerH - 5)
+      .attr('fill', topIsGreen ? (isDark ? '#fb7185' : '#e11d48') : isDark ? '#34d399' : '#059669')
+      .style('font-family', "'JetBrains Mono', monospace")
+      .style('font-size', width < 520 ? '9px' : '10px')
+      .style('font-weight', '600')
+      .text(lowerTxt);
+
+    if (zeroY >= 14 && zeroY <= innerH - 14) {
+      g.append('text')
+        .attr('x', innerW - 4)
+        .attr('y', zeroY - 4)
+        .attr('text-anchor', 'end')
+        .attr('fill', isDark ? 'rgba(148,163,184,0.7)' : 'rgba(71,85,105,0.75)')
+        .style('font-family', "'JetBrains Mono', monospace")
+        .style('font-size', '9px')
+        .text('%0 Başlangıç');
+    }
+
+    // Highlight latest crossover / regime flip on chart when present
+    for (let k = points.length - 1; k >= 1; k--) {
+      const prevDiff = viewMode === 'SPREAD' ? points[k - 1].spreadPct : points[k - 1].aPct - points[k - 1].bPct;
+      const currDiff = viewMode === 'SPREAD' ? points[k].spreadPct : points[k].aPct - points[k].bPct;
+      if ((prevDiff <= 0 && currDiff > 0) || (prevDiff >= 0 && currDiff < 0)) {
+        const cx = xScale(points[k].date);
+        const cy = yScale(viewMode === 'SPREAD' ? points[k].spreadPct : (points[k].aPct + points[k].bPct) / 2);
+        const crossColor = currDiff > 0 ? (meta.spreadAboveIsBullish ? '#10b981' : '#f43f5e') : meta.spreadAboveIsBullish ? '#f43f5e' : '#10b981';
+        g.append('circle')
+          .attr('cx', cx)
+          .attr('cy', cy)
+          .attr('r', 4.5)
+          .attr('fill', 'none')
+          .attr('stroke', crossColor)
+          .attr('stroke-width', 1.6);
+        g.append('text')
+          .attr('x', Math.min(innerW - 42, Math.max(8, cx)))
+          .attr('y', cy > 22 ? cy - 8 : cy + 14)
+          .attr('text-anchor', 'middle')
+          .attr('fill', crossColor)
+          .style('font-family', "'JetBrains Mono', monospace")
+          .style('font-size', '9px')
+          .style('font-weight', '700')
+          .text('Kesişim');
+        break;
+      }
+    }
+
+    // End-of-line dots & direct labeled badges in right margin
     if (viewMode === 'SPREAD') {
-      g.append('circle')
-        .attr('cx', xScale(lastPt.date))
-        .attr('cy', yScale(lastPt.spreadPct))
-        .attr('r', 3.5)
-        .attr('fill', '#38bdf8');
-    } else {
-      g.append('circle')
-        .attr('cx', xScale(lastPt.date))
-        .attr('cy', yScale(lastPt.aPct))
-        .attr('r', 3.5)
-        .attr('fill', meta.aColor);
+      const ySpread = yScale(lastPt.spreadPct);
+      const yEma = yScale(lastPt.spreadEmaPct);
+      const sep = Math.abs(ySpread - yEma) < 14;
+      const spreadLabelY = sep ? (ySpread <= yEma ? ySpread - 4 : ySpread + 8) : ySpread + 3;
+      const emaLabelY = sep ? (yEma > ySpread ? yEma + 8 : yEma - 4) : yEma + 3;
 
       g.append('circle')
         .attr('cx', xScale(lastPt.date))
-        .attr('cy', yScale(lastPt.bPct))
-        .attr('r', 3.5)
+        .attr('cy', ySpread)
+        .attr('r', 3.8)
+        .attr('fill', '#38bdf8');
+      g.append('text')
+        .attr('x', innerW + 6)
+        .attr('y', Math.max(10, Math.min(innerH - 2, spreadLabelY)))
+        .attr('fill', '#38bdf8')
+        .style('font-family', "'JetBrains Mono', monospace")
+        .style('font-size', '10px')
+        .style('font-weight', '700')
+        .text(`Fark ${lastPt.spreadPct >= 0 ? '+' : ''}${lastPt.spreadPct}%`);
+
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yEma)
+        .attr('r', 3)
+        .attr('fill', '#f59e0b');
+      g.append('text')
+        .attr('x', innerW + 6)
+        .attr('y', Math.max(10, Math.min(innerH - 2, emaLabelY)))
+        .attr('fill', '#f59e0b')
+        .style('font-family', "'JetBrains Mono', monospace")
+        .style('font-size', '10px')
+        .style('font-weight', '600')
+        .text(`EMA ${lastPt.spreadEmaPct >= 0 ? '+' : ''}${lastPt.spreadEmaPct}%`);
+    } else {
+      const yA = yScale(lastPt.aPct);
+      const yB = yScale(lastPt.bPct);
+      const tooClose = Math.abs(yA - yB) < 15;
+      const labelYA = tooClose ? (yA <= yB ? yA - 5 : yA + 9) : yA + 3;
+      const labelYB = tooClose ? (yB > yA ? yB + 9 : yB - 5) : yB + 3;
+
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yA)
+        .attr('r', 3.8)
+        .attr('fill', meta.aColor);
+      g.append('text')
+        .attr('x', innerW + 6)
+        .attr('y', Math.max(10, Math.min(innerH - 2, labelYA)))
+        .attr('fill', meta.aColor)
+        .style('font-family', "'JetBrains Mono', monospace")
+        .style('font-size', '10px')
+        .style('font-weight', '700')
+        .text(`${meta.aLabel} ${lastPt.aPct >= 0 ? '+' : ''}${lastPt.aPct}%`);
+
+      g.append('circle')
+        .attr('cx', xScale(lastPt.date))
+        .attr('cy', yB)
+        .attr('r', 3.8)
         .attr('fill', meta.bColor);
+      g.append('text')
+        .attr('x', innerW + 6)
+        .attr('y', Math.max(10, Math.min(innerH - 2, labelYB)))
+        .attr('fill', meta.bColor)
+        .style('font-family', "'JetBrains Mono', monospace")
+        .style('font-size', '10px')
+        .style('font-weight', '700')
+        .text(`${meta.bLabel} ${lastPt.bPct >= 0 ? '+' : ''}${lastPt.bPct}%`);
     }
 
     const focusGroup = g.append('g').style('display', 'none');
@@ -831,6 +1015,17 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         </div>
       )}
 
+      {/* Clear line-meaning & reading guide right above chart */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-slate-600 dark:text-slate-300 bg-slate-50/70 dark:bg-slate-900/40 rounded-lg px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-800/70">
+        <span className="font-semibold text-slate-800 dark:text-slate-100">Çizgiler Ne Anlatır:</span>
+        <span>
+          <span className="font-semibold" style={{ color: meta.aColor }}>{meta.aMeaning}</span>
+          {' · '}
+          <span className="font-semibold" style={{ color: meta.bColor }}>{meta.bMeaning}</span>
+        </span>
+        <span className="text-slate-500 dark:text-slate-400">— {meta.ruleSummary}</span>
+      </div>
+
       {!analysis ? (
         <div className="h-44 flex items-center justify-center text-xs font-mono text-slate-500">
           {loading
@@ -839,7 +1034,7 @@ export const MacroCorrelationChart: React.FC<MacroCorrelationChartProps> = ({
         </div>
       ) : (
         <div ref={containerRef} className="w-full space-y-1.5">
-          <svg ref={svgRef} width={width} height={228} className="w-full block overflow-visible" />
+          <svg ref={svgRef} width={width} height={248} className="w-full block overflow-visible" />
           {activePt && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800/70 pt-2">
               <span>

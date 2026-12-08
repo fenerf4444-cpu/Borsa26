@@ -408,6 +408,8 @@ export interface MarketHorizonVerdict {
   livePriceVsBarNote?: string | null;
   weeklyBarPct?: number | null;
   autoFibLegText?: string | null;
+  formationTag?: string | null;
+  indicatorConsensusTag?: string | null;
   rsi: number | null;
   trendTag: string;
   consensusLabel?: string;
@@ -3059,6 +3061,36 @@ export interface QuantAnalysisBundle {
   provisionalNote: string | null;
   computeDurationMs: number;
 }
+
+export interface TfDirectionSignal {
+  tf: Timeframe;
+  signal: 'AL' | 'SAT' | 'NÖTR';
+  score: number;
+}
+
+export interface CommanderTrackedTrade {
+  id: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  timeframe: Timeframe;
+  marketType?: 'SPOT' | 'PERP_RESEARCH';
+  entryPrice: number;
+  tp1: number;
+  tp2: number | null;
+  stopLoss: number;
+  confidence: number;
+  riskPct: number;
+  status: 'OPEN' | 'TP1_HIT' | 'STOP_HIT' | 'CLOSED';
+  createdAt: number;
+  lastPrice: number;
+  lastCheckedAt: number;
+  tp1ApproachingWarned?: boolean;
+  tp1HitNotified?: boolean;
+  stopApproachingWarned?: boolean;
+  stopHitNotified?: boolean;
+  note?: string;
+}
+
 
 
 
