@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -64,7 +64,7 @@ function getDirTextColor(dir: TrendDirection): string {
   return 'text-slate-400';
 }
 
-export const SignalPanel: React.FC<SignalPanelProps> = ({
+export const SignalPanel: React.FC<SignalPanelProps> = React.memo(({
   assessment,
   derivatives,
   onChain,
@@ -100,8 +100,11 @@ export const SignalPanel: React.FC<SignalPanelProps> = ({
   const [aiLoading, setAiLoading] = useState<boolean>(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const { tradePlan, votes, voteSummary, gates, simpleVerdict, nxOmega, commanderV3, chartReadout } = assessment;
-  const liveScoreboard = computeScoreboardMetrics(ledger);
-  const symbolLedger = ledger.filter((r) => r.symbol === assessment.symbol).slice(0, 8);
+  const liveScoreboard = useMemo(() => computeScoreboardMetrics(ledger), [ledger]);
+  const symbolLedger = useMemo(
+    () => ledger.filter((r) => r.symbol === assessment.symbol).slice(0, 8),
+    [ledger, assessment.symbol]
+  );
 
   useEffect(() => {
     setAiSummary(null);
@@ -1335,4 +1338,4 @@ export const SignalPanel: React.FC<SignalPanelProps> = ({
       )}
     </div>
   );
-};
+});

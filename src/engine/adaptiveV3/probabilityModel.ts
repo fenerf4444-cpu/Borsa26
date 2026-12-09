@@ -106,7 +106,7 @@ export function fitProbabilityCalibration(
 
   const brierScore = brierSum / n;
   const brierSkillScore = baselineBrier > 1e-9 ? 1 - brierScore / baselineBrier : 0;
-  const beatsBaseline = n >= minSamples && brierScore < baselineBrier - 0.002;
+  const beatsBaseline = n >= minSamples && brierSkillScore >= 0.02;
 
   const bins: CalibrationReliabilityBin[] = binBuckets.map((bk, idx) => {
     const cnt = bk.preds.length;

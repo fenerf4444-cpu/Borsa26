@@ -4,9 +4,11 @@ import { Bell, RefreshCw, X } from 'lucide-react';
 import {
   AiAnalysisReport,
   AppSettings,
+  BackgroundCalibrationState,
   Candle,
   CommanderTrackedTrade,
   DerivativesData,
+  GlobalCalibrationSummary,
   MacroAssetKey,
   MacroData,
   MacroMarketSeriesBundle,
@@ -44,6 +46,7 @@ import {
 } from './services/marketData';
 import { FALLBACK_TOP_200_SYMBOLS } from './services/universe';
 import {
+  clearGlobalCalibration,
   computeSignalConfigHash,
   getSettingsUpdatedAt,
   loadAiReports,
@@ -99,7 +102,14 @@ import { MacroView } from './components/MacroView';
 import { AnalysisView } from './components/AnalysisView';
 import { AiAnalysisView } from './components/AiAnalysisView';
 import { AiCommanderView } from './components/ai/AiCommanderView';
-import { fetchAiCalibration, fetchAuthSession } from './services/aiCommander';
+import {
+  AiCalibrationGoalPreset,
+  AiCalibrationProfile,
+  applyAiCalibrationProfileRequest,
+  fetchAiCalibration,
+  fetchAuthSession,
+} from './services/aiCommander';
+import { runAutonomous20TokenMultiTfTraining } from './engine/multiTokenTrainer';
 import { QuantIntelligenceView } from './components/QuantIntelligenceView';
 import { SettingsView } from './components/SettingsView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
@@ -146,7 +156,9 @@ export default function App() {
     fetchAiCalibration()
       .then((res) => {
         const prof = res?.profile;
-        if (!prof || prof.source === 'DEFAULT') return;
+        if (!prof) return;
+        setAiCalProfile(prof);
+        if (prof.source === 'DEFAULT') return;
         const serverTs = Date.parse(prof.updatedAt || '');
         const localTs = getSettingsUpdatedAt();
         if (!Number.isFinite(serverTs)) return;
@@ -157,6 +169,7 @@ export default function App() {
               weights: prof.weights,
               indicatorParams: prof.indicatorParams,
               confidenceThreshold: prof.confidenceThreshold,
+              calibrationLocked: prof.signalsLocked ?? prev.calibrationLocked,
             };
             saveSettings(next, serverTs);
             return next;
@@ -203,6 +216,7 @@ export default function App() {
   const [universe, setUniverse] = useState<string[]>(FALLBACK_TOP_200_SYMBOLS);
   const [universeSource, setUniverseSource] = useState<string>('Yükleniyor');
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [wsLatencyMs, setWsLatencyMs] = useState<number | null>(null);
   const wsConnectedRef = useRef<boolean>(false);
   wsConnectedRef.current = wsConnected;
   const pendingLiveCandleRef = useRef<Candle | null>(null);
@@ -232,6 +246,35 @@ export default function App() {
   const [calibrationModel, setCalibrationModel] = useState<ProbabilityCalibrationModel | null>(() =>
     loadCalibrationModel()
   );
+  const [globalCalibration, setGlobalCalibration] = useState<GlobalCalibrationSummary | null>(() =>
+    loadGlobalCalibration()
+  );
+  const [aiCalProfile, setAiCalProfile] = useState<AiCalibrationProfile | null>(null);
+  const [aiProviderInfo, setAiProviderInfo] = useState<{
+    id: string;
+    label: string;
+    model: string;
+    usedFallback: boolean;
+    errorNoticeTr?: string | null;
+  } | null>(null);
+  const [trainingState, setTrainingState] = useState<BackgroundCalibrationState>({
+    running: false,
+    phase: 'IDLE',
+    phaseLabel: '',
+    fetchDone: 0,
+    fetchTotal: 60,
+    round: 0,
+    maxRounds: 6,
+    bestWinRate: 0,
+    bestOosWinRate: 0,
+    bestTrades: 0,
+    currentSymbol: '',
+    timeframes: ['15m', '1h', '4h'],
+    startedAt: null,
+    errorText: null,
+  });
+  const trainingRunningRef = useRef<boolean>(false);
+  const trainingStopRef = useRef<boolean>(false);
 
   // Firebase Auth & Cloud Sync State
   const [cloudUser, setCloudUser] = useState<User | null>(null);
@@ -250,6 +293,14 @@ export default function App() {
   signalLocksRef.current = signalLocks;
   const aiReportsRef = useRef(aiReports);
   aiReportsRef.current = aiReports;
+  const universeRef = useRef(universe);
+  universeRef.current = universe;
+  const tickersRef = useRef(tickers);
+  tickersRef.current = tickers;
+  const symbolRef = useRef(symbol);
+  symbolRef.current = symbol;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
 
   const candlesRef = useRef<Candle[]>([]);
   useEffect(() => {
@@ -322,8 +373,20 @@ export default function App() {
   }, [settings.theme, settings.proxyUrl]);
 
   const handleUpdateSettings = useCallback((next: AppSettings) => {
-    setSettings(next);
-    saveSettings(next);
+    const cur = settingsRef.current;
+    // Enforce immutable calibration lock unless caller explicitly unlocks it (next.calibrationLocked === false)
+    const guarded: AppSettings =
+      cur.calibrationLocked && next.calibrationLocked !== false
+        ? {
+            ...next,
+            weights: { ...cur.weights },
+            indicatorParams: { ...cur.indicatorParams },
+            confidenceThreshold: cur.confidenceThreshold,
+            calibrationLocked: true,
+          }
+        : next;
+    setSettings(guarded);
+    saveSettings(guarded);
   }, []);
 
   const handleUpdateNotificationPrefs = useCallback(
@@ -408,22 +471,26 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleTheme = () => {
-    handleUpdateSettings({ ...settings, theme: settings.theme === 'dark' ? 'light' : 'dark' });
-  };
+  const handleToggleTheme = useCallback(() => {
+    setSettings((prev) => {
+      const next: AppSettings = { ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' };
+      saveSettings(next);
+      return next;
+    });
+  }, []);
 
-  const handleToggleWatchlist = (sym: string) => {
+  const handleToggleWatchlist = useCallback((sym: string) => {
     setWatchlist((prev) => {
       const next = prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym];
       saveWatchlist(next);
       return next;
     });
-  };
+  }, []);
 
-  const handleUpdateFilters = (next: ScannerFilterState) => {
+  const handleUpdateFilters = useCallback((next: ScannerFilterState) => {
     setScannerFilters(next);
     saveScannerFilters(next);
-  };
+  }, []);
 
   const handleSaveAiReport = useCallback((report: AiAnalysisReport) => {
     setAiReports((prev) => {
@@ -785,6 +852,187 @@ export default function App() {
     const intelligence = analyzeMacroRegime(macro, macroSeries, horizonCandles, settledScannerRows, onChain);
     return { ...macro, intelligence };
   }, [macro, macroSeries, horizonCandles, settledScannerRows, onChain]);
+  const enrichedMacroRef = useRef<MacroData | null>(null);
+  enrichedMacroRef.current = enrichedMacro;
+
+  const handleStopMultiTfTraining = useCallback(() => {
+    if (!trainingRunningRef.current) return;
+    trainingStopRef.current = true;
+    setTrainingState((prev) => ({
+      ...prev,
+      phaseLabel: 'Durduruluyor, mevcut tur tamamlanıyor...',
+    }));
+  }, []);
+
+  const handleToggleCalibrationLock = useCallback((forceState?: boolean) => {
+    const prev = settingsRef.current;
+    const nextLocked = forceState !== undefined ? forceState : !prev.calibrationLocked;
+    const updated: AppSettings = { ...prev, calibrationLocked: nextLocked };
+    setSettings(updated);
+    saveSettings(updated);
+    const curGlobal = loadGlobalCalibration();
+    if (curGlobal) {
+      const nextGlobal: GlobalCalibrationSummary = { ...curGlobal, signalsLocked: nextLocked };
+      saveGlobalCalibration(nextGlobal);
+      setGlobalCalibration(nextGlobal);
+    }
+    void applyAiCalibrationProfileRequest({
+      symbol: symbolRef.current,
+      timeframe: timeframeRef.current,
+      source: 'WALK_FORWARD',
+      weights: updated.weights,
+      indicatorParams: updated.indicatorParams,
+      confidenceThreshold: updated.confidenceThreshold,
+      signalsLocked: nextLocked,
+      targetReached70: curGlobal?.targetReached ?? undefined,
+      strategyNameTr: nextLocked ? 'Kilitli İndikatör & Sinyal Profili' : 'Kilidi Açık Kalibrasyon',
+    })
+      .then((res) => {
+        if (res.ok && res.profile) setAiCalProfile(res.profile);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleClearGlobalCalibrationAndUnlock = useCallback(() => {
+    clearGlobalCalibration();
+    setGlobalCalibration(null);
+    const prev = settingsRef.current;
+    if (prev.calibrationLocked) {
+      const updated: AppSettings = { ...prev, calibrationLocked: false };
+      setSettings(updated);
+      saveSettings(updated);
+    }
+  }, []);
+
+  const handleStartMultiTfTraining = useCallback(
+    async (opts?: { goalPreset?: AiCalibrationGoalPreset; goalPromptTr?: string }) => {
+      if (trainingRunningRef.current) return;
+      trainingRunningRef.current = true;
+      trainingStopRef.current = false;
+
+      const curSettings = settingsRef.current;
+      const activeSym = symbolRef.current;
+      const activeTf = timeframeRef.current;
+
+      setTrainingState({
+        running: true,
+        phase: 'FETCHING',
+        phaseLabel: 'Top 20 yüksek hacimli token & çoklu zamansallık eğitimi başlatılıyor...',
+        fetchDone: 0,
+        fetchTotal: 60,
+        round: 0,
+        maxRounds: 6,
+        bestWinRate: 0,
+        bestOosWinRate: 0,
+        bestTrades: 0,
+        currentSymbol: activeSym,
+        timeframes: ['15m', '1h', '4h'],
+        startedAt: Date.now(),
+        errorText: null,
+      });
+
+      try {
+        const out = await runAutonomous20TokenMultiTfTraining({
+          allSymbols: universeRef.current,
+          activeSymbol: activeSym,
+          activeTimeframe: activeTf,
+          tickers: tickersRef.current,
+          macro: enrichedMacroRef.current,
+          baseWeights: curSettings.weights,
+          baseParams: curSettings.indicatorParams,
+          baseConfidenceThreshold: curSettings.confidenceThreshold,
+          goalPreset: opts?.goalPreset,
+          goalPromptTr: opts?.goalPromptTr,
+          callbacks: {
+            shouldStop: () => trainingStopRef.current,
+            onProgress: (patch) => {
+              setTrainingState((prev) => ({
+                ...prev,
+                ...patch,
+                running: true,
+              }));
+            },
+          },
+        });
+
+        if (out.aborted) {
+          setTrainingState((prev) => ({
+            ...prev,
+            running: false,
+            phase: 'STOPPED',
+            phaseLabel: 'Eğitim kullanıcı tarafından durduruldu.',
+          }));
+          return;
+        }
+
+        if (out.errorText || !out.summary) {
+          setTrainingState((prev) => ({
+            ...prev,
+            running: false,
+            phase: 'ERROR',
+            phaseLabel: out.errorText || 'Kalibrasyon tamamlanamadı.',
+            errorText: out.errorText || 'Kalibrasyon tamamlanamadı.',
+          }));
+          return;
+        }
+
+        const summary = out.summary;
+        saveGlobalCalibration(summary);
+        setGlobalCalibration(summary);
+        if (summary.calibrationModel) {
+          setCalibrationModel(summary.calibrationModel);
+          saveCalibrationModel(summary.calibrationModel);
+        }
+        if (out.aiProfile) setAiCalProfile(out.aiProfile);
+        if (out.aiProviderInfo) setAiProviderInfo(out.aiProviderInfo);
+
+        // Phase 0 D2: Sadece DOĞRULANDI kapılarından geçen profiller otomatik kilitlenir; aksi halde SHADOW modunda çalışır
+        const verified = summary.verificationStatus === 'DOĞRULANDI';
+        const latestSettings = settingsRef.current;
+        const appliedSettings: AppSettings = {
+          ...latestSettings,
+          weights: { ...summary.weights },
+          indicatorParams: { ...summary.indicatorParams },
+          confidenceThreshold: summary.confidenceThreshold,
+          calibrationLocked: verified,
+        };
+        setSettings(appliedSettings);
+        saveSettings(appliedSettings);
+
+        setTrainingState((prev) => ({
+          ...prev,
+          running: false,
+          phase: 'DONE',
+          round: summary.iterationsCompleted ?? prev.round,
+          bestWinRate: summary.pooledWinRate,
+          bestOosWinRate: summary.pooledOutOfSampleWinRate,
+          bestTrades: summary.pooledTrades,
+          phaseLabel: `${summary.tokenCount} Token (${(summary.timeframesTested || []).join(', ')}) tamamlandı · %${summary.pooledWinRate} başarı · ${verified ? 'DOĞRULANDI & Kilitlendi' : 'Gölge/Araştırma Modu'}.`,
+        }));
+
+        setAlertBanner({
+          id: `cal_${Date.now()}`,
+          title: verified
+            ? `20 Token Kalibrasyonu Doğrulandı (%${summary.pooledWinRate}) & Kilitlendi`
+            : `20 Token Kalibrasyonu Tamamlandı (%${summary.pooledWinRate}) · Gölge Modu`,
+          body: `${summary.tokenCount} token · ${(summary.timeframesTested || []).join('/')} · ${summary.pooledTrades} işlem · OOS %${summary.pooledOutOfSampleWinRate}. ${verified ? 'Doğrulama kapıları geçildiği için ayarlar kilitlendi.' : 'Doğrulama kapıları henüz sağlanmadığı için Gölge (Shadow) modda uygulanıyor.'}`,
+          tone: summary.pooledWinRate >= 70 ? 'bull' : 'info',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Çoklu-token eğitim sırasında hata oluştu.';
+        setTrainingState((prev) => ({
+          ...prev,
+          running: false,
+          phase: 'ERROR',
+          phaseLabel: msg,
+          errorText: msg,
+        }));
+      } finally {
+        trainingRunningRef.current = false;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     loadGlobalContext();
@@ -806,7 +1054,7 @@ export default function App() {
     }, 12000);
 
     try {
-      const mainLimit = timeframe === '1m' ? 360 : 1000;
+      const mainLimit = timeframe === '1m' ? 320 : 500;
       const btcLimit = timeframe === '1m' ? 150 : 250;
       const [mainRes, h4Res, d1Res, btcRes, derivRes] = await Promise.allSettled([
         fetchFuturesKlines(symbol, timeframe, mainLimit),
@@ -874,24 +1122,28 @@ export default function App() {
       return;
     }
 
-    void Promise.allSettled(
-      fetchTfs.map(async (tf) => {
-        const res = await fetchFuturesKlines(reqSymbol, tf, 180);
-        return { tf, candles: res.candles };
-      })
-    ).then((results) => {
+    const delayTimer = setTimeout(() => {
       if (cancelled) return;
-      const nextMap: Partial<Record<Timeframe, Candle[]>> = {};
-      for (const r of results) {
-        if (r.status === 'fulfilled' && r.value.candles.length >= 35) {
-          nextMap[r.value.tf] = r.value.candles;
+      void Promise.allSettled(
+        fetchTfs.map(async (tf) => {
+          const res = await fetchFuturesKlines(reqSymbol, tf, 180);
+          return { tf, candles: res.candles };
+        })
+      ).then((results) => {
+        if (cancelled) return;
+        const nextMap: Partial<Record<Timeframe, Candle[]>> = {};
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value.candles.length >= 35) {
+            nextMap[r.value.tf] = r.value.candles;
+          }
         }
-      }
-      setMtfExtra({ symbol: reqSymbol, map: nextMap });
-    });
+        setMtfExtra({ symbol: reqSymbol, map: nextMap });
+      });
+    }, 450);
 
     return () => {
       cancelled = true;
+      clearTimeout(delayTimer);
     };
   }, [symbol, timeframe, alertRuleTfsKey]);
 
@@ -1053,6 +1305,15 @@ export default function App() {
             ? { ...prevLast, isClosed: true }
             : null;
           if (closedCandidate) {
+            const tfSec =
+              wsTf === '1m' ? 60 : wsTf === '5m' ? 300 : wsTf === '15m' ? 900 : wsTf === '30m' ? 1800 : wsTf === '1h' ? 3600 : wsTf === '4h' ? 14400 : wsTf === '1d' ? 86400 : 604800;
+            const barCloseMs = (closedCandidate.time + tfSec) * 1000;
+            const measuredDelay = Date.now() - barCloseMs;
+            if (measuredDelay >= 0 && measuredDelay <= 120_000) {
+              setWsLatencyMs(Math.round(measuredDelay));
+            } else {
+              setWsLatencyMs((prev) => prev ?? 120);
+            }
             const tail = snapshot.slice(-22, -2);
             const avgVol = tail.reduce((acc, c) => acc + c.volume, 0) / Math.max(1, tail.length);
             const rvol = avgVol > 0 ? closedCandidate.volume / avgVol : 0;
@@ -1078,7 +1339,7 @@ export default function App() {
           }
         }
 
-        // Flush immediately on bar close or new bar open; coalesce intra-bar open ticks to ~120ms to avoid React churn
+        // Flush immediately on bar close or new bar open; coalesce intra-bar open ticks to ~280ms to avoid React churn
         if (liveCandle.isClosed || !prevLast || liveCandle.time > prevLast.time) {
           if (candleFlushTimerRef.current) {
             clearTimeout(candleFlushTimerRef.current);
@@ -1096,7 +1357,7 @@ export default function App() {
               if (queued && activePairKeyRef.current === `${symbol}|${timeframe}`) {
                 flushLiveCandle(queued);
               }
-            }, 120);
+            }, 280);
           }
         }
       },
@@ -1385,10 +1646,34 @@ export default function App() {
     cloudUser,
   ]);
 
+  const lastLedgerEvalRef = useRef<{ pair: string; barTime: number; lockKey: string; at: number; price: number }>({
+    pair: '',
+    barTime: 0,
+    lockKey: '',
+    at: 0,
+    price: 0,
+  });
+
   // Track confirmed signals in persistent Ledger + evaluate TP/SL & Post-Trade Audit via SignalManager + Firestore Read-Before-Write
   useEffect(() => {
     if (!assessment) return;
     const price = assessment.price;
+    const now = Date.now();
+    const pairKey = `${assessment.symbol}|${assessment.timeframe}`;
+    const lockKey = `${currentSignalLock?.lockedBarTime ?? 0}|${currentSignalLock?.configHash ?? ''}|${contextSettled ? 1 : 0}`;
+    const prevEval = lastLedgerEvalRef.current;
+    if (
+      prevEval.pair === pairKey &&
+      prevEval.barTime === lastClosedBarTime &&
+      prevEval.lockKey === lockKey &&
+      prevEval.price > 0 &&
+      Math.abs(price - prevEval.price) / prevEval.price < 0.0015 &&
+      now - prevEval.at < 3000
+    ) {
+      return;
+    }
+    lastLedgerEvalRef.current = { pair: pairKey, barTime: lastClosedBarTime, lockKey, at: now, price };
+
     const changedRecords: TrackedSignalRecord[] = [];
 
     setLedger((prev) => {
@@ -1565,8 +1850,9 @@ export default function App() {
         if (!Number.isFinite(symPrice) || symPrice <= 0) return t;
 
         const isLong = t.side === 'LONG';
+        const relDelta = t.lastPrice > 0 ? Math.abs(symPrice - t.lastPrice) / t.lastPrice : 1;
         let updated: CommanderTrackedTrade = t;
-        if (Math.abs(symPrice - t.lastPrice) > 1e-12 || now - t.lastCheckedAt > 8000) {
+        if (relDelta >= 0.001 || now - t.lastCheckedAt >= 15000) {
           updated = { ...t, lastPrice: symPrice, lastCheckedAt: now };
           changed = true;
         }
@@ -1999,15 +2285,51 @@ export default function App() {
     const collected: ScannerCoinRow[] = [];
     const batchSize = 4;
 
+    const getLastClosedTime = (cs: Candle[]): number => {
+      if (cs.length === 0) return 0;
+      const last = cs[cs.length - 1];
+      return last.isClosed ? last.time : (cs[cs.length - 2]?.time ?? 0);
+    };
+
     try {
       for (let i = 0; i < targetList.length; i += batchSize) {
         const batch = targetList.slice(i, i + batchSize);
         const results = await Promise.allSettled(
           batch.map(async (sym) => {
+            const prevRow = prevRowsMap.get(sym);
+            const t24 = tickers.get(sym);
+            const canTryFastLock = Boolean(
+              prevRow &&
+                sameConfig &&
+                prevRow.tfCells &&
+                Object.keys(prevRow.tfCells).length === 6 &&
+                Number.isFinite(prevRow.closedBarTime)
+            );
+
+            let prefetched1h: Candle[] | null = null;
+            if (canTryFastLock && prevRow) {
+              try {
+                const r1hFast = await fetchFuturesKlines(sym, '1h', 180);
+                const c1hFast = r1hFast.candles;
+                if (c1hFast.length >= 40 && getLastClosedTime(c1hFast) === prevRow.closedBarTime) {
+                  return {
+                    ...prevRow,
+                    price: t24?.lastPrice || c1hFast[c1hFast.length - 1]?.close || prevRow.price,
+                    change24h: t24?.priceChangePercent ?? prevRow.change24h,
+                    stabilityTag: 'KİLİTLİ' as const,
+                    updatedAt: Date.now(),
+                  };
+                }
+                prefetched1h = c1hFast;
+              } catch {
+                // fallback to full fetch below
+              }
+            }
+
             const [r15m, r30m, r1h, r4h, r1d, r1w] = await Promise.allSettled([
               fetchFuturesKlines(sym, '15m', 120),
               fetchFuturesKlines(sym, '30m', 120),
-              fetchFuturesKlines(sym, '1h', 180),
+              prefetched1h ? Promise.resolve({ candles: prefetched1h }) : fetchFuturesKlines(sym, '1h', 180),
               fetchFuturesKlines(sym, '4h', 140),
               fetchFuturesKlines(sym, '1d', 120),
               fetchFuturesKlines(sym, '1w', 80),
@@ -2044,8 +2366,6 @@ export default function App() {
             });
 
             const closedBarTime = mainAssess.timestamp;
-            const t24 = tickers.get(sym);
-            const prevRow = prevRowsMap.get(sym);
 
             // Closed-bar lock: if the 1h closed bar and calibration config are identical, hold exact locked verdict to prevent churn
             if (
@@ -2098,6 +2418,7 @@ export default function App() {
                         aggressiveness: settings.aggressiveness,
                         accountBalanceUsdt: settings.accountBalanceUsdt,
                         riskPerTradePct: settings.riskPerTradePct,
+                        scanLite: true,
                       });
                 const dir = a.finalClass.includes('AL') ? 'AL' : a.finalClass.includes('SAT') ? 'SAT' : 'NÖTR';
                 tfCells[tfKey] = {
@@ -2124,9 +2445,12 @@ export default function App() {
             const tfAlignmentScore = alignDen > 0 ? Math.round((alignNum / alignDen) * 100) : 0;
 
             // Multi-pillar metadata: active formations, AutoFib status, temporal indicator consensus
+            const confirmedForms = (mainAssess.formations ?? []).filter(
+              (f) => f.stage === 'TAMAMLANDI' && f.confidence > 0
+            );
             const topFormation =
-              mainAssess.formations && mainAssess.formations.length > 0
-                ? [...mainAssess.formations].sort((a, b) => b.confidence - a.confidence)[0]
+              confirmedForms.length > 0
+                ? [...confirmedForms].sort((a, b) => b.confidence - a.confidence)[0]
                 : null;
             const formationLabel = topFormation
               ? `${topFormation.name} (${topFormation.predictedDirection === 'YUKARI' ? 'AL' : topFormation.predictedDirection === 'AŞAĞI' ? 'SAT' : 'NÖTR'})`
@@ -2304,8 +2628,10 @@ export default function App() {
           }
         }
 
-        // Stream live incremental results while scanning
-        if (collected.length > 0) {
+        // Batch incremental UI updates every 16 coins + yield to browser event loop for smooth responsiveness
+        const batchIdx = Math.floor(i / batchSize);
+        const isLastBatch = i + batchSize >= targetList.length;
+        if (collected.length > 0 && (batchIdx % 4 === 3 || isLastBatch)) {
           setScannerRows([...collected]);
         }
         setScanProgress({
@@ -2314,8 +2640,14 @@ export default function App() {
           total: targetList.length,
           currentSymbol: batch[batch.length - 1] || '',
         });
+        if (!isLastBatch) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
       }
 
+      if (collected.length > 0) {
+        setScannerRows([...collected]);
+      }
       scannerConfigHashRef.current = scanConfigHash;
       const doneTs = Date.now();
       saveScannerCache(collected, doneTs);
@@ -2328,10 +2660,58 @@ export default function App() {
 
   // Scanner runs strictly on manual user request ("Şimdi Tara") to avoid unwanted background scans.
 
-  const handleOpenCoin = (sym: string) => {
-    handleSelectSymbol(sym);
-    setActiveTab('GRAFİK');
-  };
+  const handleOpenCoin = useCallback(
+    (sym: string) => {
+      handleSelectSymbol(sym);
+      setActiveTab('GRAFİK');
+    },
+    [handleSelectSymbol]
+  );
+
+  const handleOpenNotifModal = useCallback(() => setTopNavNotifModalOpen(true), []);
+
+  const handleCloudAuthClick = useCallback(() => {
+    if (cloudUser) {
+      setActiveTab('AYAR');
+    } else {
+      void handleGoogleSignIn();
+    }
+  }, [cloudUser, handleGoogleSignIn]);
+
+  const handleOpenMacro = useCallback((asset?: MacroAssetKey) => {
+    if (asset) setMacroFocusAsset(asset);
+    setActiveTab('MAKRO');
+  }, []);
+
+  const handleUpdateOverlays = useCallback((ov: AppSettings['overlays']) => {
+    setSettings((prev) => {
+      const next = { ...prev, overlays: ov };
+      saveSettings(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleTradePlanLines = useCallback(() => {
+    setSettings((prev) => {
+      const next = {
+        ...prev,
+        overlays: { ...prev.overlays, tradePlan: !prev.overlays.tradePlan },
+      };
+      saveSettings(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSmartEntry = useCallback(() => {
+    setSettings((prev) => {
+      const next = {
+        ...prev,
+        smartEntryEnabled: !(prev.smartEntryEnabled ?? true),
+      };
+      saveSettings(next);
+      return next;
+    });
+  }, []);
 
   return (
     <div className="min-h-[100dvh] w-full overflow-x-clip bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 pb-20 md:pb-8 [@media(orientation:landscape)_and_(max-height:430px)]:pb-3 touch-interactive">
@@ -2341,21 +2721,18 @@ export default function App() {
         theme={settings.theme}
         onToggleTheme={handleToggleTheme}
         wsConnected={wsConnected}
+        latencyMs={wsLatencyMs}
         mobileBottomNav={settings.mobileBottomNav}
         scanProgress={scanProgress}
+        calibrationProgress={trainingState}
+        calibrationLocked={Boolean(settings.calibrationLocked)}
         cloudUserEmail={cloudUser?.email}
         cloudSyncing={cloudSyncing}
         notificationsActive={Boolean(
           settings.notificationsEnabled || settings.soundAlertsEnabled !== false
         )}
-        onNotificationClick={() => setTopNavNotifModalOpen(true)}
-        onCloudAuthClick={() => {
-          if (cloudUser) {
-            setActiveTab('AYAR');
-          } else {
-            void handleGoogleSignIn();
-          }
-        }}
+        onNotificationClick={handleOpenNotifModal}
+        onCloudAuthClick={handleCloudAuthClick}
       />
 
       <NotificationModal
@@ -2412,10 +2789,7 @@ export default function App() {
               scanProgress={scanProgress}
               onStartScan={runFullScanner}
               onOpenCoin={handleOpenCoin}
-              onOpenMacro={(asset) => {
-                if (asset) setMacroFocusAsset(asset);
-                setActiveTab('MAKRO');
-              }}
+              onOpenMacro={handleOpenMacro}
               dataSourceLabel={universeSource}
               volumeBursts={volumeBursts}
             />
@@ -2456,7 +2830,7 @@ export default function App() {
                   onSelectSymbol={handleSelectSymbol}
                   onSelectTimeframe={handleSelectTimeframe}
                   overlays={settings.overlays}
-                  onUpdateOverlays={(ov) => handleUpdateSettings({ ...settings, overlays: ov })}
+                  onUpdateOverlays={handleUpdateOverlays}
                   subPanel1={settings.subPanel1 || 'COMPOSITE_REVERSAL'}
                   subPanel2={settings.subPanel2 ?? null}
                   onChangeSubPanel1={handleChangeSubPanel1}
@@ -2480,24 +2854,14 @@ export default function App() {
                     macro={enrichedMacro}
                     ledger={ledger}
                     showTradePlanLines={settings.overlays.tradePlan}
-                    onToggleTradePlanLines={() =>
-                      handleUpdateSettings({
-                        ...settings,
-                        overlays: { ...settings.overlays, tradePlan: !settings.overlays.tradePlan },
-                      })
-                    }
+                    onToggleTradePlanLines={handleToggleTradePlanLines}
                     notificationsEnabled={settings.notificationsEnabled}
                     vibrationEnabled={settings.vibrationEnabled ?? true}
                     soundAlertsEnabled={settings.soundAlertsEnabled ?? true}
                     strongSignalAlertsOnly={settings.strongSignalAlertsOnly ?? true}
                     alertRules={settings.alertRules}
                     smartEntryEnabled={settings.smartEntryEnabled ?? true}
-                    onToggleSmartEntry={() =>
-                      handleUpdateSettings({
-                        ...settingsRef.current,
-                        smartEntryEnabled: !(settingsRef.current.smartEntryEnabled ?? true),
-                      })
-                    }
+                    onToggleSmartEntry={handleToggleSmartEntry}
                     onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
                   />
                 )}
@@ -2541,6 +2905,36 @@ export default function App() {
               tickers={tickers}
               onSelectSymbol={handleSelectSymbol}
               onSelectTimeframe={handleSelectTimeframe}
+              trainingState={trainingState}
+              globalCalibration={globalCalibration}
+              onGlobalCalibrationChange={(next) => {
+                if (next) {
+                  saveGlobalCalibration(next);
+                  setGlobalCalibration(next);
+                } else {
+                  handleClearGlobalCalibrationAndUnlock();
+                }
+              }}
+              aiCalProfile={aiCalProfile}
+              onAiCalProfileChange={setAiCalProfile}
+              aiProviderInfo={aiProviderInfo}
+              onAiProviderInfoChange={setAiProviderInfo}
+              onStartMultiTfTraining={handleStartMultiTfTraining}
+              onStopMultiTfTraining={handleStopMultiTfTraining}
+              onToggleCalibrationLock={handleToggleCalibrationLock}
+              onApplyCalibratedAndLock={(nextSettings, nextSummary) => {
+                const lockedSettings: AppSettings = {
+                  ...nextSettings,
+                  calibrationLocked: true,
+                };
+                setSettings(lockedSettings);
+                saveSettings(lockedSettings);
+                if (nextSummary) {
+                  const lockedSummary = { ...nextSummary, signalsLocked: true };
+                  saveGlobalCalibration(lockedSummary);
+                  setGlobalCalibration(lockedSummary);
+                }
+              }}
             />
           </ModuleErrorBoundary>
         )}
@@ -2619,6 +3013,8 @@ export default function App() {
               onCloseTrackedTrade={handleCloseCommanderTrade}
               onRemoveTrackedTrade={handleRemoveCommanderTrade}
               onApplyAiCalibration={(patch) => {
+                // Respect immutable calibration lock so Komutan never overwrites locked AL/SAT parameters
+                if (settingsRef.current.calibrationLocked) return;
                 const nextSettings: AppSettings = {
                   ...settingsRef.current,
                   weights: patch.weights,
@@ -2627,7 +3023,7 @@ export default function App() {
                 };
                 handleUpdateSettings(nextSettings);
                 const prevGlobal = loadGlobalCalibration();
-                saveGlobalCalibration({
+                const nextGlobal: GlobalCalibrationSummary = {
                   updatedAt: Date.now(),
                   timeframe,
                   tokenCount: prevGlobal?.tokenCount ?? 1,
@@ -2652,7 +3048,9 @@ export default function App() {
                   indicatorParams: patch.indicatorParams,
                   confidenceThreshold: patch.confidenceThreshold,
                   tokenResults: prevGlobal?.tokenResults ?? [],
-                });
+                };
+                saveGlobalCalibration(nextGlobal);
+                setGlobalCalibration(nextGlobal);
               }}
               weakPasswordWarning={weakPasswordWarning}
               onOpenCoinChart={handleOpenCoin}

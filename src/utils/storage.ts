@@ -42,6 +42,8 @@ const KEYS = {
   AGENT_SAFETY: 'nexus_agent_safety_v1',
   SETTINGS_TS: 'nexus_qe_settings_ts_v1',
   COMMANDER_TRADES: 'nexus_qe_commander_trades_v1',
+  COMMANDER_CHAT_HISTORY: 'nexus_qe_commander_chat_v1',
+  COMMANDER_SCAN_RESULT: 'nexus_qe_commander_scan_v1',
 };
 
 export const DEFAULT_WEIGHTS: LayerWeights = {
@@ -95,6 +97,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     minBarsBetweenMarkers: 6,
   },
   featureFlags: { ...DEFAULT_FEATURE_FLAGS },
+  calibrationLocked: false,
   overlays: {
     ema: false,
     supertrend: false,
@@ -324,6 +327,7 @@ export function loadSettings(): AppSettings {
     indicatorParams: mergedParams,
     overlays: mergedOverlays,
     featureFlags: mergedFeatureFlags,
+    calibrationLocked: Boolean(saved.calibrationLocked),
   };
 }
 
@@ -541,6 +545,40 @@ export function loadCommanderTrades(): CommanderTrackedTrade[] {
 
 export function saveCommanderTrades(trades: CommanderTrackedTrade[]): void {
   safeWrite(KEYS.COMMANDER_TRADES, trades.slice(0, 60));
+}
+
+export function loadCommanderChatHistory<T>(): T[] {
+  const arr = safeRead<T[]>(KEYS.COMMANDER_CHAT_HISTORY, []);
+  return Array.isArray(arr) ? arr.slice(0, 40) : [];
+}
+
+export function saveCommanderChatHistory<T>(items: T[]): void {
+  safeWrite(KEYS.COMMANDER_CHAT_HISTORY, Array.isArray(items) ? items.slice(0, 40) : []);
+}
+
+export function clearCommanderChatHistory(): void {
+  try {
+    localStorage.removeItem(KEYS.COMMANDER_CHAT_HISTORY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadCommanderScanResult<T>(): T | null {
+  const res = safeRead<T | null>(KEYS.COMMANDER_SCAN_RESULT, null);
+  return res && typeof res === 'object' ? res : null;
+}
+
+export function saveCommanderScanResult<T>(scan: T | null): void {
+  if (!scan) {
+    try {
+      localStorage.removeItem(KEYS.COMMANDER_SCAN_RESULT);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  safeWrite(KEYS.COMMANDER_SCAN_RESULT, scan);
 }
 
 export function exportAllLocalData(): string {

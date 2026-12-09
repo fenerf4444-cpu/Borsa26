@@ -105,6 +105,7 @@ import { formatPct, formatPrice, formatShortDateTime } from '../utils/format';
 import { CoinLogo } from './CoinLogo';
 import { ChartCaptureOptions, ChartShareModal } from './ChartShareModal';
 import { PatternOverlay } from './PatternOverlay';
+import { ComboPanelsBar } from './ComboPanelsBar';
 
 interface BuildOverlaysFlags {
   needNw: boolean;
@@ -659,7 +660,7 @@ function buildAutoOverlaysForTimeframe(
   return next;
 }
 
-export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
+export const ChartWorkspace: React.FC<ChartWorkspaceProps> = React.memo(({
   symbol,
   timeframe,
   candles,
@@ -1481,8 +1482,58 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const isDark = theme === 'dark';
 
+  const prevSafeInputRef = useRef<{
+    len: number;
+    firstTime: number;
+    penultTime: number;
+    penultClose: number;
+    penultNormTime: number;
+    out: Candle[];
+  } | null>(null);
+
   // Ensure strictly finite, integer-second, geometrically valid (high >= max(o,c), low <= min(o,c)) & ascending candles
   const safeCandles = useMemo(() => {
+    const n = candles.length;
+    const prev = prevSafeInputRef.current;
+    if (
+      prev &&
+      n >= 2 &&
+      n === prev.len &&
+      n === prev.out.length &&
+      candles[0]?.time === prev.firstTime &&
+      candles[n - 2]?.time === prev.penultTime &&
+      candles[n - 2]?.close === prev.penultClose
+    ) {
+      const c = candles[n - 1];
+      const t = Number.isFinite(c.time) ? Math.trunc(c.time) : NaN;
+      if (
+        Number.isFinite(t) &&
+        t > 0 &&
+        t > prev.penultNormTime &&
+        Number.isFinite(c.open) &&
+        Number.isFinite(c.high) &&
+        Number.isFinite(c.low) &&
+        Number.isFinite(c.close) &&
+        Number.isFinite(c.volume) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0
+      ) {
+        const normLast: Candle = {
+          ...c,
+          time: t,
+          high: Math.max(c.open, c.high, c.close),
+          low: Math.min(c.open, c.low, c.close),
+          volume: Math.max(0, c.volume),
+        };
+        const out = prev.out.slice(0, -1);
+        out.push(normLast);
+        prevSafeInputRef.current = { ...prev, out };
+        return out;
+      }
+    }
+
     const out: Candle[] = [];
     let lastTime = -Infinity;
     for (const c of candles) {
@@ -1512,6 +1563,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         });
         lastTime = t;
       }
+    }
+    if (n >= 2 && out.length === n) {
+      prevSafeInputRef.current = {
+        len: n,
+        firstTime: candles[0].time,
+        penultTime: candles[n - 2].time,
+        penultClose: candles[n - 2].close,
+        penultNormTime: out[out.length - 2].time,
+        out,
+      };
+    } else {
+      prevSafeInputRef.current = null;
     }
     return out;
   }, [candles]);
@@ -8624,6 +8687,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         </div>
       )}
 
+      {/* K1–K5 Kombo Özeti Şeridi ve Paralel Alt Panelleri (Gölge Modu) */}
+      {!captureMode && !isFullscreenLayout && (
+        <ComboPanelsBar
+          symbol={symbol}
+          timeframe={timeframe}
+          candles={safeCandles}
+          htfCandles={
+            timeframe === '4h' || timeframe === '1d'
+              ? mtfCandles?.['1d']
+              : mtfCandles?.['4h']
+          }
+          derivatives={derivatives}
+        />
+      )}
+
       {/* Collapsible Integrated NEXUS AI Quant Bot Panel */}
       {botOpen && !captureMode && (
         <div
@@ -8950,4 +9028,4 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       />
     </section>
   );
-};
+});

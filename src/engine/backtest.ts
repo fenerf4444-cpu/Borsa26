@@ -2,6 +2,7 @@ import {
   AppSettings,
   BacktestResult,
   BacktestTrade,
+  CalibrationRoundRecord,
   Candle,
   GlobalCalibrationSummary,
   IndicatorParams,
@@ -130,8 +131,9 @@ function simulateTradesInternal(
       continue;
     }
 
+    if (i + 1 >= n) break;
     const dir = sig.direction;
-    const entry = arr.close[i];
+    const entry = arr.open[i + 1] > 0 ? arr.open[i + 1] : arr.close[i];
     const atrVal = Math.max(sig.dynamicAtr, entry * 0.0025);
     const slDist = atrVal * slMult;
     const tp1Dist = slDist * tp1R;
@@ -1077,3 +1079,573 @@ export function calibrateSettingsFromFeedback(
     summaryNote,
   };
 }
+
+export interface MultiTfDatasetItem {
+  symbol: string;
+  timeframe: Timeframe;
+  candles: Candle[];
+}
+
+export interface AuditInsightsForCalibration {
+  topIndicators: Array<{ name: string; winRate: number; total: number }>;
+  topFormations: Array<{ name: string; winRate: number; total: number }>;
+  dominantLayerBias: {
+    trendBoost: number;
+    momBoost: number;
+    volBoost: number;
+    ctxBoost: number;
+  };
+}
+
+const clampInt = (v: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(v)));
+const clampDec = (v: number, min: number, max: number, d = 1) => {
+  const f = 10 ** d;
+  return Math.max(min, Math.min(max, Math.round(v * f) / f));
+};
+
+export async function optimizeIterativeMultiTfAcrossTokens(options: {
+  items: MultiTfDatasetItem[];
+  primaryTimeframe: Timeframe;
+  timeframesTested: Timeframe[];
+  baseWeights: LayerWeights;
+  baseParams: IndicatorParams;
+  baseConfidenceThreshold: number;
+  macroBiasNorm?: number;
+  targetWinRate?: number;
+  maxRounds?: number;
+  auditInsights?: AuditInsightsForCalibration;
+  shouldStop?: () => boolean;
+  onRoundProgress?: (p: {
+    round: number;
+    maxRounds: number;
+    bestWinRate: number;
+    bestOosWinRate: number;
+    pooledTrades: number;
+    phaseLabel: string;
+  }) => void;
+}): Promise<GlobalCalibrationSummary> {
+  const {
+    items,
+    primaryTimeframe,
+    timeframesTested,
+    baseWeights,
+    baseParams,
+    baseConfidenceThreshold,
+    macroBiasNorm = 0,
+    targetWinRate = 70,
+    maxRounds = 6,
+    auditInsights,
+    shouldStop,
+    onRoundProgress,
+  } = options;
+
+  const validItems = items.filter((it) => it.candles.length >= 150);
+  const uniqueRequestedTokens = Array.from(new Set(items.map((i) => i.symbol)));
+  const validSymbolSet = new Set(validItems.map((i) => i.symbol));
+  const droppedTokens = uniqueRequestedTokens
+    .filter((sym) => !validSymbolSet.has(sym))
+    .map((sym) => ({ symbol: sym, reason: 'Yetersiz mum (<150)' }));
+
+  // Precompute invariant indicator series once per (symbol, timeframe) pair
+  const precomputed = validItems.map((it) => {
+    const baseOut = computeCalibratedConfluence(
+      it.candles,
+      baseWeights,
+      baseParams,
+      baseConfidenceThreshold,
+      macroBiasNorm
+    );
+    const s = baseOut.series;
+    return {
+      symbol: it.symbol,
+      timeframe: it.timeframe,
+      candles: it.candles,
+      invariantPre: {
+        arr: s.arr,
+        ema21: s.ema21,
+        ema50: s.ema50,
+        ema200: s.ema200,
+        st: s.st,
+        ut: s.ut,
+        adx: s.adx,
+        chop: s.chop,
+        atr: s.atr,
+        dynamicAtr: s.dynamicAtr,
+        rsi: s.rsi,
+        crsi: s.crsi,
+        macd: s.macd,
+        obv: s.obv,
+        obvEma: s.obvEma,
+        cmf: s.cmf,
+        cvd: s.cvd,
+        rvol: s.rvol,
+        wt: s.wt,
+        sqz: s.sqz,
+        tdiPro: s.tdiPro,
+        earlyPulse: s.earlyPulse,
+        divEngineRes: s.divEngineRes,
+        compositeReversal: s.compositeReversal,
+        qqeMod: s.qqeMod,
+        stcSummary: s.stcSummary,
+        smartFlow: s.smartFlow,
+      },
+    };
+  });
+
+  const minTradesRequired = Math.max(18, Math.min(36, Math.floor(uniqueRequestedTokens.length * 1.1)));
+
+  type CandidateEval = {
+    key: string;
+    score: number;
+    weights: LayerWeights;
+    params: IndicatorParams;
+    threshold: number;
+    summary: GlobalCalibrationSummary;
+  };
+
+  const evaluateCandidate = (w: LayerWeights, p: IndicatorParams, th: number): CandidateEval => {
+    const cleanW: LayerWeights = {
+      trendB: clampInt(w.trendB, 14, 42),
+      momentumC: clampInt(w.momentumC, 14, 42),
+      volumeD: clampInt(w.volumeD, 12, 36),
+      derivativesE: clampInt(w.derivativesE, 6, 28),
+      contextF: clampInt(w.contextF, 10, 34),
+      whaleG: clampInt(w.whaleG, 6, 24),
+      orderFlowH: clampInt(w.orderFlowH, 5, 24),
+      onChainI: clampInt(w.onChainI, 4, 20),
+    };
+    const cleanP: IndicatorParams = {
+      nwBandwidth: clampDec(p.nwBandwidth, 5.0, 14.0, 1),
+      nwMultiplier: clampDec(p.nwMultiplier, 1.8, 3.4, 1),
+      atrMultiplier: clampDec(p.atrMultiplier, 1.5, 2.7, 1),
+      bub3Smoothing: clampInt(p.bub3Smoothing, 2, 6),
+      minBarsBetweenMarkers: clampInt(p.minBarsBetweenMarkers, 4, 10),
+    };
+    const cleanTh = clampInt(th, 66, 86);
+    const key = `${cleanW.trendB}-${cleanW.momentumC}-${cleanW.volumeD}-${cleanW.contextF}-${cleanW.whaleG}-${cleanW.orderFlowH}|${cleanP.nwBandwidth}-${cleanP.nwMultiplier}-${cleanP.atrMultiplier}-${cleanP.bub3Smoothing}-${cleanP.minBarsBetweenMarkers}|${cleanTh}`;
+
+    let pooledTrades = 0;
+    let pooledWins = 0;
+    let oosWinsSum = 0;
+    let oosTradeSum = 0;
+    let isWinsSum = 0;
+    let isTradeSum = 0;
+    let expWeightedSum = 0;
+    let netReturnSum = 0;
+    let maxDdMax = 0;
+    let winRTotal = 0;
+    let lossRAbsTotal = 0;
+    const allPooledSamples: CalibrationSample[] = [];
+
+    const perTokenAcc = new Map<
+      string,
+      {
+        trades: number;
+        wins: number;
+        oosTrades: number;
+        oosWins: number;
+        expWeightSum: number;
+        netRetSum: number;
+        tfCount: number;
+        grossWinR: number;
+        grossLossAbsR: number;
+      }
+    >();
+
+    for (const item of precomputed) {
+      const confOut = computeCalibratedConfluence(
+        item.candles,
+        cleanW,
+        cleanP,
+        cleanTh,
+        macroBiasNorm,
+        item.invariantPre
+      );
+      const stats = simulateTradesInternal(item.symbol, item.timeframe, item.candles, confOut, cleanP);
+      const res = stats.result;
+      for (const t of stats.allTrades) {
+        allPooledSamples.push({ strengthScore: t.confidence, won: t.rMultiple > 0 });
+      }
+      pooledTrades += res.totalTrades;
+      pooledWins += res.wins;
+      netReturnSum += res.netReturnPct;
+      if (res.maxDrawdownPct > maxDdMax) maxDdMax = res.maxDrawdownPct;
+
+      if (res.totalTrades > 0) {
+        expWeightedSum += res.expectancyR * res.totalTrades;
+        oosWinsSum += stats.outWins;
+        oosTradeSum += stats.outCount;
+        isWinsSum += stats.inWins;
+        isTradeSum += stats.inCount;
+        winRTotal += stats.grossWinR;
+        lossRAbsTotal += stats.grossLossAbsR;
+      }
+
+      const acc = perTokenAcc.get(item.symbol) || {
+        trades: 0,
+        wins: 0,
+        oosTrades: 0,
+        oosWins: 0,
+        expWeightSum: 0,
+        netRetSum: 0,
+        tfCount: 0,
+        grossWinR: 0,
+        grossLossAbsR: 0,
+      };
+      acc.trades += res.totalTrades;
+      acc.wins += res.wins;
+      acc.oosTrades += stats.outCount;
+      acc.oosWins += stats.outWins;
+      acc.expWeightSum += res.expectancyR * res.totalTrades;
+      acc.netRetSum += res.netReturnPct;
+      acc.tfCount += 1;
+      acc.grossWinR += stats.grossWinR;
+      acc.grossLossAbsR += stats.grossLossAbsR;
+      perTokenAcc.set(item.symbol, acc);
+    }
+
+    let activeTokens = 0;
+    let tokensAbove70 = 0;
+    const tokenResults: TokenCalibrationSummary[] = [];
+    for (const [sym, acc] of perTokenAcc.entries()) {
+      const wr = acc.trades > 0 ? Number(((acc.wins / acc.trades) * 100).toFixed(1)) : 0;
+      const oosWr = acc.oosTrades > 0 ? Number(((acc.oosWins / acc.oosTrades) * 100).toFixed(1)) : wr;
+      const pf = acc.grossLossAbsR > 0 ? Number((acc.grossWinR / acc.grossLossAbsR).toFixed(2)) : null;
+      const expR = acc.trades > 0 ? Number((acc.expWeightSum / acc.trades).toFixed(2)) : 0;
+      const netPct = acc.tfCount > 0 ? Number((acc.netRetSum / acc.tfCount).toFixed(2)) : 0;
+      if (acc.trades > 0) {
+        activeTokens++;
+        if (wr >= targetWinRate) tokensAbove70++;
+      }
+      tokenResults.push({
+        symbol: sym,
+        trades: acc.trades,
+        wins: acc.wins,
+        winRate: wr,
+        outOfSampleWinRate: oosWr,
+        outOfSampleTrades: acc.oosTrades,
+        profitFactor: pf,
+        expectancyR: expR,
+        netReturnPct: netPct,
+        isInsufficientSample: acc.trades < 4,
+      });
+    }
+    tokenResults.sort((a, b) => b.winRate - a.winRate || b.trades - a.trades);
+
+    const pooledWinRate = pooledTrades > 0 ? Number(((pooledWins / pooledTrades) * 100).toFixed(1)) : 0;
+    const pooledOosWinRate =
+      oosTradeSum > 0 ? Number(((oosWinsSum / oosTradeSum) * 100).toFixed(1)) : pooledWinRate;
+    const pooledIsWinRate =
+      isTradeSum > 0 ? Number(((isWinsSum / isTradeSum) * 100).toFixed(1)) : pooledWinRate;
+    const pooledExpectancyR = pooledTrades > 0 ? Number((expWeightedSum / pooledTrades).toFixed(2)) : 0;
+    const pooledProfitFactor =
+      lossRAbsTotal > 0 ? Number((winRTotal / lossRAbsTotal).toFixed(2)) : null;
+    const avgNetReturnPct =
+      precomputed.length > 0 ? Number((netReturnSum / precomputed.length).toFixed(2)) : 0;
+
+    let score = -9999;
+    if (pooledTrades >= Math.max(8, Math.floor(minTradesRequired * 0.5))) {
+      const sampleCoverage = Math.min(1, pooledTrades / Math.max(24, minTradesRequired));
+      const samplePenalty = pooledTrades < minTradesRequired ? (minTradesRequired - pooledTrades) * 1.4 : 0;
+      const consistencyPct = activeTokens > 0 ? (tokensAbove70 / activeTokens) * 100 : 0;
+      const win70Bonus = pooledWinRate >= targetWinRate ? 28 + (pooledWinRate - targetWinRate) * 0.6 : (pooledWinRate - targetWinRate) * 1.5;
+      const oos70Bonus = pooledOosWinRate >= targetWinRate ? 22 + (pooledOosWinRate - targetWinRate) * 0.5 : (pooledOosWinRate - targetWinRate) * 1.25;
+      const overfitPenalty = Math.max(0, pooledIsWinRate - pooledOosWinRate) * 0.45;
+      const ddPenalty = maxDdMax * 0.4;
+
+      score =
+        pooledOosWinRate * 0.45 +
+        pooledWinRate * 0.4 +
+        pooledExpectancyR * 36 +
+        Math.min(pooledProfitFactor ?? (pooledWins > 0 ? 4.2 : 0), 4.2) * 8 +
+        consistencyPct * 0.2 +
+        sampleCoverage * 18 +
+        win70Bonus +
+        oos70Bonus -
+        samplePenalty -
+        overfitPenalty -
+        ddPenalty;
+    }
+
+    const pooledCalibration = fitProbabilityCalibration(allPooledSamples, primaryTimeframe);
+    const gateEval = evaluateVerificationGates({
+      totalTrades: pooledTrades,
+      wins: pooledWins,
+      winRate: pooledWinRate,
+      expectancyR: pooledExpectancyR,
+      profitFactor: pooledProfitFactor,
+      maxDrawdownPct: Number(maxDdMax.toFixed(2)),
+      inSampleWinRate: pooledIsWinRate,
+      outOfSampleWinRate: pooledOosWinRate,
+    });
+
+    return {
+      key,
+      score,
+      weights: cleanW,
+      params: cleanP,
+      threshold: cleanTh,
+      summary: {
+        updatedAt: Date.now(),
+        timeframe: primaryTimeframe,
+        timeframesTested,
+        tokenCount: validSymbolSet.size,
+        requestedTokenCount: uniqueRequestedTokens.length,
+        tokens: Array.from(validSymbolSet),
+        droppedTokens,
+        purgedWalkForward: true,
+        evaluationMode: 'RESEARCH_REPLAY',
+        verificationStatus: gateEval.verificationStatus,
+        failingCriteria: gateEval.failingCriteria,
+        isInsufficientSample: gateEval.isInsufficientSample,
+        calibrationModel: pooledCalibration,
+        pooledTrades,
+        pooledWins,
+        pooledWinRate,
+        pooledOutOfSampleWinRate: pooledOosWinRate,
+        pooledOutOfSampleTrades: oosTradeSum,
+        pooledProfitFactor,
+        pooledExpectancyR,
+        pooledNetReturnPct: avgNetReturnPct,
+        weights: cleanW,
+        indicatorParams: cleanP,
+        confidenceThreshold: cleanTh,
+        tokenResults,
+        topIndicators: auditInsights?.topIndicators.slice(0, 6) || [],
+        topFormations: auditInsights?.topFormations.slice(0, 6) || [],
+        targetWinRatePct: targetWinRate,
+        targetReached:
+          pooledWinRate >= targetWinRate &&
+          pooledOosWinRate >= Math.max(66, targetWinRate - 2) &&
+          pooledTrades >= Math.min(20, minTradesRequired),
+        signalsLocked: gateEval.verificationStatus === 'DOĞRULANDI',
+      },
+    };
+  };
+
+  const testedKeys = new Set<string>();
+  const pool: CandidateEval[] = [];
+  const tryEval = (w: LayerWeights, p: IndicatorParams, th: number) => {
+    const res = evaluateCandidate(w, p, th);
+    if (!testedKeys.has(res.key)) {
+      testedKeys.add(res.key);
+      pool.push(res);
+    }
+    return res;
+  };
+
+  // Seed baseline
+  let best = tryEval(baseWeights, baseParams, baseConfidenceThreshold);
+  const iterationHistory: CalibrationRoundRecord[] = [];
+
+  const bias = auditInsights?.dominantLayerBias ?? {
+    trendBoost: 2,
+    momBoost: 2,
+    volBoost: 2,
+    ctxBoost: 2,
+  };
+
+  // Round 1: Audit-informed + Diverse Multi-TF Search Grid
+  const round1Weights: LayerWeights[] = [
+    {
+      ...baseWeights,
+      trendB: clampInt(28 + bias.trendBoost, 16, 40),
+      momentumC: clampInt(30 + bias.momBoost, 16, 40),
+      volumeD: clampInt(22 + bias.volBoost, 14, 34),
+      contextF: clampInt(18 + bias.ctxBoost, 12, 32),
+      whaleG: 13,
+      orderFlowH: 12,
+    },
+    { ...baseWeights, trendB: 32, momentumC: 28, volumeD: 26, contextF: 22, whaleG: 14, orderFlowH: 13 },
+    { ...baseWeights, trendB: 26, momentumC: 35, volumeD: 24, contextF: 20, whaleG: 12, orderFlowH: 14 },
+    { ...baseWeights, trendB: 34, momentumC: 26, volumeD: 28, contextF: 24, whaleG: 14, orderFlowH: 12 },
+    { ...baseWeights, trendB: 28, momentumC: 32, volumeD: 25, contextF: 22, whaleG: 15, orderFlowH: 15 },
+  ];
+  const round1Nw = [
+    { nwBandwidth: 7.5, nwMultiplier: 2.3, bub3Smoothing: 3 },
+    { nwBandwidth: 8.5, nwMultiplier: 2.5, bub3Smoothing: 3 },
+    { nwBandwidth: 10.0, nwMultiplier: 2.6, bub3Smoothing: 4 },
+  ];
+  const round1Thresholds = [68, 72, 76, 80, 83];
+  const round1Atrs = [1.8, 2.0, 2.2];
+
+  for (const w of round1Weights) {
+    for (const nw of round1Nw) {
+      for (const th of round1Thresholds) {
+        for (const atrMult of round1Atrs) {
+          if (shouldStop?.()) break;
+          const ev = tryEval(
+            w,
+            {
+              ...baseParams,
+              ...nw,
+              atrMultiplier: atrMult,
+              minBarsBetweenMarkers: Math.max(5, baseParams.minBarsBetweenMarkers),
+            },
+            th
+          );
+          if (ev.score > best.score) best = ev;
+        }
+      }
+    }
+    // Yield cleanly so switching tabs or scrolling never stalls
+    await new Promise<void>((r) => setTimeout(r, 0));
+    if (shouldStop?.()) break;
+  }
+
+  iterationHistory.push({
+    round: 1,
+    pooledWinRate: best.summary.pooledWinRate,
+    oosWinRate: best.summary.pooledOutOfSampleWinRate,
+    profitFactor: best.summary.pooledProfitFactor,
+    trades: best.summary.pooledTrades,
+    threshold: best.threshold,
+    focusNote: auditInsights?.topIndicators[0]
+      ? `Denetim + Çoklu-Zaman (${auditInsights.topIndicators[0].name})`
+      : 'Küresel Çoklu-Zamansallık Taraması',
+  });
+  onRoundProgress?.({
+    round: 1,
+    maxRounds,
+    bestWinRate: best.summary.pooledWinRate,
+    bestOosWinRate: best.summary.pooledOutOfSampleWinRate,
+    pooledTrades: best.summary.pooledTrades,
+    phaseLabel: `Tur 1/${maxRounds}: %${best.summary.pooledWinRate} başarı (${best.summary.pooledTrades} işlem)`,
+  });
+
+  // Rounds 2..maxRounds: Evolutionary local hill-climbing until targetWinRate (70%+) & OOS >= 70%
+  for (let round = 2; round <= maxRounds; round++) {
+    if (shouldStop?.()) break;
+    const hitStrongTarget =
+      best.summary.pooledWinRate >= targetWinRate + 3 &&
+      best.summary.pooledOutOfSampleWinRate >= targetWinRate + 1 &&
+      best.summary.pooledTrades >= Math.max(28, minTradesRequired) &&
+      (best.summary.pooledProfitFactor ?? 2) >= 1.5;
+    if (hitStrongTarget) break;
+
+    pool.sort((a, b) => b.score - a.score);
+    const elites = pool.slice(0, 3);
+    const stepW = Math.max(2, 6 - round);
+
+    const neighbors: Array<{ w: LayerWeights; p: IndicatorParams; th: number }> = [];
+    for (const elite of elites) {
+      const thList = Array.from(
+        new Set([
+          clampInt(elite.threshold - 2, 66, 86),
+          clampInt(elite.threshold - 1, 66, 86),
+          elite.threshold,
+          clampInt(elite.threshold + 1, 66, 86),
+          clampInt(elite.threshold + 2, 66, 86),
+          clampInt(elite.threshold + 3, 66, 86),
+        ])
+      );
+      const atrList = Array.from(
+        new Set([
+          clampDec(elite.params.atrMultiplier - 0.1, 1.5, 2.7, 1),
+          elite.params.atrMultiplier,
+          clampDec(elite.params.atrMultiplier + 0.1, 1.5, 2.7, 1),
+          clampDec(elite.params.atrMultiplier + 0.2, 1.5, 2.7, 1),
+        ])
+      );
+      const markerList = Array.from(
+        new Set([
+          clampInt(elite.params.minBarsBetweenMarkers - 1, 4, 10),
+          elite.params.minBarsBetweenMarkers,
+          clampInt(elite.params.minBarsBetweenMarkers + 1, 4, 10),
+        ])
+      );
+
+      const weightShifts: LayerWeights[] = [
+        elite.weights,
+        { ...elite.weights, trendB: elite.weights.trendB + stepW, contextF: elite.weights.contextF + stepW },
+        { ...elite.weights, volumeD: elite.weights.volumeD + stepW, whaleG: elite.weights.whaleG + 2 },
+        { ...elite.weights, momentumC: elite.weights.momentumC + stepW, orderFlowH: elite.weights.orderFlowH + 2 },
+        { ...elite.weights, momentumC: elite.weights.momentumC - stepW, trendB: elite.weights.trendB + stepW },
+        { ...elite.weights, contextF: elite.weights.contextF + stepW, volumeD: elite.weights.volumeD + 2 },
+      ];
+
+      const nwShifts = [
+        elite.params,
+        {
+          ...elite.params,
+          nwBandwidth: clampDec(elite.params.nwBandwidth + 1.0, 5.0, 14.0, 1),
+          nwMultiplier: clampDec(elite.params.nwMultiplier + 0.15, 1.8, 3.4, 1),
+        },
+        {
+          ...elite.params,
+          nwBandwidth: clampDec(elite.params.nwBandwidth - 1.0, 5.0, 14.0, 1),
+          bub3Smoothing: clampInt(elite.params.bub3Smoothing + 1, 2, 6),
+        },
+      ];
+
+      for (const wCand of weightShifts) {
+        for (const pNw of nwShifts) {
+          for (const thCand of thList) {
+            for (const atrCand of atrList) {
+              for (const mbCand of markerList) {
+                neighbors.push({
+                  w: wCand,
+                  p: { ...pNw, atrMultiplier: atrCand, minBarsBetweenMarkers: mbCand },
+                  th: thCand,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Cap per-round evaluations smoothly so UI remains responsive
+    const maxEvalThisRound = 95;
+    for (let idx = 0; idx < Math.min(neighbors.length, maxEvalThisRound); idx++) {
+      if (shouldStop?.()) break;
+      const cand = neighbors[idx];
+      const ev = tryEval(cand.w, cand.p, cand.th);
+      if (ev.score > best.score) best = ev;
+      if (idx % 20 === 19) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+
+    const focusDesc =
+      best.summary.pooledWinRate >= targetWinRate
+        ? `%${targetWinRate}+ Hedefi Aşıldı · Dış Veri (OOS) Dengeleniyor`
+        : `Eşik %${best.threshold} · ATR ×${best.params.atrMultiplier} · İnce Ayar Tur ${round}`;
+
+    iterationHistory.push({
+      round,
+      pooledWinRate: best.summary.pooledWinRate,
+      oosWinRate: best.summary.pooledOutOfSampleWinRate,
+      profitFactor: best.summary.pooledProfitFactor,
+      trades: best.summary.pooledTrades,
+      threshold: best.threshold,
+      focusNote: focusDesc,
+    });
+
+    onRoundProgress?.({
+      round,
+      maxRounds,
+      bestWinRate: best.summary.pooledWinRate,
+      bestOosWinRate: best.summary.pooledOutOfSampleWinRate,
+      pooledTrades: best.summary.pooledTrades,
+      phaseLabel: `Tur ${round}/${maxRounds}: %${best.summary.pooledWinRate} başarı (OOS %${best.summary.pooledOutOfSampleWinRate})`,
+    });
+    await new Promise<void>((r) => setTimeout(r, 0));
+  }
+
+  return {
+    ...best.summary,
+    iterationsCompleted: iterationHistory.length,
+    iterationHistory,
+    timeframesTested,
+    targetWinRatePct: targetWinRate,
+    targetReached:
+      best.summary.pooledWinRate >= targetWinRate &&
+      best.summary.pooledOutOfSampleWinRate >= Math.max(66, targetWinRate - 2) &&
+      best.summary.pooledTrades >= Math.min(20, minTradesRequired),
+    topIndicators: auditInsights?.topIndicators.slice(0, 6) || [],
+    topFormations: auditInsights?.topFormations.slice(0, 6) || [],
+    signalsLocked: best.summary.verificationStatus === 'DOĞRULANDI',
+  };
+}
+

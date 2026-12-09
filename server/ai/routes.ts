@@ -135,6 +135,8 @@ export function registerAiCommanderRoutes(app: Express): void {
       diagnosisTr: parsed.data.diagnosisTr,
       changesTr: parsed.data.changesTr,
       indicatorFocus: parsed.data.indicatorFocus,
+      signalsLocked: parsed.data.signalsLocked,
+      targetReached70: parsed.data.targetReached70,
     });
     return res.json({ ok: true, profile });
   });

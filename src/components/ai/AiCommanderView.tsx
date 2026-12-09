@@ -45,6 +45,13 @@ import {
   sendCommanderChat,
   updatePosition,
 } from '../../services/aiCommander';
+import {
+  clearCommanderChatHistory,
+  loadCommanderChatHistory,
+  loadCommanderScanResult,
+  saveCommanderChatHistory,
+  saveCommanderScanResult,
+} from '../../utils/storage';
 
 export type CommanderTradeDraft = Omit<
   CommanderTrackedTrade,
@@ -140,7 +147,9 @@ function renderTfStrip(tfSignals?: TfDirectionSignal[]) {
 function decisionHeadlineTr(decision: string): { label: string; tone: 'good' | 'watch' | 'warn' | 'info' } {
   switch (decision) {
     case 'AL_ADAYI':
-      return { label: 'Alım İçin Uygun Görünüyor', tone: 'good' };
+      return { label: 'AL (LONG) İçin Uygun Görünüyor', tone: 'good' };
+    case 'SAT_ADAYI':
+      return { label: 'SAT (SHORT) İçin Uygun Görünüyor', tone: 'warn' };
     case 'TAKIP':
       return { label: 'Yakından İzlemeye Uygun', tone: 'watch' };
     case 'POZISYONU_KORU_ADAYI':
@@ -212,16 +221,24 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatHistory, setChatHistory] = useState<
-    Array<{ q: string; res?: CommanderChatResponse; trackedNotice?: CommanderTrackedTrade }>
-  >([]);
+    Array<{ q: string; createdAt?: number; res?: CommanderChatResponse; trackedNotice?: CommanderTrackedTrade }>
+  >(() => loadCommanderChatHistory());
   const [expandedExperts, setExpandedExperts] = useState<Record<number, boolean>>({});
 
   // Radar state
   const [scanMode, setScanMode] = useState<'SCALP' | 'DAY' | 'SWING' | 'REVERSAL'>('SCALP');
   const [scanMarketType, setScanMarketType] = useState<'SPOT' | 'PERP_RESEARCH'>('PERP_RESEARCH');
   const [scanLoading, setScanLoading] = useState(false);
-  const [scanResult, setScanResult] = useState<ScanJobResult | null>(null);
+  const [scanResult, setScanResult] = useState<ScanJobResult | null>(() => loadCommanderScanResult());
   const [scanError, setScanError] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveCommanderChatHistory(chatHistory);
+  }, [chatHistory]);
+
+  useEffect(() => {
+    saveCommanderScanResult(scanResult);
+  }, [scanResult]);
 
   // Positions state
   const [positions, setPositions] = useState<PositionRecord[]>([]);
@@ -294,7 +311,10 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
   const handleTrackCandidate = (c: ScanCandidate) => {
     if (!onTrackTrade) return;
     const created = onTrackTrade(buildDraftFromCandidate(c));
-    setChatHistory((prev) => [{ q: `${c.symbol.replace('USDT', '')} ${created.side} işleme girdim`, trackedNotice: created }, ...prev]);
+    setChatHistory((prev) => [
+      { q: `${c.symbol.replace('USDT', '')} ${created.side} işleme girdim`, createdAt: Date.now(), trackedNotice: created },
+      ...prev,
+    ]);
   };
 
   const handleTrackSnapshot = (snap: CommanderChatResponse['snapshot']) => {
@@ -325,7 +345,10 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       riskPct: snap.riskPct ?? Math.max(4, Math.min(95, 100 - conf)),
       currentPrice: snap.price,
     });
-    setChatHistory((prev) => [{ q: `${snap.symbol.replace('USDT', '')} ${created.side} işleme girdim`, trackedNotice: created }, ...prev]);
+    setChatHistory((prev) => [
+      { q: `${snap.symbol.replace('USDT', '')} ${created.side} işleme girdim`, createdAt: Date.now(), trackedNotice: created },
+      ...prev,
+    ]);
   };
 
   const tryHandleGirdimCommand = (msg: string): CommanderTrackedTrade | null => {
@@ -452,7 +475,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
     const trackedNow = tryHandleGirdimCommand(msg);
     const alsoAsksQuestion = /\?|ne yapay|durum|analiz|nasıl|nasil|öner|oneri/i.test(msg);
     if (trackedNow && !alsoAsksQuestion) {
-      setChatHistory((prev) => [{ q: msg, trackedNotice: trackedNow }, ...prev]);
+      setChatHistory((prev) => [{ q: msg, createdAt: Date.now(), trackedNotice: trackedNow }, ...prev]);
       if (!textOverride) setQuestion('');
       return;
     }
@@ -462,6 +485,8 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
     try {
       let clientContext: ClientEngineContext | undefined;
       if (assessment && assessment.symbol === symbol) {
+        const htfMatch4h = assessment.htfAlignmentLabel?.match(/4H\s+(AL|SAT|NÖTR)/);
+        const htfMatch1d = assessment.htfAlignmentLabel?.match(/1D\s+(AL|SAT|NÖTR)/);
         clientContext = {
           temporalTopIndicators: assessment.temporalTopIndicators?.slice(0, 6),
           formations: assessment.formations?.slice(0, 4).map((f) => ({
@@ -477,6 +502,14 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
             : undefined,
           unifiedScore: assessment.unifiedScore,
           confidence: assessment.confidence,
+          activeSymbol: assessment.symbol,
+          activeTimeframe: assessment.timeframe,
+          finalClass: assessment.finalClass,
+          action: assessment.simpleVerdict?.action,
+          netDirectionalEdge: assessment.directionalEvidence?.netDirectionalEdge,
+          htfAligned: assessment.htfAligned,
+          htfDir4H: (htfMatch4h?.[1] as 'AL' | 'SAT' | 'NÖTR' | undefined) ?? undefined,
+          htfDir1D: (htfMatch1d?.[1] as 'AL' | 'SAT' | 'NÖTR' | undefined) ?? undefined,
         };
       }
 
@@ -488,9 +521,16 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
         activeTimeframe: timeframe,
         clientContext,
       });
-      setChatHistory((prev) => [{ q: msg, res, trackedNotice: trackedNow || undefined }, ...prev]);
+      setChatHistory((prev) => [
+        { q: msg, createdAt: Date.now(), res, trackedNotice: trackedNow || undefined },
+        ...prev,
+      ]);
       if (!textOverride) setQuestion('');
-      if (res.calibrationUpdate && onApplyAiCalibration) {
+      if (
+        res.calibrationUpdate &&
+        res.calibrationUpdate.source !== 'KOMUTAN_LOOP' &&
+        onApplyAiCalibration
+      ) {
         onApplyAiCalibration({
           weights: res.calibrationUpdate.weights,
           indicatorParams: res.calibrationUpdate.indicatorParams,
@@ -500,7 +540,7 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       fetchAiStatus().then(setStatus).catch(() => {});
     } catch (err) {
       if (trackedNow) {
-        setChatHistory((prev) => [{ q: msg, trackedNotice: trackedNow }, ...prev]);
+        setChatHistory((prev) => [{ q: msg, createdAt: Date.now(), trackedNotice: trackedNow }, ...prev]);
       } else {
         setChatError(err instanceof Error ? err.message : 'Şu an yanıt alınamadı, lütfen tekrar deneyin.');
       }
@@ -804,8 +844,24 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
       {subTab === 'CHAT' && (
         <div className="space-y-4">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-3.5 sm:p-4 space-y-3">
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Merak ettiğin coini veya piyasanın genel durumunu günlük dille sor; karmaşık terimler olmadan net yanıt al.
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                Merak ettiğin coini veya piyasanın genel durumunu günlük dille sor; verdiğim tüm yanıtlar tarayıcıda kalıcı olarak saklanır.
+              </span>
+              {chatHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearCommanderChatHistory();
+                    setChatHistory([]);
+                    setExpandedExperts({});
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-500 hover:text-rose-500 hover:border-rose-500/40 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Geçmişi Temizle ({chatHistory.length})
+                </button>
+              )}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {QUICK_PROMPTS.map((q) => (
@@ -931,10 +987,23 @@ export const AiCommanderView: React.FC<AiCommanderViewProps> = ({
               (t) => t.symbol === r.snapshot.symbol && t.status === 'OPEN'
             );
 
+            const savedTimeStr = item.createdAt
+              ? new Date(item.createdAt).toLocaleString('tr-TR', {
+                  day: 'numeric',
+                  month: 'short',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })
+              : null;
+
             return (
               <div key={`${r.snapshot.id}_${idx}`} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1525] p-4 sm:p-5 space-y-3.5">
                 {/* Clean Concise Header */}
                 <div className="border-b border-slate-200 dark:border-slate-800 pb-2.5 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span className="truncate">Soru: {item.q}</span>
+                    {savedTimeStr && <span className="shrink-0 tabular-nums">{savedTimeStr} · Kayıtlı</span>}
+                  </div>
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div className={`text-base sm:text-lg font-bold ${verdictColor}`}>
                       {renderColoredDirectionText(verdict.label)}

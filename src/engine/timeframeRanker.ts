@@ -196,19 +196,19 @@ function evaluateWalkForward(
   n: number,
   lastClosedIdx: number,
   horizonBars: number,
+  open: Float64Array,
   close: Float64Array,
   high: Float64Array,
   low: Float64Array,
   atr: Float64Array,
-  signalAt: (t: number) => 1 | -1 | 0,
-  tfFit: number
+  signalAt: (t: number) => 1 | -1 | 0
 ): { accuracyPct: number; rawWinRatePct: number; signalsTested: number } {
   const start = Math.min(34, Math.max(12, Math.floor(n * 0.2)));
-  const end = lastClosedIdx - horizonBars;
+  const end = lastClosedIdx - horizonBars - 1;
   if (end <= start + 6) {
     return {
-      accuracyPct: Math.round(tfFit),
-      rawWinRatePct: Math.round(tfFit),
+      accuracyPct: 50,
+      rawWinRatePct: 50,
       signalsTested: 0,
     };
   }
@@ -217,6 +217,7 @@ function evaluateWalkForward(
   let wWins = 0;
   let count = 0;
   let lastEvalBar = -99;
+  const costFrac = 0.001; // 10 bps round-trip taker+slippage
 
   for (let t = start; t <= end; t++) {
     const dir = signalAt(t);
@@ -225,21 +226,31 @@ function evaluateWalkForward(
     if (t - lastEvalBar < 2) continue;
     lastEvalBar = t;
 
-    const entryClose = close[t];
-    const curAtr = Math.max(atr[t] || 0, entryClose * 0.002, 1e-9);
-    const futureClose = close[t + horizonBars];
-    const closeRetAtr = ((futureClose - entryClose) * dir) / curAtr;
+    const entryOpen = open[t + 1] > 0 ? open[t + 1] : close[t];
+    const curAtr = Math.max(atr[t] || 0, entryOpen * 0.002, 1e-9);
+    const futureClose = close[t + 1 + horizonBars];
+    const costAtr = (entryOpen * costFrac) / curAtr;
+    const netCloseRetAtr = ((futureClose - entryOpen) * dir) / curAtr - costAtr;
 
-    let mfe = 0;
-    let mae = 0;
+    let hitTp = false;
+    let hitSl = false;
     for (let k = 1; k <= horizonBars; k++) {
-      const fav = dir === 1 ? (high[t + k] - entryClose) / curAtr : (entryClose - low[t + k]) / curAtr;
-      const adv = dir === 1 ? (entryClose - low[t + k]) / curAtr : (high[t + k] - entryClose) / curAtr;
-      if (fav > mfe) mfe = fav;
-      if (adv > mae) mae = adv;
+      const barH = high[t + k];
+      const barL = low[t + k];
+      const fav = dir === 1 ? (barH - entryOpen) / curAtr : (entryOpen - barL) / curAtr;
+      const adv = dir === 1 ? (entryOpen - barL) / curAtr : (barH - entryOpen) / curAtr;
+      // Conservative SL-first ordering within the same candle
+      if (adv >= 1.2) {
+        hitSl = true;
+        break;
+      }
+      if (fav >= 1.5 + costAtr) {
+        hitTp = true;
+        break;
+      }
     }
 
-    const isWin = closeRetAtr >= 0.18 || (mfe >= 0.85 && mfe >= mae * 1.15);
+    const isWin = hitTp || (!hitSl && netCloseRetAtr > 0);
     const recencyWeight = 0.65 + 0.35 * (t / Math.max(1, end));
     wTotal += recencyWeight;
     if (isWin) wWins += recencyWeight;
@@ -248,23 +259,25 @@ function evaluateWalkForward(
 
   if (count === 0) {
     return {
-      accuracyPct: Math.round(tfFit),
-      rawWinRatePct: Math.round(tfFit),
+      accuracyPct: 50,
+      rawWinRatePct: 50,
       signalsTested: 0,
     };
   }
 
-  // Laplace smoothing toward realistic prior so small signal counts cannot hit 100%/0%
-  const smoothedRate = (wWins + 4.5) / (wTotal + 8.5);
-  const rawWinRatePct = Math.round(Math.min(93, Math.max(38, smoothedRate * 100)));
-  const combined = Math.round(Math.min(94, Math.max(44, rawWinRatePct * 0.72 + tfFit * 0.28)));
+  const rawRate = wTotal > 0 ? (wWins / wTotal) * 100 : 50;
+  // Empirical Bayes shrinkage toward neutral 50% prior (k = 12) without hardcoded TF tables
+  const shrunkRate = ((wWins + 0.5 * 12) / (wTotal + 12)) * 100;
 
   return {
-    accuracyPct: combined,
-    rawWinRatePct,
+    accuracyPct: Number(shrunkRate.toFixed(1)),
+    rawWinRatePct: Number(rawRate.toFixed(1)),
     signalsTested: count,
   };
 }
+
+const RANKINGS_CACHE = new Map<string, TimeframeRankingsResult>();
+const MAX_RANKINGS_CACHE = 48;
 
 /**
  * Strictly causal timeframe-aware indicator & overlay layer ranker.
@@ -278,6 +291,19 @@ export function computeTimeframeRankings(
   const n = candles.length;
   const tfBucket = getTfBucket(timeframe);
   const horizonBars = getHorizonBars(timeframe);
+
+  const lastClosed = n >= 2 && candles[n - 1].isClosed === false ? candles[n - 2] : candles[n - 1];
+  const lastUtSig = utNadarayaCombo?.signals?.length
+    ? utNadarayaCombo.signals[utNadarayaCombo.signals.length - 1]
+    : null;
+  const cacheKey =
+    n >= 45 && lastClosed
+      ? `${timeframe}|${n}|${candles[0]?.time ?? 0}|${lastClosed.time}|${lastClosed.close}|${utNadarayaCombo?.signals?.length ?? 0}|${lastUtSig?.barIndex ?? -1}:${lastUtSig?.direction ?? ''}`
+      : '';
+  if (cacheKey) {
+    const cached = RANKINGS_CACHE.get(cacheKey);
+    if (cached) return cached;
+  }
 
   if (n < 45) {
     const subPanels = ALL_SUB_PANELS.map((key) => {
@@ -635,12 +661,12 @@ export function computeTimeframeRankings(
       n,
       lastClosedIdx,
       horizonBars,
+      arr.open,
       arr.close,
       arr.high,
       arr.low,
       atr,
-      (t) => evalSubSignal(key, t),
-      tfFit
+      (t) => evalSubSignal(key, t)
     );
     return {
       key,
@@ -652,7 +678,7 @@ export function computeTimeframeRankings(
       isTopForTf: false,
     };
   }).sort((a, b) =>
-    b.accuracyPct !== a.accuracyPct ? b.accuracyPct - a.accuracyPct : b.timeframeFit - a.timeframeFit
+    b.accuracyPct !== a.accuracyPct ? b.accuracyPct - a.accuracyPct : b.signalsTested - a.signalsTested
   );
 
   subPanels.forEach((item, idx) => {
@@ -666,12 +692,12 @@ export function computeTimeframeRankings(
       n,
       lastClosedIdx,
       horizonBars,
+      arr.open,
       arr.close,
       arr.high,
       arr.low,
       atr,
-      (t) => evalOverlaySignal(key, t),
-      tfFit
+      (t) => evalOverlaySignal(key, t)
     );
     return {
       key,
@@ -683,7 +709,7 @@ export function computeTimeframeRankings(
       isTopForTf: false,
     };
   }).sort((a, b) =>
-    b.accuracyPct !== a.accuracyPct ? b.accuracyPct - a.accuracyPct : b.timeframeFit - a.timeframeFit
+    b.accuracyPct !== a.accuracyPct ? b.accuracyPct - a.accuracyPct : b.signalsTested - a.signalsTested
   );
 
   overlays.forEach((item, idx) => {
@@ -701,7 +727,7 @@ export function computeTimeframeRankings(
     overlayMap[o.key] = o;
   });
 
-  return {
+  const result: TimeframeRankingsResult = {
     timeframe,
     horizonBars,
     subPanels,
@@ -709,4 +735,12 @@ export function computeTimeframeRankings(
     overlays,
     overlayMap,
   };
+  if (cacheKey) {
+    if (RANKINGS_CACHE.size >= MAX_RANKINGS_CACHE) {
+      const oldestKey = RANKINGS_CACHE.keys().next().value;
+      if (oldestKey !== undefined) RANKINGS_CACHE.delete(oldestKey);
+    }
+    RANKINGS_CACHE.set(cacheKey, result);
+  }
+  return result;
 }

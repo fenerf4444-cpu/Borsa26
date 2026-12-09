@@ -10,6 +10,7 @@ import {
   Cpu,
   Globe,
   LayoutDashboard,
+  Lock,
   Moon,
   Radar,
   Settings,
@@ -25,8 +26,19 @@ interface TopNavProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   wsConnected: boolean;
+  latencyMs?: number | null;
   mobileBottomNav: boolean;
   scanProgress: { running: boolean; done: number; total: number; currentSymbol: string };
+  calibrationProgress?: {
+    running: boolean;
+    phase: string;
+    round: number;
+    maxRounds: number;
+    bestWinRate: number;
+    fetchDone: number;
+    fetchTotal: number;
+  } | null;
+  calibrationLocked?: boolean;
   cloudUserEmail?: string | null;
   cloudSyncing?: boolean;
   onCloudAuthClick?: () => void;
@@ -53,14 +65,17 @@ const TABS: {
   { key: 'AYAR', label: 'AYAR', shortLabel: 'Ayar', pageTitle: 'Ayarlar & Veri', icon: Settings },
 ];
 
-export const TopNav: React.FC<TopNavProps> = ({
+export const TopNav: React.FC<TopNavProps> = React.memo(({
   activeTab,
   onSelectTab,
   theme,
   onToggleTheme,
   wsConnected,
+  latencyMs,
   mobileBottomNav,
   scanProgress,
+  calibrationProgress,
+  calibrationLocked,
   cloudUserEmail,
   cloudSyncing,
   onCloudAuthClick,
@@ -131,6 +146,18 @@ export const TopNav: React.FC<TopNavProps> = ({
                       {scanProgress.done}/{scanProgress.total}
                     </span>
                   )}
+                  {t.key === 'KALİBRASYON' && calibrationProgress?.running && (
+                    <span className="font-mono text-[10px] text-emerald-500 animate-pulse">
+                      {calibrationProgress.phase === 'FETCHING'
+                        ? `${calibrationProgress.fetchDone}/${calibrationProgress.fetchTotal}`
+                        : calibrationProgress.bestWinRate > 0
+                        ? `%${Math.round(calibrationProgress.bestWinRate)} · T${calibrationProgress.round}`
+                        : `T${calibrationProgress.round}/${calibrationProgress.maxRounds}`}
+                    </span>
+                  )}
+                  {t.key === 'KALİBRASYON' && !calibrationProgress?.running && calibrationLocked && (
+                    <Lock className="w-3 h-3 text-emerald-500 shrink-0" aria-label="Sinyal & kalibrasyon kilitli" />
+                  )}
                   {active && (
                     <span className="absolute bottom-0 left-1 right-1 sm:left-1.5 sm:right-1.5 h-0.5 bg-sky-600 dark:bg-sky-400" />
                   )}
@@ -139,23 +166,40 @@ export const TopNav: React.FC<TopNavProps> = ({
             })}
           </nav>
 
-          {/* Zone 3: Theme + Real WS Status */}
+          {/* Zone 3: Theme + Real WS & Latency Status */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <span
-              title={wsConnected ? 'WebSocket Canlı Akış' : 'REST Polling Modu'}
-              className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono whitespace-nowrap ${
-                wsConnected
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  wsConnected ? 'bg-emerald-500' : 'bg-amber-500'
-                }`}
-              />
-              <span className="hidden sm:inline">{wsConnected ? 'CANLI' : 'GECİKMELİ'}</span>
-            </span>
+            {(() => {
+              const isHighDelay = latencyMs != null && latencyMs > 2500;
+              const isLiveOk = wsConnected && !isHighDelay;
+              const statusLabel = !wsConnected
+                ? 'REST (5s)'
+                : isHighDelay
+                ? `GECİKMELİ (${(latencyMs! / 1000).toFixed(1)}s)`
+                : latencyMs != null
+                ? `CANLI (${Math.round(latencyMs)}ms)`
+                : 'CANLI';
+              return (
+                <span
+                  title={
+                    wsConnected
+                      ? `WebSocket Canlı Akış${latencyMs != null ? ` · Gecikme: ${Math.round(latencyMs)}ms` : ''}`
+                      : 'REST 5sn Polling Modu'
+                  }
+                  className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono whitespace-nowrap tabular-nums ${
+                    isLiveOk
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      isLiveOk ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  <span className="hidden sm:inline">{statusLabel}</span>
+                </span>
+              );
+            })()}
 
             {onNotificationClick && (
               <button
@@ -262,4 +306,4 @@ export const TopNav: React.FC<TopNavProps> = ({
       )}
     </>
   );
-};
+});

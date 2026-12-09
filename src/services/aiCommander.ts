@@ -18,6 +18,14 @@ export interface ClientEngineContext {
   nqSuiteSummary?: string;
   unifiedScore?: number;
   confidence?: number;
+  activeSymbol?: string;
+  activeTimeframe?: Timeframe;
+  finalClass?: string;
+  action?: 'AL' | 'SAT' | 'BEKLE';
+  netDirectionalEdge?: number;
+  htfAligned?: boolean;
+  htfDir4H?: 'AL' | 'SAT' | 'NÖTR';
+  htfDir1D?: 'AL' | 'SAT' | 'NÖTR';
 }
 
 export type AiCalibrationGoalPreset =
@@ -43,6 +51,8 @@ export interface AiCalibrationProfile {
   diagnosisTr: string;
   changesTr: string[];
   indicatorFocus: string[];
+  signalsLocked?: boolean;
+  targetReached70?: boolean;
   auditHistory: Array<{
     at: string;
     source: string;
@@ -416,6 +426,18 @@ export function runAiCalibrationRequest(payload: {
   } | null;
   clientContext?: ClientEngineContext;
   retrospectiveAudit?: import('../engine/retrospectiveAudit').RetrospectiveAuditReport | null;
+  multiTokenSummary?: {
+    tokenCount: number;
+    timeframesTested: string[];
+    pooledTrades: number;
+    pooledWinRate: number;
+    pooledOutOfSampleWinRate: number;
+    pooledProfitFactor?: number | null;
+    targetReached70?: boolean;
+    iterationsCompleted?: number;
+    topIndicators?: Array<{ name: string; winRate: number; total: number }>;
+    topFormations?: Array<{ name: string; winRate: number; total: number }>;
+  } | null;
 }): Promise<{
   ok: boolean;
   profile: AiCalibrationProfile;
@@ -440,6 +462,8 @@ export function applyAiCalibrationProfileRequest(payload: {
   diagnosisTr?: string;
   changesTr?: string[];
   indicatorFocus?: string[];
+  signalsLocked?: boolean;
+  targetReached70?: boolean;
 }): Promise<{ ok: boolean; profile: AiCalibrationProfile }> {
   return apiFetch('/api/ai/v1/calibration/apply', {
     method: 'POST',

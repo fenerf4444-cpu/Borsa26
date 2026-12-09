@@ -64,7 +64,7 @@ const PRESETS: { key: ScannerFilterState['preset']; label: string }[] = [
 
 const TF_KEYS: ('15m' | '30m' | '1h' | '4h' | '1d' | '1w')[] = ['15m', '30m', '1h', '4h', '1d', '1w'];
 
-export const ScannerView: React.FC<ScannerViewProps> = ({
+export const ScannerView: React.FC<ScannerViewProps> = React.memo(({
   rows,
   lastScanAt,
   scanProgress,
@@ -1092,4 +1092,4 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       )}
     </div>
   );
-};
+});

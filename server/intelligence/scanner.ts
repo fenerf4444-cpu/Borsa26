@@ -424,6 +424,15 @@ export async function runOpportunityScan(
       let direction: 'LONG' | 'SHORT' | 'NO_TRADE' = snap.plan.direction;
       const vetoes = [...snap.vetoes];
 
+      const htf4h = snap.htfDirections?.tf4h || 'NÖTR';
+      const htf1d = snap.htfDirections?.tf1d || 'NÖTR';
+      const htfBear = (htf4h === 'SAT' ? 1 : 0) + (htf1d === 'SAT' ? 1 : 0);
+      const htfBull = (htf4h === 'AL' ? 1 : 0) + (htf1d === 'AL' ? 1 : 0);
+      const macroBear = sharedMacro.marketTone === 'RISK_OFF' || sharedMacro.horizons.daily.direction === 'AŞAĞI';
+      const macroBull = sharedMacro.marketTone === 'RISK_ON' || sharedMacro.horizons.daily.direction === 'YUKARI';
+      const strongBearishHtf = (htf4h === 'SAT' && htf1d === 'SAT') || (macroBear && htfBear >= 1 && htfBull === 0);
+      const strongBullishHtf = (htf4h === 'AL' && htf1d === 'AL') || (macroBull && htfBull >= 1 && htfBear === 0);
+
       const actionBias = a.directionalEvidence?.actionBias;
       const rawBiasDir: 'LONG' | 'SHORT' | null =
         direction === 'LONG' || direction === 'SHORT'
@@ -442,13 +451,25 @@ export async function runOpportunityScan(
             : 'SHORT'
           : null;
 
+      let counterTrendBlocked = false;
+      const checkDir = direction !== 'NO_TRADE' ? direction : rawBiasDir;
+      if (checkDir === 'LONG' && strongBearishHtf) {
+        direction = 'NO_TRADE';
+        counterTrendBlocked = true;
+        vetoes.unshift('Üst zaman dilimleri (4s/1g) ve makro piyasa SAT (düşüş) eğiliminde olduğu için karşı yön AL engellendi.');
+      } else if (checkDir === 'SHORT' && strongBullishHtf) {
+        direction = 'NO_TRADE';
+        counterTrendBlocked = true;
+        vetoes.unshift('Üst zaman dilimleri (4s/1g) ve makro piyasa AL (yükseliş) eğiliminde olduğu için karşı yön SHORT engellendi.');
+      }
+
       // In SPOT mode, SHORT cannot be traded directly
       if (marketType === 'SPOT' && direction === 'SHORT') {
         direction = 'NO_TRADE';
         vetoes.push('Spot piyasada açığa satış (Short) desteklenmiyor; yalnızca yükseliş yönü izlenir.');
       }
 
-      const activeDir = direction !== 'NO_TRADE' ? direction : rawBiasDir;
+      const activeDir = counterTrendBlocked ? null : direction !== 'NO_TRADE' ? direction : rawBiasDir;
       const expectedTradeVote = activeDir === 'LONG' ? 'AL' : activeDir === 'SHORT' ? 'SAT' : 'NÖTR';
 
       const fibVote = a.votes.find((v) => v.name.includes('AutoFib'))?.vote ?? 'NÖTR';
@@ -515,7 +536,7 @@ export async function runOpportunityScan(
       const tightSpreadBonus = snap.spreadBps !== null && snap.spreadBps <= 4 ? 2 : snap.spreadBps !== null && snap.spreadBps > 9 ? -6 : 0;
       const rvolDelta = snap.closedRvol !== null && snap.closedRvol >= 1.25 ? 4 : snap.closedRvol !== null && snap.closedRvol < 0.55 ? -4 : 0;
 
-      const calibratedConfidence = Math.round(
+      const rawConf = Math.round(
         Math.max(
           25,
           Math.min(
@@ -533,6 +554,7 @@ export async function runOpportunityScan(
           )
         )
       );
+      const calibratedConfidence = counterTrendBlocked ? Math.min(44, rawConf) : rawConf;
 
       const researchRank = Number(
         (
@@ -545,10 +567,14 @@ export async function runOpportunityScan(
         ).toFixed(2)
       );
 
+      const htfConsistentForWatch =
+        activeDir === 'LONG' ? htfBear === 0 : activeDir === 'SHORT' ? htfBull === 0 : false;
       const candDirection: 'LONG' | 'SHORT' | 'NO_TRADE' =
-        direction !== 'NO_TRADE'
+        counterTrendBlocked
+          ? 'NO_TRADE'
+          : direction !== 'NO_TRADE'
           ? direction
-          : activeDir && (marketType === 'PERP_RESEARCH' || activeDir === 'LONG') && vetoes.length <= 2
+          : activeDir && htfConsistentForWatch && (marketType === 'PERP_RESEARCH' || activeDir === 'LONG') && vetoes.length <= 1
           ? activeDir
           : 'NO_TRADE';
 
@@ -637,17 +663,61 @@ export async function runOpportunityScan(
   const watchCandidates = watchList.slice(0, Math.max(4, limit));
 
   // Enrich displayed top + watch candidates with live 5m/15m/1h/4h/1d AL/SAT signals in parallel
-  const displayedCands = [...topCandidates, ...watchCandidates].slice(0, 10);
+  const displayedCands = [...topCandidates, ...watchCandidates].slice(0, 12);
   if (displayedCands.length > 0) {
     const tfEnriched = await Promise.allSettled(
-      displayedCands.map((c) => fetchMultiTimeframeSignals(c.symbol, marketType))
+      displayedCands.map((c) => {
+        const primarySig: 'AL' | 'SAT' | 'NÖTR' =
+          c.direction === 'LONG' ? 'AL' : c.direction === 'SHORT' ? 'SAT' : c.finalClass.includes('AL') ? 'AL' : c.finalClass.includes('SAT') ? 'SAT' : 'NÖTR';
+        return fetchMultiTimeframeSignals(c.symbol, marketType, {}, {
+          tf: c.timeframe,
+          signal: primarySig,
+          score: Math.round(c.unifiedScore),
+        });
+      })
     );
     tfEnriched.forEach((res, idx) => {
-      if (res.status === 'fulfilled') {
-        displayedCands[idx].tfSignals = res.value;
+      if (res.status !== 'fulfilled') return;
+      const cand = displayedCands[idx];
+      const tfs = res.value;
+      cand.tfSignals = tfs;
+
+      // Final post-enrichment counter-trend consistency check across all 5 timeframes
+      const htfBearCnt = tfs.filter((t) => (t.tf === '1h' || t.tf === '4h' || t.tf === '1d') && t.signal === 'SAT').length;
+      const htfBullCnt = tfs.filter((t) => (t.tf === '1h' || t.tf === '4h' || t.tf === '1d') && t.signal === 'AL').length;
+      const allBearCnt = tfs.filter((t) => t.signal === 'SAT').length;
+      const allBullCnt = tfs.filter((t) => t.signal === 'AL').length;
+
+      const blocksLong = cand.direction === 'LONG' && ((htfBearCnt >= 2 && htfBullCnt === 0) || allBearCnt >= 4);
+      const blocksShort = cand.direction === 'SHORT' && ((htfBullCnt >= 2 && htfBearCnt === 0) || allBullCnt >= 4);
+
+      if (blocksLong || blocksShort) {
+        const msg = blocksLong
+          ? 'Üst zaman dilimleri (1s/4s/1g) düşüş baskısı gösterdiği için karşı yön AL adayı elendi.'
+          : 'Üst zaman dilimleri (1s/4s/1g) yükseliş baskısı gösterdiği için karşı yön SHORT adayı elendi.';
+        cand.direction = 'NO_TRADE';
+        cand.classification = 'VETOED';
+        cand.confidence = Math.min(44, cand.confidence);
+        cand.vetoes = [msg, ...cand.vetoes];
+        cand.cautionNote = msg;
+        cand.plan = {
+          ...cand.plan,
+          direction: 'NO_TRADE',
+          entryLow: null,
+          entryHigh: null,
+          stop: null,
+          tp1: null,
+          tp2: null,
+          tp3: null,
+        };
       }
     });
   }
+
+  const finalTopCandidates = topCandidates.filter((c) => c.direction !== 'NO_TRADE');
+  const finalWatchCandidates = watchCandidates.filter((c) => c.direction !== 'NO_TRADE');
+  const demotedFromDisplay = [...topCandidates, ...watchCandidates].filter((c) => c.direction === 'NO_TRADE');
+  const finalVetoed = [...demotedFromDisplay, ...vetoedList].slice(0, 6);
 
   const status: ScanJobResult['status'] = errorCount > 0 ? 'PARTIAL' : 'COMPLETED';
 
@@ -661,19 +731,19 @@ export async function runOpportunityScan(
     scannedUniverseCount: liquid.length,
     evaluatedCount,
     errorCount,
-    passedCount: actionableList.length,
-    watchCount: watchCandidates.length,
-    vetoedCount: vetoedList.length,
+    passedCount: finalTopCandidates.length,
+    watchCount: finalWatchCandidates.length,
+    vetoedCount: vetoedList.length + demotedFromDisplay.length,
     startedAt,
     completedAt: new Date().toISOString(),
-    candidates: topCandidates,
-    watchCandidates,
-    vetoedCandidates: vetoedList.slice(0, 6),
+    candidates: finalTopCandidates,
+    watchCandidates: finalWatchCandidates,
+    vetoedCandidates: finalVetoed,
     noTradeMessage:
-      actionableList.length === 0 && watchCandidates.length === 0
-        ? `Yüksek hacimli ${evaluatedCount} token tarandı ancak şu an güven ve kazanç-risk şartlarını sağlayan temiz bir fırsat çıkmadı.`
-        : actionableList.length === 0
-        ? `Yüksek hacimli ${evaluatedCount} token tarandı. Tam onaysız koşullu adaylar güven sırasına göre izleme listesinde sıralandı.`
+      finalTopCandidates.length === 0 && finalWatchCandidates.length === 0
+        ? `Yüksek hacimli ${evaluatedCount} token tarandı ancak üst zaman dilimi ve makro yönle uyumlu temiz bir fırsat çıkmadı.`
+        : finalTopCandidates.length === 0
+        ? `Yüksek hacimli ${evaluatedCount} token tarandı. Üst zaman dilimiyle uyumlu koşullu adaylar güven sırasına göre izleme listesinde sıralandı.`
         : null,
   };
 

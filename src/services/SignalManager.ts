@@ -19,6 +19,14 @@ import {
   Timeframe,
   TrackedSignalRecord,
 } from '../types/nexus';
+import {
+  computeSafeStopDistance,
+  sanitizeStoredRMagnitude,
+} from '../calibration/labeling/rUnits';
+import {
+  empiricalBayesShrink,
+  wilsonInterval,
+} from '../calibration/stats/coreStats';
 import { loadSignalLocks, saveSignalLocks } from '../utils/storage';
 
 const SIGNAL_LOCK_ALLOWED_KEYS = new Set([
@@ -103,6 +111,8 @@ export interface SignalEvidencePerfStat {
   correct: number;
   wrong: number;
   accuracyPct: number;
+  shrunkAccuracyPct?: number;
+  insufficientSample?: boolean;
   avgR: number;
 }
 
@@ -113,7 +123,11 @@ export interface LedgerAuditSummary {
   correctCount: number;
   partialCount: number;
   wrongCount: number;
+  corruptCount?: number;
   accuracyPct: number;
+  wilsonLowPct?: number;
+  wilsonHighPct?: number;
+  worstCaseOpenR?: number;
   netR: number;
   avgMfeR: number;
   avgMaeR: number;
@@ -182,12 +196,18 @@ function hydrateSignalFromFirestoreData(
   docId: string,
   d: Record<string, unknown>
 ): TrackedSignalRecord {
+  const safeMfe = sanitizeStoredRMagnitude(Number(d.mfeR ?? 0), 25).value;
+  const safeMae = sanitizeStoredRMagnitude(Number(d.maeR ?? 0), 25).value;
+  const rawResultR = Number(d.resultR || 0);
+  const safeResultR =
+    Math.sign(rawResultR) * sanitizeStoredRMagnitude(rawResultR, 25).value;
+
   const audit: SignalAuditInfo | undefined =
     typeof d.auditVerdict === 'string'
       ? {
           verdict: d.auditVerdict as SignalAuditInfo['verdict'],
-          mfeR: Number(d.mfeR ?? 0),
-          maeR: Number(d.maeR ?? 0),
+          mfeR: safeMfe,
+          maeR: safeMae,
           barsToResolve: Number(d.barsToResolve ?? 0),
           highestPrice: Number(d.entryPrice ?? 0),
           lowestPrice: Number(d.entryPrice ?? 0),
@@ -228,7 +248,7 @@ function hydrateSignalFromFirestoreData(
     confidence: Number(d.confidence),
     reasons: Array.isArray(d.reasons) ? (d.reasons as string[]) : [],
     status: d.status as TrackedSignalRecord['status'],
-    resultR: Number(d.resultR || 0),
+    resultR: Number.isFinite(safeResultR) ? safeResultR : 0,
     resolvedAt: typeof d.resolvedAt === 'number' ? d.resolvedAt : undefined,
     audit,
     evidenceSnapshot,
@@ -736,7 +756,7 @@ export class SignalManager {
     candles: Candle[],
     currentMarkPrice?: number
   ): { updated: TrackedSignalRecord; changed: boolean } {
-    const slRisk = Math.max(Math.abs(sig.entryPrice - sig.stopLoss), sig.entryPrice * 0.002);
+    const slRisk = computeSafeStopDistance(sig.entryPrice, sig.stopLoss, undefined);
     const futureBars = candles.filter((c) => c.time > sig.time);
 
     let status = sig.status;
@@ -865,12 +885,14 @@ export class SignalManager {
       }
     }
 
-    const mfeR = Number(Math.max(status === 'TP2 VURDU' ? 2.5 : status === 'TP1 VURDU' ? 1.5 : 0, maxFavMove / slRisk).toFixed(2));
-    const maeR = Number(Math.max(status === 'SL VURDU' ? 1.0 : 0, maxAdvMove / slRisk).toFixed(2));
+    const rawMfeR = Math.max(status === 'TP2 VURDU' ? 2.5 : status === 'TP1 VURDU' ? 1.5 : 0, maxFavMove / slRisk);
+    const rawMaeR = Math.max(status === 'SL VURDU' ? 1.0 : 0, maxAdvMove / slRisk);
+    const mfeR = Number(sanitizeStoredRMagnitude(rawMfeR, 25).value.toFixed(2));
+    const maeR = Number(sanitizeStoredRMagnitude(rawMaeR, 25).value.toFixed(2));
 
     let verdict: SignalAuditInfo['verdict'] = 'BEKLİYOR';
-    let rootCauseTag = 'Pozisyon Takibi Aktif';
-    let lessonNote = 'Fiyat henüz TP1 veya SL bölgesine kararlı şekilde ulaşmadı.';
+    let rootCauseTag = 'Açık Pozisyon (Henüz Kapanmadı)';
+    let lessonNote = 'İşlem kapanana kadar doğruluk metriğine katılmaz; fiyat takip ediliyor.';
 
     const conflictingCount = sig.evidenceSnapshot?.conflictingReasons?.length ?? 0;
 
@@ -900,19 +922,10 @@ export class SignalManager {
         }
       }
     } else if (futureBars.length >= 6) {
-      if (mfeR >= 0.9 && maeR < 0.6) {
-        verdict = 'DOĞRU';
-        rootCauseTag = 'Aktif Pozitif İlerleme';
-        lessonNote = `${futureBars.length} mumdur +${mfeR}R lehimize seyrediyor.`;
-      } else if (mfeR >= 0.45) {
-        verdict = 'KISMİ DOĞRU';
-        rootCauseTag = 'Kısmi Yön Doğruluğu (Yatay Takip)';
-        lessonNote = `+${mfeR}R görüldü ancak TP1 momentumu henüz tamamlanmadı.`;
-      } else if (maeR >= 0.75) {
-        verdict = 'HATALI';
-        rootCauseTag = 'Zayıf Giriş / Baskı Altında';
-        lessonNote = `Yön lehimize çalışmadı (MFE +${mfeR}R, MAE -${maeR}R).`;
-      }
+      // Phase 0 D5: Açık sinyaller asla DOĞRU/HATALI olarak accuracyPct hesabına katılmaz
+      verdict = 'BEKLİYOR';
+      rootCauseTag = 'Açık Pozisyon (Kapanış Bekleniyor)';
+      lessonNote = `${futureBars.length} mumdur açık (MFE +${mfeR}R / MAE -${maeR}R); kapanışta değerlendirilir.`;
     }
 
     const audit: SignalAuditInfo = {
@@ -947,7 +960,8 @@ export class SignalManager {
   }
 
   /**
-   * Computes portfolio-level historical accuracy & per-indicator win rates from Signal Ledger
+   * Computes portfolio-level historical accuracy & per-indicator win rates strictly on closed/resolved signals.
+   * Implements D3 outlier clamping, D5 open-trade isolation + Wilson 95% CI, and D6 Empirical Bayes shrinkage.
    */
   summarizeLedgerPerformance(ledger: TrackedSignalRecord[]): LedgerAuditSummary {
     let openCount = 0;
@@ -955,6 +969,7 @@ export class SignalManager {
     let correctCount = 0;
     let partialCount = 0;
     let wrongCount = 0;
+    let corruptCount = 0;
     let netR = 0;
     let mfeSum = 0;
     let maeSum = 0;
@@ -967,16 +982,26 @@ export class SignalManager {
     >();
 
     for (const sig of ledger) {
-      if (sig.status === 'AÇIK') openCount++;
-      else {
-        resolvedCount++;
-        netR += sig.resultR;
+      if (sig.status === 'AÇIK') {
+        openCount++;
+        // D3: audit metriklerini bozmamak için yalnızca sanitize edilmiş MFE/MAE kaydet, doğruluğa katma
+        if (sig.audit) {
+          const cMfe = sanitizeStoredRMagnitude(sig.audit.mfeR, 25);
+          const cMae = sanitizeStoredRMagnitude(sig.audit.maeR, 25);
+          if (cMfe.flagged || cMae.flagged) corruptCount++;
+        }
+        continue;
       }
 
+      resolvedCount++;
+      const cleanResR =
+        Math.sign(sig.resultR || 0) * sanitizeStoredRMagnitude(sig.resultR || 0, 25).value;
+      netR += cleanResR;
+
+      const isWin = sig.status === 'TP1 VURDU' || sig.status === 'TP2 VURDU';
       const v = sig.audit?.verdict;
-      const isWin = v === 'DOĞRU' || (v === undefined && (sig.status === 'TP1 VURDU' || sig.status === 'TP2 VURDU'));
-      const isPartial = v === 'KISMİ DOĞRU';
-      const isLoss = v === 'HATALI' || (v === undefined && sig.status === 'SL VURDU');
+      const isPartial = !isWin && v === 'KISMİ DOĞRU';
+      const isLoss = !isWin && !isPartial && (sig.status === 'SL VURDU' || v === 'HATALI');
 
       if (isWin) correctCount++;
       else if (isPartial) partialCount++;
@@ -987,12 +1012,15 @@ export class SignalManager {
       }
 
       if (sig.audit) {
-        mfeSum += sig.audit.mfeR;
-        maeSum += sig.audit.maeR;
+        const cMfe = sanitizeStoredRMagnitude(sig.audit.mfeR, 25);
+        const cMae = sanitizeStoredRMagnitude(sig.audit.maeR, 25);
+        if (cMfe.flagged || cMae.flagged) corruptCount++;
+        mfeSum += cMfe.value;
+        maeSum += cMae.value;
         mfeCnt++;
       }
 
-      // Attribute outcome to recorded evidence / reason tags for calibration feedback
+      // Attribute resolved outcome to recorded evidence / reason tags for calibration feedback
       if (isWin || isLoss || isPartial) {
         const tags = Array.from(
           new Set([
@@ -1007,15 +1035,18 @@ export class SignalManager {
           prev.total++;
           if (isWin) prev.correct++;
           else if (isLoss) prev.wrong++;
-          prev.rSum += sig.resultR;
+          prev.rSum += cleanResR;
           factorMap.set(factor, prev);
         }
       }
     }
 
     const decided = correctCount + partialCount + wrongCount;
+    const winWeighted = correctCount + partialCount * 0.5;
     const accuracyPct =
-      decided > 0 ? Number((((correctCount + partialCount * 0.5) / decided) * 100).toFixed(1)) : 0;
+      decided > 0 ? Number(((winWeighted / decided) * 100).toFixed(1)) : 0;
+    const baselineProb = decided > 0 ? winWeighted / decided : 0.5;
+    const ci = wilsonInterval(Math.round(winWeighted), decided, 1.96);
 
     const topFailureReasons = Array.from(failureMap.entries())
       .map(([tag, count]) => ({ tag, count }))
@@ -1024,15 +1055,21 @@ export class SignalManager {
 
     const evidencePerformance: SignalEvidencePerfStat[] = Array.from(factorMap.entries())
       .filter(([, s]) => s.total >= 1)
-      .map(([factor, s]) => ({
-        factor,
-        total: s.total,
-        correct: s.correct,
-        wrong: s.wrong,
-        accuracyPct: Number(((s.correct / s.total) * 100).toFixed(1)),
-        avgR: Number((s.rSum / s.total).toFixed(2)),
-      }))
-      .sort((a, b) => b.total - a.total || b.accuracyPct - a.accuracyPct)
+      .map(([factor, s]) => {
+        const rawAcc = (s.correct / s.total) * 100;
+        const shrunk = empiricalBayesShrink(s.correct, s.total, baselineProb, 20) * 100;
+        return {
+          factor,
+          total: s.total,
+          correct: s.correct,
+          wrong: s.wrong,
+          accuracyPct: Number(rawAcc.toFixed(1)),
+          shrunkAccuracyPct: Number(shrunk.toFixed(1)),
+          insufficientSample: s.total < 15,
+          avgR: Number((s.rSum / s.total).toFixed(2)),
+        };
+      })
+      .sort((a, b) => b.total - a.total || (b.shrunkAccuracyPct ?? b.accuracyPct) - (a.shrunkAccuracyPct ?? a.accuracyPct))
       .slice(0, 12);
 
     return {
@@ -1042,7 +1079,11 @@ export class SignalManager {
       correctCount,
       partialCount,
       wrongCount,
+      corruptCount,
       accuracyPct,
+      wilsonLowPct: decided > 0 ? Number((ci.low * 100).toFixed(1)) : 0,
+      wilsonHighPct: decided > 0 ? Number((ci.high * 100).toFixed(1)) : 0,
+      worstCaseOpenR: -openCount,
       netR: Number(netR.toFixed(2)),
       avgMfeR: mfeCnt > 0 ? Number((mfeSum / mfeCnt).toFixed(2)) : 0,
       avgMaeR: mfeCnt > 0 ? Number((maeSum / mfeCnt).toFixed(2)) : 0,

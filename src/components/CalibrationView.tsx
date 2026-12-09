@@ -11,10 +11,13 @@ import {
   Shuffle,
   Sliders,
   Sparkles,
+  Square,
+  Unlock,
 } from 'lucide-react';
 import {
   AppSettings,
   BacktestResult,
+  BackgroundCalibrationState,
   Candle,
   GlobalCalibrationSummary,
   IndicatorParams,
@@ -29,7 +32,6 @@ import {
 import {
   buildCalibrationModelFromTradesAndLedger,
   calibrateSettingsFromFeedback,
-  optimizeGlobalAcrossTokens,
   optimizeWeightsWalkForward,
   runWalkForwardBacktest,
 } from '../engine/backtest';
@@ -51,6 +53,7 @@ import {
   saveGlobalCalibration,
 } from '../utils/storage';
 import { formatPrice, formatShortDateTime } from '../utils/format';
+import { ResearchCalibrationLab } from './ResearchCalibrationLab';
 
 interface CalibrationViewProps {
   symbol: string;
@@ -68,6 +71,37 @@ interface CalibrationViewProps {
   tickers?: Map<string, Ticker24h>;
   onSelectSymbol?: (sym: string) => void;
   onSelectTimeframe?: (tf: Timeframe) => void;
+  trainingState?: BackgroundCalibrationState;
+  globalCalibration?: GlobalCalibrationSummary | null;
+  onGlobalCalibrationChange?: (next: GlobalCalibrationSummary | null) => void;
+  aiCalProfile?: AiCalibrationProfile | null;
+  onAiCalProfileChange?: (profile: AiCalibrationProfile | null) => void;
+  aiProviderInfo?: {
+    id: string;
+    label: string;
+    model: string;
+    usedFallback: boolean;
+    errorNoticeTr?: string | null;
+  } | null;
+  onAiProviderInfoChange?: (
+    info: {
+      id: string;
+      label: string;
+      model: string;
+      usedFallback: boolean;
+      errorNoticeTr?: string | null;
+    } | null
+  ) => void;
+  onStartMultiTfTraining?: (opts?: {
+    goalPreset?: AiCalibrationGoalPreset;
+    goalPromptTr?: string;
+  }) => Promise<void>;
+  onStopMultiTfTraining?: () => void;
+  onToggleCalibrationLock?: (forceState?: boolean) => void;
+  onApplyCalibratedAndLock?: (
+    nextSettings: AppSettings,
+    nextSummary?: GlobalCalibrationSummary | null
+  ) => void;
 }
 
 const CALIBRATION_TIMEFRAMES: Timeframe[] = ['15m', '30m', '1h', '4h', '1d'];
@@ -107,6 +141,17 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   tickers,
   onSelectSymbol,
   onSelectTimeframe,
+  trainingState,
+  globalCalibration: externalGlobalCal,
+  onGlobalCalibrationChange,
+  aiCalProfile: externalAiProfile,
+  onAiCalProfileChange,
+  aiProviderInfo: externalAiProvider,
+  onAiProviderInfoChange,
+  onStartMultiTfTraining,
+  onStopMultiTfTraining,
+  onToggleCalibrationLock,
+  onApplyCalibratedAndLock,
 }) => {
   const macroBiasNorm = useMemo(() => {
     const macroIntel = macro?.intelligence;
@@ -137,41 +182,65 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const [statusNote, setStatusNote] = useState<{ kind: 'success' | 'info' | 'warn'; text: string } | null>(
     null
   );
-  const [globalCalibration, setGlobalCalibration] = useState<GlobalCalibrationSummary | null>(() =>
+  const [localGlobalCalibration, setLocalGlobalCalibration] = useState<GlobalCalibrationSummary | null>(() =>
     loadGlobalCalibration()
   );
-  const [multiCalProgress, setMultiCalProgress] = useState<{
-    running: boolean;
-    done: number;
-    total: number;
-    currentSymbol: string;
-  }>({ running: false, done: 0, total: 20, currentSymbol: '' });
+  const globalCalibration = externalGlobalCal !== undefined ? externalGlobalCal : localGlobalCalibration;
+  const setGlobalCalibration = (next: GlobalCalibrationSummary | null) => {
+    if (onGlobalCalibrationChange) {
+      onGlobalCalibrationChange(next);
+    } else {
+      if (next) saveGlobalCalibration(next);
+      else clearGlobalCalibration();
+      setLocalGlobalCalibration(next);
+    }
+  };
+
   const [showTokenDetails, setShowTokenDetails] = useState<boolean>(false);
   const [auditingLedger, setAuditingLedger] = useState<boolean>(false);
   const [auditStatusNote, setAuditStatusNote] = useState<string | null>(null);
-  const [aiCalProfile, setAiCalProfile] = useState<AiCalibrationProfile | null>(null);
+  const [localAiCalProfile, setLocalAiCalProfile] = useState<AiCalibrationProfile | null>(null);
+  const aiCalProfile = externalAiProfile !== undefined ? externalAiProfile : localAiCalProfile;
+  const setAiCalProfile = (p: AiCalibrationProfile | null) => {
+    if (onAiCalProfileChange) onAiCalProfileChange(p);
+    else setLocalAiCalProfile(p);
+  };
   const [aiCalRunning, setAiCalRunning] = useState<boolean>(false);
   const [aiGoalPreset, setAiGoalPreset] = useState<AiCalibrationGoalPreset>('BALANCED');
   const [aiGoalPrompt, setAiGoalPrompt] = useState<string>('');
-  const [aiProviderInfo, setAiProviderInfo] = useState<{
+  const [localAiProviderInfo, setLocalAiProviderInfo] = useState<{
     id: string;
     label: string;
     model: string;
     usedFallback: boolean;
     errorNoticeTr?: string | null;
   } | null>(null);
+  const aiProviderInfo = externalAiProvider !== undefined ? externalAiProvider : localAiProviderInfo;
+  const setAiProviderInfo = (
+    info: {
+      id: string;
+      label: string;
+      model: string;
+      usedFallback: boolean;
+      errorNoticeTr?: string | null;
+    } | null
+  ) => {
+    if (onAiProviderInfoChange) onAiProviderInfoChange(info);
+    else setLocalAiProviderInfo(info);
+  };
   const [aiComparison, setAiComparison] = useState<{
     before: AiCalibrationSnapshot;
     after: AiCalibrationSnapshot;
   } | null>(null);
 
   useEffect(() => {
+    if (aiCalProfile) return;
     fetchAiCalibration()
       .then((res) => {
         if (res.profile) setAiCalProfile(res.profile);
       })
       .catch(() => {});
-  }, []);
+  }, [aiCalProfile]);
 
   // Sync backtest automatically whenever coin, timeframe, live candles, sliders, or macro bias change
   useEffect(() => {
@@ -285,6 +354,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const runOptimization = () => {
+    if (settings.calibrationLocked) {
+      setStatusNote({
+        kind: 'warn',
+        text: 'Kalibrasyon & AL/SAT kilidi aktif. Tek parite ayarını uygulamak için önce kilidi açın veya 20 Token Eğit & Kilitle butonunu kullanın.',
+      });
+      return;
+    }
     if (candles.length < 150) {
       setStatusNote({
         kind: 'warn',
@@ -418,6 +494,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const runFeedbackCalibration = () => {
+    if (settings.calibrationLocked) {
+      setStatusNote({
+        kind: 'warn',
+        text: 'Kalibrasyon & AL/SAT kilidi aktif. Geri bildirim ayarı uygulamak için önce kilidi açın.',
+      });
+      return;
+    }
     const out = calibrateSettingsFromFeedback(
       symbol,
       timeframe,
@@ -670,13 +753,12 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       });
 
       // Apply as REAL active settings across the entire system (Chart, SignalEngine, Scanner, Dashboard, Commander)
-      onUpdateSettings({
+      const nextSettingsObj: AppSettings = {
         ...settings,
         weights: finalWeights,
         indicatorParams: finalParams,
         confidenceThreshold: finalThreshold,
-      });
-
+      };
       const globalPinned: GlobalCalibrationSummary = {
         updatedAt: Date.now(),
         timeframe,
@@ -702,9 +784,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         indicatorParams: { ...finalParams },
         confidenceThreshold: finalThreshold,
         tokenResults: [],
+        signalsLocked: Boolean(settings.calibrationLocked),
       };
-      saveGlobalCalibration(globalPinned);
-      setGlobalCalibration(globalPinned);
+      if (settings.calibrationLocked && onApplyCalibratedAndLock) {
+        onApplyCalibratedAndLock(nextSettingsObj, globalPinned);
+      } else {
+        onUpdateSettings(nextSettingsObj);
+        saveGlobalCalibration(globalPinned);
+        setGlobalCalibration(globalPinned);
+      }
 
       setStatusNote({
         kind: res.provider.errorNoticeTr ? 'info' : 'success',
@@ -722,6 +810,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
   const handleRollbackAiCalibration = () => {
     if (!aiComparison) return;
+    if (settings.calibrationLocked) {
+      setStatusNote({
+        kind: 'warn',
+        text: 'Kalibrasyon & AL/SAT Sinyal Kilidi aktif. Değiştirmek için önce kilidi açın.',
+      });
+      return;
+    }
     onUpdateSettings({
       ...settings,
       weights: aiComparison.before.weights,
@@ -746,6 +841,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
   const handleResetAiCalibration = async () => {
     try {
+      onToggleCalibrationLock?.(false);
       const res = await resetAiCalibrationRequest();
       setAiCalProfile(res.profile);
       setAiComparison(null);
@@ -754,119 +850,27 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       setGlobalCalibration(null);
       onUpdateSettings({
         ...settings,
+        calibrationLocked: false,
         weights: res.profile.weights,
         indicatorParams: res.profile.indicatorParams,
         confidenceThreshold: res.profile.confidenceThreshold,
       });
       setStatusNote({
         kind: 'info',
-        text: 'Yapay Zekâ Kalibrasyon profili dengeli başlangıç ayarlarına döndürüldü.',
+        text: 'Kalibrasyon kilidi kaldırıldı ve profil dengeli başlangıç ayarlarına döndürüldü.',
       });
     } catch {
       // ignore
     }
   };
 
-  // Top-Volume Random 20-Token Calibration & Lock as Global Signal Preset
-  const run20TokenGlobalCalibration = async () => {
-    if (multiCalProgress.running) return;
-
-    // 1. Build top-60 volume universe
-    const candidateSymbols = (allSymbols && allSymbols.length > 0 ? allSymbols : [symbol]).slice();
-    if (tickers && tickers.size > 0) {
-      candidateSymbols.sort(
-        (a, b) => (tickers.get(b)?.quoteVolume ?? 0) - (tickers.get(a)?.quoteVolume ?? 0)
-      );
-    }
-    const topPool = candidateSymbols.slice(0, Math.min(60, candidateSymbols.length));
-
-    // 2. Fisher-Yates shuffle to sample 20 random high-volume tokens
-    for (let i = topPool.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [topPool[i], topPool[j]] = [topPool[j], topPool[i]];
-    }
-    const picked20 = topPool.slice(0, Math.min(20, topPool.length));
-    const calTf: Timeframe = CALIBRATION_TIMEFRAMES.includes(timeframe) ? timeframe : '4h';
-
-    setMultiCalProgress({
-      running: true,
-      done: 0,
-      total: picked20.length,
-      currentSymbol: picked20[0] || '',
+  // Start background 20-token multi-timeframe >=70% training via App.tsx orchestrator
+  const run20TokenGlobalCalibration = () => {
+    if (trainingState?.running) return;
+    void onStartMultiTfTraining?.({
+      goalPreset: aiGoalPreset,
+      goalPromptTr: aiGoalPrompt.trim() || undefined,
     });
-    setStatusNote({
-      kind: 'info',
-      text: `En hacimli 60 coin içinden rastgele seçilen ${picked20.length} token (${calTf}) analiz ediliyor...`,
-    });
-
-    const loadedItems: { symbol: string; candles: Candle[] }[] = [];
-    const batchSize = 5;
-
-    try {
-      for (let i = 0; i < picked20.length; i += batchSize) {
-        const batch = picked20.slice(i, i + batchSize);
-        const batchRes = await Promise.allSettled(
-          batch.map(async (sym) => {
-            const res = await fetchFuturesKlines(sym, calTf, 800);
-            return { symbol: sym, candles: res.candles };
-          })
-        );
-        for (const r of batchRes) {
-          if (r.status === 'fulfilled' && r.value.candles.length >= 150) {
-            loadedItems.push(r.value);
-          }
-        }
-        setMultiCalProgress({
-          running: true,
-          done: Math.min(picked20.length, i + batch.length),
-          total: picked20.length,
-          currentSymbol: batch[batch.length - 1] || '',
-        });
-      }
-
-      if (loadedItems.length < 5) {
-        setStatusNote({
-          kind: 'warn',
-          text: `Yeterli token verisi alınamadı (${loadedItems.length}/20). Lütfen bağlantıyı kontrol edip tekrar deneyin.`,
-        });
-        return;
-      }
-
-      const summary = optimizeGlobalAcrossTokens(
-        loadedItems,
-        calTf,
-        settings.weights,
-        settings.indicatorParams,
-        settings.confidenceThreshold,
-        0
-      );
-
-      // Pin/Lock calibrated parameters globally across all views, server & future defaults
-      saveGlobalCalibration(summary);
-      setGlobalCalibration(summary);
-      if (summary.calibrationModel) {
-        onUpdateCalibrationModel?.(summary.calibrationModel);
-      }
-      setShowTokenDetails(true);
-      onUpdateSettings({
-        ...settings,
-        weights: summary.weights,
-        indicatorParams: summary.indicatorParams,
-        confidenceThreshold: summary.confidenceThreshold,
-      });
-      pushGlobalSettingsToServer('WALK_FORWARD', summary.weights, summary.indicatorParams, summary.confidenceThreshold, {
-        strategyNameTr: `20 Token Küresel Kalibrasyon (${calTf})`,
-        diagnosisTr: `${summary.tokenCount} tokende %${summary.pooledWinRate} havuz başarısı (%${summary.pooledOutOfSampleWinRate} test) ile doğrulanmış ayarlar tüm sisteme sabitlendi.`,
-        changesTr: [`20 coin ortak kalibrasyonuyla güven eşiği %${summary.confidenceThreshold} ve ağırlıklar tüm sistemde gerçek ayar olarak uygulandı.`],
-      });
-
-      setStatusNote({
-        kind: summary.verificationStatus === 'DOĞRULANDI' ? 'success' : 'info',
-        text: `${summary.tokenCount} token kalibrasyonu tamamlandı ve tüm sistemde aktif edildi · Havuz Başarısı %${summary.pooledWinRate} (OOS %${summary.pooledOutOfSampleWinRate}) · PF ${summary.pooledProfitFactor ?? '—'} · ${summary.pooledTrades} işlem · Güven Eşiği %${summary.confidenceThreshold}.`,
-      });
-    } finally {
-      setMultiCalProgress((p) => ({ ...p, running: false }));
-    }
   };
 
   const pinCurrentAsGlobalBaseline = () => {
@@ -877,6 +881,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     const summary: GlobalCalibrationSummary = {
       updatedAt: Date.now(),
       timeframe,
+      timeframesTested: globalCalibration?.timeframesTested ?? [timeframe],
       tokenCount: globalCalibration?.tokenCount ?? 1,
       requestedTokenCount: globalCalibration?.requestedTokenCount ?? 1,
       tokens: globalCalibration?.tokens ?? [symbol],
@@ -898,19 +903,25 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       indicatorParams: { ...settings.indicatorParams },
       confidenceThreshold: settings.confidenceThreshold,
       tokenResults: globalCalibration?.tokenResults ?? [],
+      signalsLocked: derivedStatus === 'DOĞRULANDI',
     };
-    saveGlobalCalibration(summary);
-    setGlobalCalibration(summary);
+    const canLock = derivedStatus === 'DOĞRULANDI';
+    if (canLock && onApplyCalibratedAndLock) {
+      onApplyCalibratedAndLock(settings, summary);
+    } else {
+      saveGlobalCalibration(summary);
+      setGlobalCalibration(summary);
+      onToggleCalibrationLock?.(canLock);
+    }
     pushGlobalSettingsToServer('WALK_FORWARD', settings.weights, settings.indicatorParams, settings.confidenceThreshold, {
-      strategyNameTr: 'Sabitlenmiş Gerçek Sistem Ayarı',
-      diagnosisTr: `Mevcut ayarlar (${symbol} · ${timeframe}) tüm sistem için gerçek ayar olarak sabitlendi.`,
+      strategyNameTr: canLock ? 'Sabitlenmiş & Kilitli Sistem Ayarı' : 'Gölge Önayar (Doğrulanmadı)',
+      diagnosisTr: `Mevcut ayarlar (${symbol} · ${timeframe}) uygulandı (${canLock ? 'DOĞRULANDI ve kilitlendi' : 'DOĞRULANMADI — Gölge mod'}).`,
     });
     setStatusNote({
-      kind: summary.verificationStatus === 'DOĞRULANDI' ? 'success' : 'info',
-      text:
-        summary.verificationStatus === 'DOĞRULANDI'
-          ? 'Doğrulanmış ayarlar tüm sistemde gerçek ayar olarak sabitlendi.'
-          : 'Mevcut ayarlar hem istemci hem sunucuda gerçek sistem ayarı olarak sabitlendi.',
+      kind: canLock ? 'success' : 'info',
+      text: canLock
+        ? 'Doğrulama kapıları geçildi; ayarlar göstergelere yansıtıldı ve AL/SAT sinyalleri kilitlendi.'
+        : 'Ayarlar Gölge (Shadow) modda kaydedildi. DOĞRULANDI kapısı geçilmeden otomatik sinyal kilidi açılmaz.',
     });
   };
 
@@ -935,6 +946,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   }, [ledger]);
 
   const updateWeight = (k: keyof LayerWeights, val: number) => {
+    if (settings.calibrationLocked) {
+      setStatusNote({
+        kind: 'warn',
+        text: 'Kalibrasyon & AL/SAT kilidi aktif. Manuel değişiklik için önce Kilidi Açın.',
+      });
+      return;
+    }
     onUpdateSettings({
       ...settings,
       weights: { ...settings.weights, [k]: val },
@@ -942,6 +960,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const updateIndicatorParam = (k: keyof IndicatorParams, val: number) => {
+    if (settings.calibrationLocked) {
+      setStatusNote({
+        kind: 'warn',
+        text: 'Kalibrasyon & AL/SAT kilidi aktif. Manuel değişiklik için önce Kilidi Açın.',
+      });
+      return;
+    }
     onUpdateSettings({
       ...settings,
       indicatorParams: { ...settings.indicatorParams, [k]: val },
@@ -1011,20 +1036,49 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
             <button
               type="button"
               onClick={run20TokenGlobalCalibration}
-              disabled={multiCalProgress.running}
-              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              disabled={Boolean(trainingState?.running)}
+              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
             >
-              <Shuffle className={`w-3.5 h-3.5 ${multiCalProgress.running ? 'animate-spin' : ''}`} />
+              <Shuffle className={`w-3.5 h-3.5 ${trainingState?.running ? 'animate-spin' : ''}`} />
               <span>
-                {multiCalProgress.running
-                  ? `20 Token Taranıyor (${multiCalProgress.done}/${multiCalProgress.total})`
-                  : 'Top 20 Rastgele Tokenle Kalibre Et & Sabitle'}
+                {trainingState?.running
+                  ? trainingState.phase === 'FETCHING'
+                    ? `Veri Toplanıyor (${trainingState.fetchDone}/${trainingState.fetchTotal})`
+                    : `Tur ${trainingState.round}/${trainingState.maxRounds} · %${trainingState.bestWinRate || 0}`
+                  : '20 Token Çoklu-Zaman ≥%70 Eğit & Kilitle'}
               </span>
+            </button>
+            {trainingState?.running && (
+              <button
+                type="button"
+                onClick={onStopMultiTfTraining}
+                className="inline-flex items-center justify-center gap-1 px-3 py-2 min-h-[40px] rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 text-xs font-semibold whitespace-nowrap cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>Durdur</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onToggleCalibrationLock?.()}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border text-xs font-bold whitespace-nowrap cursor-pointer ${
+                settings.calibrationLocked
+                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title={
+                settings.calibrationLocked
+                  ? 'İndikatör ağırlıkları ve kapalı mum AL/SAT sinyalleri kilitli'
+                  : 'Mevcut ayarları ve AL/SAT sinyallerini kilitle'
+              }
+            >
+              {settings.calibrationLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+              <span>{settings.calibrationLocked ? 'Kilitli (Aç)' : 'Sinyalleri Kilitle'}</span>
             </button>
             <button
               type="button"
               onClick={runBacktest}
-              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
+              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
               <span>Backtest Çalıştır</span>
@@ -1032,7 +1086,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
             <button
               type="button"
               onClick={runOptimization}
-              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 text-xs font-semibold cursor-pointer"
+              className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 text-xs font-semibold whitespace-nowrap cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Tek Parite Optimize</span>
@@ -1040,18 +1094,33 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           </div>
         </div>
 
-        {multiCalProgress.running && (
-          <div className="space-y-1.5 pt-1">
-            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              <span>Yüksek Hacimli 20 Rastgele Token Kalibrasyonu: {multiCalProgress.currentSymbol}</span>
-              <span>
-                {multiCalProgress.done}/{multiCalProgress.total}
+        {trainingState?.running && (
+          <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/5 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+              <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                Arka Plan Eğitimi Aktif · Diğer sekmelerde gezinseniz bile kesintisiz devam eder
+              </span>
+              <span className="text-slate-600 dark:text-slate-300">
+                {trainingState.phase === 'FETCHING'
+                  ? `Veri ${trainingState.fetchDone}/${trainingState.fetchTotal}`
+                  : `Tur ${trainingState.round}/${trainingState.maxRounds} · En İyi: %${trainingState.bestWinRate} (OOS %${trainingState.bestOosWinRate}) · ${trainingState.bestTrades} İşlem`}
               </span>
             </div>
-            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+            <div className="text-[11px] text-slate-600 dark:text-slate-300">{trainingState.phaseLabel}</div>
+            <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-emerald-500 transition-all"
-                style={{ width: `${Math.round((multiCalProgress.done / Math.max(1, multiCalProgress.total)) * 100)}%` }}
+                className="h-full bg-emerald-500 transition-all duration-300"
+                style={{
+                  width: `${
+                    trainingState.phase === 'FETCHING'
+                      ? Math.max(8, Math.round((trainingState.fetchDone / Math.max(1, trainingState.fetchTotal)) * 40))
+                      : trainingState.phase === 'AUDITING'
+                      ? 48
+                      : trainingState.phase === 'OPTIMIZING'
+                      ? Math.min(92, 50 + Math.round((trainingState.round / Math.max(1, trainingState.maxRounds)) * 42))
+                      : 96
+                  }%`,
+                }}
               />
             </div>
           </div>
@@ -1475,18 +1544,37 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
       {/* Pinned 20-Token Global Calibration Banner & Breakdown */}
       {globalCalibration && (
-        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-2.5">
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <Lock className="w-4 h-4 text-emerald-500 shrink-0" />
+              <Lock className={`w-4 h-4 shrink-0 ${settings.calibrationLocked ? 'text-emerald-500' : 'text-amber-500'}`} />
               <div className="min-w-0">
                 <div className="text-xs font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-1.5">
-                  <span>Sabitlenmiş Genel Sinyalizasyon Ayarı</span>
+                  <span>
+                    {settings.calibrationLocked
+                      ? 'Kilitli İndikatör & AL/SAT Sinyal Profili'
+                      : 'Sabitlenmiş Genel Sinyalizasyon Ayarı'}
+                  </span>
                   <span className="text-[10.5px] font-mono text-emerald-500">
                     ({globalCalibration.tokenCount}
                     {globalCalibration.requestedTokenCount ? `/${globalCalibration.requestedTokenCount}` : ''} Token ·{' '}
-                    {globalCalibration.timeframe})
+                    {globalCalibration.timeframesTested && globalCalibration.timeframesTested.length > 0
+                      ? globalCalibration.timeframesTested.join(', ')
+                      : globalCalibration.timeframe})
                   </span>
+                  {globalCalibration.targetWinRatePct && (
+                    <span
+                      className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                        globalCalibration.targetReached
+                          ? 'border-emerald-500/35 text-emerald-500 bg-emerald-500/10'
+                          : 'border-amber-500/35 text-amber-500 bg-amber-500/10'
+                      }`}
+                    >
+                      {globalCalibration.targetReached
+                        ? `%${globalCalibration.targetWinRatePct}+ HEDEFİ AŞILDI`
+                        : `HEDEF %${globalCalibration.targetWinRatePct} (${globalCalibration.iterationsCompleted ?? 1} TUR)`}
+                    </span>
+                  )}
                   <span
                     className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
                       globalCalibration.verificationStatus === 'DOĞRULANDI'
@@ -1500,14 +1588,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                       ? 'KÂRLI (DOĞRULANMADI)'
                       : globalCalibration.verificationStatus || 'ADAY ÖNAYAR'}
                   </span>
-                  {globalCalibration.evaluationMode === 'RESEARCH_REPLAY' && (
-                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                      · Araştırma Tekrarı
+                  {settings.calibrationLocked && (
+                    <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border border-emerald-500/35 text-emerald-600 dark:text-emerald-400 bg-emerald-500/10">
+                      AL/SAT KİLİTLİ
                     </span>
                   )}
                 </div>
                 <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  Havuz Başarısı: <strong className="text-emerald-500">%{globalCalibration.pooledWinRate}</strong> · OOS:{' '}
+                  Havuz Başarısı: <strong className={globalCalibration.pooledWinRate >= 70 ? 'text-emerald-500' : 'text-amber-500'}>%{globalCalibration.pooledWinRate}</strong> · OOS:{' '}
                   <strong>%{globalCalibration.pooledOutOfSampleWinRate}</strong> · {globalCalibration.pooledTrades} İşlem · PF{' '}
                   <strong>{globalCalibration.pooledProfitFactor ?? '—'}</strong> · Ort. Net{' '}
                   <strong className={globalCalibration.pooledNetReturnPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}>
@@ -1538,11 +1626,12 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  onToggleCalibrationLock?.(false);
                   clearGlobalCalibration();
                   setGlobalCalibration(null);
                   setStatusNote({
                     kind: 'info',
-                    text: 'Sabitlenmiş genel kalibrasyon kilidi kaldırıldı.',
+                    text: 'Sabitlenmiş genel kalibrasyon & AL/SAT kilidi kaldırıldı.',
                   });
                 }}
                 className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[10.5px] font-mono text-slate-500 hover:text-rose-500 cursor-pointer"
@@ -1551,6 +1640,71 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               </button>
             </div>
           </div>
+
+          {((globalCalibration.iterationHistory && globalCalibration.iterationHistory.length > 0) ||
+            (globalCalibration.topIndicators && globalCalibration.topIndicators.length > 0) ||
+            (globalCalibration.topFormations && globalCalibration.topFormations.length > 0)) && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-[11px]">
+              {globalCalibration.iterationHistory && globalCalibration.iterationHistory.length > 0 && (
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] p-2.5 space-y-1">
+                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                    Kalibrasyon Tur Gelişimi (Hedef ≥%70)
+                  </div>
+                  {globalCalibration.iterationHistory.map((it) => (
+                    <div key={it.round} className="flex items-center justify-between font-mono tabular-nums">
+                      <span className="text-slate-500 truncate pr-2">
+                        Tur {it.round} · Eşik %{it.threshold}
+                      </span>
+                      <span className="shrink-0">
+                        <strong className={it.pooledWinRate >= 70 ? 'text-emerald-500' : 'text-amber-500'}>
+                          %{it.pooledWinRate}
+                        </strong>{' '}
+                        <span className="text-slate-400">(OOS %{it.oosWinRate} · {it.trades} işl)</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {globalCalibration.topIndicators && globalCalibration.topIndicators.length > 0 && (
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] p-2.5 space-y-1">
+                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                    20 Token İndikatör Liderleri
+                  </div>
+                  {globalCalibration.topIndicators.slice(0, 4).map((ind) => (
+                    <div key={ind.name} className="flex items-center justify-between font-mono tabular-nums">
+                      <span className="text-slate-600 dark:text-slate-300 truncate pr-2">{ind.name}</span>
+                      <span className="shrink-0">
+                        <strong className={ind.winRate >= 65 ? 'text-emerald-500' : 'text-sky-500'}>
+                          %{ind.winRate}
+                        </strong>{' '}
+                        <span className="text-slate-400">({ind.total})</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {globalCalibration.topFormations && globalCalibration.topFormations.length > 0 && (
+                <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#0b101b] p-2.5 space-y-1">
+                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                    20 Token Formasyon Liderleri
+                  </div>
+                  {globalCalibration.topFormations.slice(0, 4).map((fm) => (
+                    <div key={fm.name} className="flex items-center justify-between font-mono tabular-nums">
+                      <span className="text-slate-600 dark:text-slate-300 truncate pr-2">{fm.name}</span>
+                      <span className="shrink-0">
+                        <strong className={fm.winRate >= 65 ? 'text-emerald-500' : 'text-sky-500'}>
+                          %{fm.winRate}
+                        </strong>{' '}
+                        <span className="text-slate-400">({fm.total})</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {showTokenDetails && globalCalibration.tokenResults.length > 0 && (
             <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b]">
@@ -1798,7 +1952,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-bold tracking-wide text-slate-500">KATMAN AĞIRLIKLARI & EŞİK DEĞERLERİ</h3>
+              <h3 className="text-xs font-bold tracking-wide text-slate-500 flex items-center gap-1.5">
+                <span>KATMAN AĞIRLIKLARI & EŞİK DEĞERLERİ</span>
+                {settings.calibrationLocked && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-500">
+                    <Lock className="w-3 h-3" /> KİLİTLİ
+                  </span>
+                )}
+              </h3>
               {backtestResult && (
                 <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                   Canlı Önizleme:{' '}
@@ -1822,18 +1983,20 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 type="button"
                 onClick={pinCurrentAsGlobalBaseline}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[10px] font-mono font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 cursor-pointer"
-                title="Mevcut ayarları tüm uygulama için sabit genel varsayılan yap"
+                title="Mevcut ayarları tüm indikatörlere yansıtıp AL/SAT sinyallerini kilitle"
               >
                 <CheckCircle2 className="w-3 h-3" />
-                <span>Genel Olarak Sabitle</span>
+                <span>İndikatörlere Yansıt & Kilitle</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
+                  onToggleCalibrationLock?.(false);
                   const pinned = loadGlobalCalibration();
                   if (pinned) {
                     onUpdateSettings({
                       ...settings,
+                      calibrationLocked: false,
                       confidenceThreshold: pinned.confidenceThreshold,
                       weights: { ...pinned.weights },
                       indicatorParams: { ...pinned.indicatorParams },
@@ -1845,6 +2008,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   } else {
                     onUpdateSettings({
                       ...settings,
+                      calibrationLocked: false,
                       confidenceThreshold: DEFAULT_SETTINGS.confidenceThreshold,
                       weights: { ...DEFAULT_SETTINGS.weights },
                       indicatorParams: { ...DEFAULT_SETTINGS.indicatorParams },
@@ -1883,9 +2047,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   type="range"
                   min={0}
                   max={max}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.weights[k]}
                   onChange={(e) => updateWeight(k, Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
             ))}
@@ -1898,7 +2063,9 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 <Sliders className="w-3.5 h-3.5 text-sky-500" />
                 <span>CANLI GRAFİK İNDİKATÖR KALİBRASYONU</span>
               </div>
-              <span className="text-[10px] font-mono text-emerald-500">Backtest & Grafiğe Anlık Yansır</span>
+              <span className="text-[10px] font-mono text-emerald-500">
+                {settings.calibrationLocked ? 'Kilitli · Göstergelere İşlendi' : 'Backtest & Grafiğe Anlık Yansır'}
+              </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <label className="space-y-1 block">
@@ -1911,9 +2078,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={1.4}
                   max={2.6}
                   step={0.1}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.indicatorParams.atrMultiplier}
                   onChange={(e) => updateIndicatorParam('atrMultiplier', Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
 
@@ -1927,9 +2095,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={4}
                   max={14}
                   step={0.5}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.indicatorParams.nwBandwidth}
                   onChange={(e) => updateIndicatorParam('nwBandwidth', Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
 
@@ -1943,9 +2112,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={1.5}
                   max={3.5}
                   step={0.1}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.indicatorParams.nwMultiplier}
                   onChange={(e) => updateIndicatorParam('nwMultiplier', Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
 
@@ -1959,11 +2129,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={62}
                   max={86}
                   step={1}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.confidenceThreshold}
-                  onChange={(e) =>
-                    onUpdateSettings({ ...settings, confidenceThreshold: Number(e.target.value) })
-                  }
-                  className="w-full accent-sky-500"
+                  onChange={(e) => {
+                    if (settings.calibrationLocked) return;
+                    onUpdateSettings({ ...settings, confidenceThreshold: Number(e.target.value) });
+                  }}
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
 
@@ -1977,9 +2149,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={2}
                   max={6}
                   step={1}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.indicatorParams.bub3Smoothing}
                   onChange={(e) => updateIndicatorParam('bub3Smoothing', Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
 
@@ -1993,9 +2166,10 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                   min={4}
                   max={12}
                   step={1}
+                  disabled={Boolean(settings.calibrationLocked)}
                   value={settings.indicatorParams.minBarsBetweenMarkers}
                   onChange={(e) => updateIndicatorParam('minBarsBetweenMarkers', Number(e.target.value))}
-                  className="w-full accent-sky-500"
+                  className="w-full accent-sky-500 disabled:opacity-50"
                 />
               </label>
             </div>
@@ -2046,26 +2220,36 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         {/* Audit KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
-            <div className="text-[10.5px] text-slate-500">Kayıtlı Sinyal</div>
-            <div className="font-mono font-bold text-sm mt-0.5">
-              {ledgerAuditSummary.total}{' '}
-              <span className="text-[11px] font-normal text-slate-400">({ledgerAuditSummary.openCount} açık)</span>
+            <div className="text-[10.5px] text-slate-500">Kapanmış / Açık Sinyal</div>
+            <div className="font-mono font-bold text-sm mt-0.5 tabular-nums">
+              {ledgerAuditSummary.resolvedCount}{' '}
+              <span className="text-[11px] font-normal text-slate-400">
+                (+{ledgerAuditSummary.openCount} açık)
+              </span>
             </div>
+            {(ledgerAuditSummary.corruptCount ?? 0) > 0 && (
+              <div className="text-[10px] font-mono text-amber-500 mt-0.5">
+                {ledgerAuditSummary.corruptCount} eski aykırı kayıt sınırlandı
+              </div>
+            )}
           </div>
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
-            <div className="text-[10.5px] text-slate-500">Canlı Doğruluk</div>
+            <div className="text-[10.5px] text-slate-500">Kapanmış Doğruluk (Wilson %95)</div>
             <div
-              className={`font-mono font-bold text-sm mt-0.5 ${
-                ledgerAuditSummary.accuracyPct >= 65
+              className={`font-mono font-bold text-sm mt-0.5 tabular-nums ${
+                ledgerAuditSummary.resolvedCount === 0
+                  ? ''
+                  : ledgerAuditSummary.accuracyPct >= 65
                   ? 'text-emerald-500'
                   : ledgerAuditSummary.accuracyPct >= 50
                   ? 'text-amber-500'
-                  : ledgerAuditSummary.total === 0
-                  ? ''
                   : 'text-rose-500'
               }`}
             >
               %{ledgerAuditSummary.accuracyPct}
+            </div>
+            <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+              [%{ledgerAuditSummary.wilsonLowPct ?? 0}–%{ledgerAuditSummary.wilsonHighPct ?? 0}]
             </div>
           </div>
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
@@ -2081,26 +2265,33 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
             <div className="text-[10.5px] text-slate-500">Gerçekleşen Net R</div>
             <div
-              className={`font-mono font-bold text-sm mt-0.5 ${
+              className={`font-mono font-bold text-sm mt-0.5 tabular-nums ${
                 ledgerAuditSummary.netR >= 0 ? 'text-emerald-500' : 'text-rose-500'
               }`}
             >
               {ledgerAuditSummary.netR >= 0 ? '+' : ''}
               {ledgerAuditSummary.netR}R
             </div>
+            {ledgerAuditSummary.openCount > 0 && (
+              <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                Açık risk: {ledgerAuditSummary.worstCaseOpenR ?? -ledgerAuditSummary.openCount}R
+              </div>
+            )}
           </div>
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
             <div className="text-[10.5px] text-slate-500">Ort. MFE / MAE</div>
             <div className="font-mono font-bold text-sm mt-0.5 tabular-nums">
               <span className="text-emerald-500">+{ledgerAuditSummary.avgMfeR}R</span>
               <span className="text-slate-400"> / </span>
-              <span className="text-rose-500">-{ledgerAuditSummary.avgMaeR}R</span>
+              <span className="text-rose-500">
+                -{Math.abs(ledgerAuditSummary.avgMaeR)}R
+              </span>
             </div>
           </div>
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0b101b] p-2.5">
             <div className="text-[10.5px] text-slate-500">Platt Brier Skor</div>
             <div
-              className={`font-mono font-bold text-sm mt-0.5 ${
+              className={`font-mono font-bold text-sm mt-0.5 tabular-nums ${
                 activeProbModel?.beatsBaseline ? 'text-emerald-500' : 'text-amber-500'
               }`}
             >
@@ -2118,12 +2309,18 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 PLATT OLASILIK KALİBRASYON EĞRİSİ
               </span>
               {activeProbModel ? (
-                <span className="font-mono text-[11px]">
+                <span className="font-mono text-[11px] tabular-nums">
                   N={activeProbModel.sampleCount} · BSS{' '}
                   <strong className={activeProbModel.beatsBaseline ? 'text-emerald-500' : 'text-amber-500'}>
                     {(activeProbModel.brierSkillScore * 100).toFixed(1)}%
                   </strong>{' '}
-                  ({activeProbModel.beatsBaseline ? 'Bazı Geçti' : 'Örneklem Artıyor'})
+                  (
+                  {activeProbModel.beatsBaseline
+                    ? 'Bazı Geçti'
+                    : activeProbModel.brierSkillScore <= 0.01
+                    ? 'Kalibre ama bilgisiz'
+                    : 'Örneklem Artıyor'}
+                  )
                 </span>
               ) : (
                 <span className="text-[11px] font-mono text-slate-400">Henüz kalibre edilmedi</span>
@@ -2329,6 +2526,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           </table>
         </div>
       )}
+
+      {/* Araştırma Kalibrasyon Motoru v2 & K1–K5 Katkı Laboratuvarı (Gölge Modu) */}
+      <ResearchCalibrationLab
+        symbol={symbol}
+        timeframe={timeframe}
+        candles={candles}
+        settings={settings}
+        allSymbols={allSymbols}
+      />
     </div>
   );
 };

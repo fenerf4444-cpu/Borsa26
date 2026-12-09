@@ -33,6 +33,7 @@ interface ClientCacheEntry<T> {
 }
 
 const clientCache = new Map<string, ClientCacheEntry<unknown>>();
+const MAX_CLIENT_CACHE_ENTRIES = 450;
 let customProxyUrl = '';
 
 export function setCustomProxyUrl(url: string) {
@@ -152,6 +153,9 @@ function buildDataHealthReport(): DataHealthReport {
   };
 }
 
+let lastHealthBroadcastAt = 0;
+let lastOverallStatus: FeedHealthStatus | null = null;
+
 export function reportFeedHealth(
   key: FeedKey,
   status: FeedHealthStatus,
@@ -160,16 +164,28 @@ export function reportFeedHealth(
   isProxy?: boolean
 ): void {
   const prev = feedStateMap.get(key)!;
+  const clampedQ = Math.max(0, Math.min(1, qualityScore));
+  const statusChanged = prev.status !== status;
   feedStateMap.set(key, {
     ...prev,
     status,
-    qualityScore: Math.max(0, Math.min(1, qualityScore)),
+    qualityScore: clampedQ,
     lastUpdatedAt: status === 'OFFLINE' ? prev.lastUpdatedAt : Date.now(),
     ageSec: 0,
     isProxy: isProxy ?? prev.isProxy,
     detail,
   });
+  if (healthListeners.size === 0) return;
+  const now = Date.now();
+  if (!statusChanged && now - lastHealthBroadcastAt < 750) {
+    return;
+  }
   const report = buildDataHealthReport();
+  if (!statusChanged && report.overallStatus === lastOverallStatus && now - lastHealthBroadcastAt < 750) {
+    return;
+  }
+  lastHealthBroadcastAt = now;
+  lastOverallStatus = report.overallStatus;
   healthListeners.forEach((cb) => cb(report));
 }
 
@@ -345,7 +361,18 @@ async function resilientFetchJson(
   for (const att of attempts) {
     try {
       const data = await fetchJsonWithTimeout(att.targetUrl, 10000);
-      clientCache.set(url, { value: data, expiresAt: Date.now() + ttlMs, source: att.label });
+      const savedAt = Date.now();
+      if (clientCache.size >= MAX_CLIENT_CACHE_ENTRIES) {
+        for (const [k, entry] of clientCache.entries()) {
+          if (entry.expiresAt <= savedAt) clientCache.delete(k);
+        }
+        while (clientCache.size >= MAX_CLIENT_CACHE_ENTRIES) {
+          const oldestKey = clientCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          clientCache.delete(oldestKey);
+        }
+      }
+      clientCache.set(url, { value: data, expiresAt: savedAt + ttlMs, source: att.label });
       return { data, source: att.label };
     } catch (e) {
       lastErr = e;

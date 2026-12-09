@@ -3727,8 +3727,25 @@ function detectMultiCandleFormations(
     }
   }
 
-  return deduped;
+  return deduped.map((fm) =>
+    fm.stage === 'OLUŞUYOR'
+      ? {
+          ...fm,
+          confidence: 0,
+          commentary: fm.commentary.includes('Yön Onaysız')
+            ? fm.commentary
+            : `${fm.commentary} (Oluşuyor — Yön Onaysız)`,
+        }
+      : fm
+  );
 }
+
+interface CachedMtfSlice {
+  fib: AutoFibAnalysis | null;
+  zones: AutoSRZone[];
+}
+const MTF_SLICE_CACHE = new Map<string, CachedMtfSlice>();
+const MAX_MTF_SLICE_CACHE = 40;
 
 export function computeAutoChartGeometry(
   candles: Candle[],
@@ -3771,30 +3788,42 @@ export function computeAutoChartGeometry(
       const oCandles = mtfCandles[tfKey];
       if (!oCandles || oCandles.length < 35) continue;
 
-      const oLookback = Math.min(240, oCandles.length);
-      const oStart = Math.max(0, oCandles.length - oLookback);
-      const oArr = candlesToArrays(oCandles);
-      const oAtr = calcATR(oArr.high, oArr.low, oArr.close, 14);
-      const oAtrLast = Math.max(oAtr[oCandles.length - 1] || 0, oCandles[oCandles.length - 1].close * 0.002);
-      const oSwings = findConfirmedSwings(oCandles, oAtr, oStart, 4);
+      const oLast = oCandles[oCandles.length - 1];
+      const oPrev = oCandles[oCandles.length - 2];
+      const mtfKey = `${tfKey}|${oCandles.length}|${oCandles[0]?.time ?? 0}|${oLast.time}|${oLast.close}|${oPrev?.time ?? 0}`;
+      let cachedSlice = MTF_SLICE_CACHE.get(mtfKey);
+      if (!cachedSlice) {
+        const oLookback = Math.min(240, oCandles.length);
+        const oStart = Math.max(0, oCandles.length - oLookback);
+        const oArr = candlesToArrays(oCandles);
+        const oAtr = calcATR(oArr.high, oArr.low, oArr.close, 14);
+        const oAtrLast = Math.max(oAtr[oCandles.length - 1] || 0, oLast.close * 0.002);
+        const oSwings = findConfirmedSwings(oCandles, oAtr, oStart, 4);
 
-      const oFib = buildAutoFibonacci(
-        oCandles,
-        oAtrLast,
-        oStart,
-        oSwings.highs,
-        oSwings.lows,
-        'BEKLE',
-        'KARARSIZ',
-        tfKey
-      );
-      if (oFib) {
-        mtfFibRefs.push({ tf: tfKey, rank: getTfRank(tfKey), fib: oFib });
+        const oFib = buildAutoFibonacci(
+          oCandles,
+          oAtrLast,
+          oStart,
+          oSwings.highs,
+          oSwings.lows,
+          'BEKLE',
+          'KARARSIZ',
+          tfKey
+        );
+        const oSr = buildSRZonesAndPivots(oCandles, oAtrLast, oSwings.highs, oSwings.lows, oStart);
+        cachedSlice = { fib: oFib, zones: oSr.zones };
+        if (MTF_SLICE_CACHE.size >= MAX_MTF_SLICE_CACHE) {
+          const oldest = MTF_SLICE_CACHE.keys().next().value;
+          if (oldest !== undefined) MTF_SLICE_CACHE.delete(oldest);
+        }
+        MTF_SLICE_CACHE.set(mtfKey, cachedSlice);
       }
 
-      const oSr = buildSRZonesAndPivots(oCandles, oAtrLast, oSwings.highs, oSwings.lows, oStart);
-      if (oSr.zones.length > 0) {
-        otherSrSets.push({ tf: tfKey, zones: oSr.zones });
+      if (cachedSlice.fib) {
+        mtfFibRefs.push({ tf: tfKey, rank: getTfRank(tfKey), fib: cachedSlice.fib });
+      }
+      if (cachedSlice.zones.length > 0) {
+        otherSrSets.push({ tf: tfKey, zones: cachedSlice.zones });
       }
     }
   }

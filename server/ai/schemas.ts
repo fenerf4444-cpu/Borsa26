@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const DecisionClassSchema = z.enum([
   'AL_ADAYI',
+  'SAT_ADAYI',
   'TAKIP',
   'BEKLE',
   'POZISYONU_KORU_ADAYI',
@@ -72,6 +73,14 @@ export const ClientContextSchema = z.object({
   nqSuiteSummary: z.string().max(220).optional(),
   unifiedScore: z.number().optional(),
   confidence: z.number().optional(),
+  activeSymbol: z.string().max(24).optional(),
+  activeTimeframe: z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']).optional(),
+  finalClass: z.string().max(40).optional(),
+  action: z.enum(['AL', 'SAT', 'BEKLE']).optional(),
+  netDirectionalEdge: z.number().optional(),
+  htfAligned: z.boolean().optional(),
+  htfDir4H: z.enum(['AL', 'SAT', 'NÖTR']).optional(),
+  htfDir1D: z.enum(['AL', 'SAT', 'NÖTR']).optional(),
 });
 
 export const CommanderChatRequestSchema = z.object({
@@ -237,6 +246,21 @@ export const AiCalibrateRequestSchema = z.object({
     )
     .max(12)
     .optional(),
+  multiTokenSummary: z
+    .object({
+      tokenCount: z.number(),
+      timeframesTested: z.array(z.string().max(10)).max(8),
+      pooledTrades: z.number(),
+      pooledWinRate: z.number(),
+      pooledOutOfSampleWinRate: z.number(),
+      pooledProfitFactor: z.number().nullable().optional(),
+      targetReached70: z.boolean().optional(),
+      iterationsCompleted: z.number().optional(),
+      topIndicators: z.array(z.object({ name: z.string().max(100), winRate: z.number(), total: z.number() })).max(8).optional(),
+      topFormations: z.array(z.object({ name: z.string().max(100), winRate: z.number(), total: z.number() })).max(8).optional(),
+    })
+    .nullable()
+    .optional(),
 });
 
 export const AiCalibrationApplyRequestSchema = z.object({
@@ -267,6 +291,8 @@ export const AiCalibrationApplyRequestSchema = z.object({
   diagnosisTr: z.string().max(900).optional(),
   changesTr: z.array(z.string().max(240)).max(6).optional(),
   indicatorFocus: z.array(z.string().max(140)).max(6).optional(),
+  signalsLocked: z.boolean().optional(),
+  targetReached70: z.boolean().optional(),
 });
 
 export const ScanRequestSchema = z.object({

@@ -18,12 +18,12 @@ ASLA uydurma fiyat veya "%100 kesin" gibi garanti vaatleri verme.
 Kurallar:
 1) summaryTr EN FAZLA 1-2 kısa cümle olsun (makro ton + tek cümle ana sonuç). Asla "#1 ... #2 ... #3 ..." listesini summaryTr içine yazma!
 2) "AL" / "SAT" / "LONG" / "SHORT" yönünü net belirt.
-3) Güvenlik engeli (veto) varsa ve hiçbir temiz aday yoksa ASLA "AL_ADAYI" seçme; "TAKIP" veya "NO_TRADE" seç.
+3) Güvenlik engeli (veto) varsa veya üst zaman dilimleri (4s/1g) + makro yön ters ise ASLA "AL_ADAYI" veya "SAT_ADAYI" seçme; "TAKIP" veya "NO_TRADE" seç. SAT/SHORT yönü netse ve engel yoksa "SAT_ADAYI" seç.
 Yanıtını SADECE şu JSON şemasında döndür:
 {
   "snapshotId": "string",
   "candidateId": "string|null",
-  "decision": "AL_ADAYI|TAKIP|BEKLE|POZISYONU_KORU_ADAYI|KAR_ALMA_ADAYI|RISK_AZALTMA_ADAYI|CIKIS_ADAYI|NO_TRADE|RESEARCH",
+  "decision": "AL_ADAYI|SAT_ADAYI|TAKIP|BEKLE|POZISYONU_KORU_ADAYI|KAR_ALMA_ADAYI|RISK_AZALTMA_ADAYI|CIKIS_ADAYI|NO_TRADE|RESEARCH",
   "summaryTr": "string (1-2 kısa net cümle; listeleme yok)",
   "bullishEvidenceIds": ["ev_..."],
   "bearishEvidenceIds": ["ev_..."],
@@ -299,7 +299,12 @@ export function buildDeterministicNarrative(
     decision = posReview.recommendation;
   } else if (scan) {
     if (scan.candidates.length > 0) {
-      decision = scan.candidates[0].direction === 'LONG' ? 'AL_ADAYI' : 'TAKIP';
+      decision =
+        scan.candidates[0].direction === 'LONG'
+          ? 'AL_ADAYI'
+          : scan.candidates[0].direction === 'SHORT'
+          ? 'SAT_ADAYI'
+          : 'TAKIP';
     } else if (scan.watchCandidates.length > 0) {
       decision = 'TAKIP';
     } else {
@@ -309,9 +314,19 @@ export function buildDeterministicNarrative(
     decision = 'RESEARCH';
   } else if (snap.vetoes.length > 0 || snap.plan.direction === 'NO_TRADE') {
     decision = 'NO_TRADE';
+  } else if (
+    snap.plan.direction === 'SHORT' ||
+    snap.assessment.finalClass === 'SAT' ||
+    snap.assessment.finalClass === 'GÜÇLÜ SAT'
+  ) {
+    decision = snap.marketType === 'PERP_RESEARCH' ? 'SAT_ADAYI' : 'NO_TRADE';
   } else if (snap.classification === 'WATCH') {
     decision = 'TAKIP';
-  } else if (snap.assessment.finalClass === 'AL' || snap.assessment.finalClass === 'GÜÇLÜ AL') {
+  } else if (
+    snap.plan.direction === 'LONG' ||
+    snap.assessment.finalClass === 'AL' ||
+    snap.assessment.finalClass === 'GÜÇLÜ AL'
+  ) {
     decision = 'AL_ADAYI';
   } else {
     decision = 'BEKLE';
@@ -376,6 +391,14 @@ export function buildDeterministicNarrative(
 
   if (!scan && snap.vetoes.length > 0 && !posReview) {
     summaryParts.push(`Uyarı: ${snap.vetoes[0]}`);
+  } else if (!scan && !posReview && snap.tfSignals && snap.tfSignals.length >= 4) {
+    const htfSat = snap.tfSignals.filter((t) => (t.tf === '1h' || t.tf === '4h' || t.tf === '1d') && t.signal === 'SAT').length;
+    const htfAl = snap.tfSignals.filter((t) => (t.tf === '1h' || t.tf === '4h' || t.tf === '1d') && t.signal === 'AL').length;
+    if (snap.plan.direction === 'LONG' && htfSat >= 2) {
+      summaryParts.push('Not: Kısa vadede tepki görülse de üst zaman dilimleri (1s/4s/1g) düşüş eğiliminde.');
+    } else if (snap.plan.direction === 'SHORT' && htfAl >= 2) {
+      summaryParts.push('Not: Kısa vadede satış görülse de üst zaman dilimleri (1s/4s/1g) yükseliş eğiliminde.');
+    }
   }
 
   return {
@@ -418,8 +441,14 @@ export function validateAndSanitizeNarrative(
     }
 
     const hasHardBlock = snap.vetoes.length > 0 || snap.plan.direction === 'NO_TRADE';
-    if (hasHardBlock && n.decision === 'AL_ADAYI') {
+    if (hasHardBlock && (n.decision === 'AL_ADAYI' || n.decision === 'SAT_ADAYI')) {
       return { narrative: fallbackNarrative, rejectedReason: 'VETO_CONFLICT' };
+    }
+    if (snap.plan.direction === 'SHORT' && n.decision === 'AL_ADAYI') {
+      return { narrative: fallbackNarrative, rejectedReason: 'DIRECTION_CONFLICT' };
+    }
+    if (snap.plan.direction === 'LONG' && n.decision === 'SAT_ADAYI') {
+      return { narrative: fallbackNarrative, rejectedReason: 'DIRECTION_CONFLICT' };
     }
 
     if (snap.plan.calibrationStatus === 'UNCALIBRATED' && /%\d+\s*(olasılık|ihtimal|kazanma)/i.test(n.summaryTr)) {
@@ -509,6 +538,77 @@ export async function executeCommanderQuery(params: {
     sharedMacro,
     { isScalpScan: resolved.intent === 'SCALP', includeMultiTf: true }
   );
+
+  // Enforce HTF & Active Chart Directional Consensus Guard on single-coin snapshot
+  const htfTfs = (snap.tfSignals || []).filter((t) => t.tf === '1h' || t.tf === '4h' || t.tf === '1d');
+  const htfSatCount = htfTfs.filter((t) => t.signal === 'SAT').length;
+  const htfAlCount = htfTfs.filter((t) => t.signal === 'AL').length;
+
+  const isSameSymbol = params.clientContext?.activeSymbol === snap.symbol;
+  const isSameTimeframe = params.clientContext?.activeTimeframe === snap.timeframe;
+  const isChartAlignedContext =
+    isSameSymbol &&
+    (isSameTimeframe ||
+      (params.clientContext?.htfDir4H !== 'NÖTR' &&
+        params.clientContext?.htfDir4H === params.clientContext?.htfDir1D));
+  const chartStronglyBearish = Boolean(
+    isChartAlignedContext &&
+      (params.clientContext?.action === 'SAT' ||
+        ((params.clientContext?.netDirectionalEdge ?? 0) <= -25 && params.clientContext?.htfDir4H === 'SAT'))
+  );
+  const chartStronglyBullish = Boolean(
+    isChartAlignedContext &&
+      (params.clientContext?.action === 'AL' ||
+        ((params.clientContext?.netDirectionalEdge ?? 0) >= 25 && params.clientContext?.htfDir4H === 'AL'))
+  );
+
+  if (
+    !scan &&
+    snap.plan.direction === 'LONG' &&
+    ((htfSatCount >= 2 && htfAlCount === 0) ||
+      (sharedMacro.marketTone === 'RISK_OFF' && htfSatCount >= 2) ||
+      chartStronglyBearish)
+  ) {
+    const vetoReason = chartStronglyBearish
+      ? 'Canlı grafik katmanları ve üst zaman dilimi (4s/1g) SAT baskısı gösteriyor; çelişki nedeniyle AL yönü engellendi.'
+      : 'Üst zaman dilimleri (1s/4s/1g) ve makro piyasa SAT (düşüş) eğiliminde olduğu için karşı yön AL engellendi.';
+    if (!snap.vetoes.includes(vetoReason)) snap.vetoes.unshift(vetoReason);
+    snap.classification = 'VETOED';
+    snap.plan = {
+      ...snap.plan,
+      direction: 'NO_TRADE',
+      entryLow: null,
+      entryHigh: null,
+      stop: null,
+      tp1: null,
+      tp2: null,
+      tp3: null,
+      trigger: 'Üst zaman dilimleri ve makro akış düşüş yönünde; teyit gelene kadar yeni AL açılmaması daha güvenli.',
+    };
+  } else if (
+    !scan &&
+    snap.plan.direction === 'SHORT' &&
+    ((htfAlCount >= 2 && htfSatCount === 0) ||
+      (sharedMacro.marketTone === 'RISK_ON' && htfAlCount >= 2) ||
+      chartStronglyBullish)
+  ) {
+    const vetoReason = chartStronglyBullish
+      ? 'Canlı grafik katmanları ve üst zaman dilimi (4s/1g) AL baskısı gösteriyor; çelişki nedeniyle SHORT yönü engellendi.'
+      : 'Üst zaman dilimleri (1s/4s/1g) ve makro piyasa AL (yükseliş) eğiliminde olduğu için karşı yön SHORT engellendi.';
+    if (!snap.vetoes.includes(vetoReason)) snap.vetoes.unshift(vetoReason);
+    snap.classification = 'VETOED';
+    snap.plan = {
+      ...snap.plan,
+      direction: 'NO_TRADE',
+      entryLow: null,
+      entryHigh: null,
+      stop: null,
+      tp1: null,
+      tp2: null,
+      tp3: null,
+      trigger: 'Üst zaman dilimleri ve makro akış yükseliş yönünde; teyit gelene kadar yeni SHORT açılmaması daha güvenli.',
+    };
+  }
 
   let comparison: ComparisonItem[] | null = null;
   if (resolved.intent === 'COMPARE' && resolved.symbols.length >= 2) {

@@ -1205,6 +1205,7 @@ export interface AppSettings {
   indicatorParams: IndicatorParams;
   overlays: OverlayConfig;
   featureFlags: NexusFeatureFlags;
+  calibrationLocked?: boolean;
 }
 
 export interface BacktestTrade {
@@ -1414,9 +1415,37 @@ export interface TokenCalibrationSummary {
   isInsufficientSample?: boolean;
 }
 
+export interface CalibrationRoundRecord {
+  round: number;
+  pooledWinRate: number;
+  oosWinRate: number;
+  profitFactor: number | null;
+  trades: number;
+  threshold: number;
+  focusNote: string;
+}
+
+export interface BackgroundCalibrationState {
+  running: boolean;
+  phase: 'IDLE' | 'FETCHING' | 'AUDITING' | 'OPTIMIZING' | 'SYNCING_AI' | 'DONE' | 'STOPPED' | 'ERROR';
+  phaseLabel: string;
+  fetchDone: number;
+  fetchTotal: number;
+  round: number;
+  maxRounds: number;
+  bestWinRate: number;
+  bestOosWinRate: number;
+  bestTrades: number;
+  currentSymbol: string;
+  timeframes: Timeframe[];
+  startedAt: number | null;
+  errorText?: string | null;
+}
+
 export interface GlobalCalibrationSummary {
   updatedAt: number;
   timeframe: Timeframe;
+  timeframesTested?: Timeframe[];
   tokenCount: number;
   requestedTokenCount?: number;
   tokens: string[];
@@ -1449,6 +1478,13 @@ export interface GlobalCalibrationSummary {
   indicatorParams: IndicatorParams;
   confidenceThreshold: number;
   tokenResults: TokenCalibrationSummary[];
+  iterationsCompleted?: number;
+  targetWinRatePct?: number;
+  targetReached?: boolean;
+  iterationHistory?: CalibrationRoundRecord[];
+  topIndicators?: Array<{ name: string; winRate: number; total: number }>;
+  topFormations?: Array<{ name: string; winRate: number; total: number }>;
+  signalsLocked?: boolean;
 }
 
 export type TabKey =

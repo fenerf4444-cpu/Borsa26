@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { fetchNormalizedCandlesFromProvider } from '../dataBrain';
 import { evaluateSignalEngine } from '../../src/engine/signalEngine';
-import { calcEMA, calcSupertrend, candlesToArrays } from '../../src/engine/indicators';
+import { calcEMA, calcRSI, calcSupertrend, candlesToArrays } from '../../src/engine/indicators';
 import { computeUtNadarayaCombo } from '../../src/engine/utNadarayaCombo';
 import { DEFAULT_SETTINGS, DEFAULT_WEIGHTS } from '../../src/utils/storage';
 import { NEXUS_CONFIG } from '../../src/config/nexusConfig';
@@ -122,6 +122,10 @@ export interface DecisionSnapshot {
   assessment: SignalAssessment;
   utNadaraya?: UtNadarayaSnapshotSummary;
   tfSignals?: TfDirectionItem[];
+  htfDirections?: {
+    tf4h: 'AL' | 'SAT' | 'NÖTR';
+    tf1d: 'AL' | 'SAT' | 'NÖTR';
+  };
 }
 
 export interface PrefetchedSnapshotHint {
@@ -142,6 +146,59 @@ export interface PrefetchedSnapshotHint {
 }
 
 const snapshotStore = new Map<string, DecisionSnapshot>();
+const btcCandleCache = new Map<string, { expiresAt: number; candles: Candle[] }>();
+const dailyCandleCache = new Map<string, { expiresAt: number; candles: Candle[] }>();
+
+async function getCachedBtcCandles(
+  provider: 'binance_spot' | 'binance_futures',
+  timeframe: Timeframe,
+  limit = 120
+): Promise<Candle[] | undefined> {
+  const key = `${provider}_${timeframe}`;
+  const now = Date.now();
+  const cached = btcCandleCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.candles;
+  }
+  try {
+    const res = await fetchNormalizedCandlesFromProvider(provider, 'BTCUSDT', timeframe, limit);
+    const converted = toEngineCandles(res.candles);
+    if (converted.length >= 30) {
+      btcCandleCache.set(key, { expiresAt: now + 45_000, candles: converted });
+      return converted;
+    }
+  } catch {
+    // ignore BTC context failure
+  }
+  return cached?.candles;
+}
+
+async function getCached1DCandles(
+  provider: 'binance_spot' | 'binance_futures',
+  symbol: string
+): Promise<Candle[] | undefined> {
+  const key = `${provider}_${symbol}_1d`;
+  const now = Date.now();
+  const cached = dailyCandleCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.candles;
+  }
+  try {
+    const res = await fetchNormalizedCandlesFromProvider(provider, symbol, '1d', 120);
+    const converted = toEngineCandles(res.candles);
+    if (converted.length >= 30) {
+      if (dailyCandleCache.size > 160) {
+        const oldest = dailyCandleCache.keys().next().value;
+        if (oldest) dailyCandleCache.delete(oldest);
+      }
+      dailyCandleCache.set(key, { expiresAt: now + 180_000, candles: converted });
+      return converted;
+    }
+  } catch {
+    // ignore 1D context failure
+  }
+  return cached?.candles;
+}
 
 export function getStoredSnapshot(id: string): DecisionSnapshot | undefined {
   return snapshotStore.get(id);
@@ -210,14 +267,21 @@ export function classifyCandlesFast(candles: Candle[]): { signal: 'AL' | 'SAT' |
   const arr = candlesToArrays(closed);
   const ema21 = calcEMA(arr.close, 21);
   const ema50 = calcEMA(arr.close, 50);
+  const rsi = calcRSI(arr.close, 14);
   const st = calcSupertrend(arr.high, arr.low, arr.close, 10, 3);
   const idx = arr.n - 1;
+  const prevEmaIdx = Math.max(0, idx - 3);
+  const rsiVal = rsi[idx] ?? 50;
+  const rsiBias = rsiVal >= 56 ? 1 : rsiVal <= 44 ? -1 : 0;
+  const emaSlope = ema21[idx] > ema21[prevEmaIdx] ? 1 : ema21[idx] < ema21[prevEmaIdx] ? -1 : 0;
   const raw =
     (arr.close[idx] > ema50[idx] ? 1 : -1) +
     (ema21[idx] > ema50[idx] ? 1 : -1) +
     (arr.close[idx] > ema21[idx] ? 1 : -1) +
+    emaSlope +
+    rsiBias +
     st.direction[idx] * 2;
-  const score = Math.max(5, Math.min(95, Math.round(50 + raw * 8)));
+  const score = Math.max(5, Math.min(95, Math.round(50 + raw * 6.2)));
   const signal: 'AL' | 'SAT' | 'NÖTR' = raw >= 2 ? 'AL' : raw <= -2 ? 'SAT' : 'NÖTR';
   return { signal, score };
 }
@@ -227,12 +291,16 @@ const MULTI_TF_LIST: Timeframe[] = ['5m', '15m', '1h', '4h', '1d'];
 export async function fetchMultiTimeframeSignals(
   symbol: string,
   marketType: 'SPOT' | 'PERP_RESEARCH',
-  existing: Partial<Record<Timeframe, Candle[]>> = {}
+  existing: Partial<Record<Timeframe, Candle[]>> = {},
+  primaryOverride?: { tf: Timeframe; signal: 'AL' | 'SAT' | 'NÖTR'; score: number }
 ): Promise<TfDirectionItem[]> {
   const provider = marketType === 'SPOT' ? 'binance_spot' : 'binance_futures';
   const results = await Promise.all(
     MULTI_TF_LIST.map(async (tf): Promise<TfDirectionItem> => {
       try {
+        if (primaryOverride && primaryOverride.tf === tf) {
+          return { tf, signal: primaryOverride.signal, score: primaryOverride.score };
+        }
         let tfCandles = existing[tf];
         if (!tfCandles || tfCandles.length < 35) {
           const res = await fetchNormalizedCandlesFromProvider(provider, symbol, tf, 90);
@@ -457,26 +525,33 @@ export async function buildDecisionSnapshot(
     missing: marketType === 'SPOT' ? ['not_applicable_spot'] : prefetched?.skipFullDerivatives ? [] : ['derivatives_skipped'],
   };
 
-  const [candleRes, htfRes, tickerInfo, derivatives, macroContext] = await Promise.all([
+  const [candleRes, htfRes, candles1DFetched, btcCandlesFetched, tickerInfo, derivatives, macroContext] = await Promise.all([
     fetchNormalizedCandlesFromProvider(provider, symbol, timeframe, 240),
     timeframe !== '4h'
       ? fetchNormalizedCandlesFromProvider(provider, symbol, '4h', 120).catch(() => null)
       : Promise.resolve(null),
+    timeframe !== '1d'
+      ? getCached1DCandles(provider, symbol)
+      : Promise.resolve(undefined),
+    symbol !== 'BTCUSDT'
+      ? getCachedBtcCandles(provider, timeframe, 120)
+      : Promise.resolve(undefined),
     prefetched?.tickerInfo ? Promise.resolve(prefetched.tickerInfo) : fetchVenueTickerAndBook(symbol, marketType),
-    marketType === 'PERP_RESEARCH' && !prefetched?.skipFullDerivatives
+    !prefetched?.skipFullDerivatives
       ? fetchRealDerivativesTelemetry(symbol)
       : Promise.resolve<DerivativesTelemetry>(defaultEmptyDeriv),
     sharedMacro ? Promise.resolve(sharedMacro) : getSharedMacroContext(),
   ]);
 
   const candles: Candle[] = toEngineCandles(candleRes.candles);
-  const candles4H = htfRes?.candles ? toEngineCandles(htfRes.candles) : undefined;
+  const candles4H = timeframe === '4h' ? candles : htfRes?.candles ? toEngineCandles(htfRes.candles) : undefined;
+  const candles1D = timeframe === '1d' ? candles : candles1DFetched;
   const closedCandles = candles.filter((c) => c.isClosed !== false);
   const lastClosed = closedCandles[closedCandles.length - 1];
   const price = tickerInfo.lastPrice ?? lastClosed?.close ?? candles[candles.length - 1]?.close ?? 0;
 
   const engineDerivatives: DerivativesData | null =
-    marketType === 'PERP_RESEARCH' && derivatives.fundingRate !== null && derivatives.openInterest !== null
+    derivatives.fundingRate !== null && derivatives.openInterest !== null
       ? ({
           symbol,
           fundingRate: derivatives.fundingRate,
@@ -506,6 +581,8 @@ export async function buildDecisionSnapshot(
     timeframe,
     candles,
     candles4H,
+    candles1D,
+    btcCandles: symbol === 'BTCUSDT' ? undefined : btcCandlesFetched,
     derivatives: engineDerivatives,
     macro: macroContext.macroDataForEngine,
     weights: activeCalibration.weights || DEFAULT_WEIGHTS,
@@ -910,10 +987,26 @@ export async function buildDecisionSnapshot(
 
   let tfSignals: TfDirectionItem[] | undefined;
   if (prefetched?.includeMultiTf) {
-    tfSignals = await fetchMultiTimeframeSignals(symbol, marketType, {
-      [timeframe]: candles,
-      ...(candles4H ? { '4h': candles4H } : {}),
-    });
+    const primarySignal: 'AL' | 'SAT' | 'NÖTR' =
+      assessment.finalClass.includes('AL')
+        ? 'AL'
+        : assessment.finalClass.includes('SAT')
+        ? 'SAT'
+        : assessment.directionalEvidence?.actionBias === 'AL'
+        ? 'AL'
+        : assessment.directionalEvidence?.actionBias === 'SAT'
+        ? 'SAT'
+        : 'NÖTR';
+    tfSignals = await fetchMultiTimeframeSignals(
+      symbol,
+      marketType,
+      {
+        [timeframe]: candles,
+        ...(candles4H ? { '4h': candles4H } : {}),
+        ...(candles1D ? { '1d': candles1D } : {}),
+      },
+      { tf: timeframe, signal: primarySignal, score: Math.round(assessment.unifiedScore) }
+    );
   }
 
   const id = `snap_${symbol}_${marketType}_${timeframe}_${hash}`;
@@ -945,6 +1038,10 @@ export async function buildDecisionSnapshot(
     assessment,
     utNadaraya,
     tfSignals,
+    htfDirections: {
+      tf4h: candles4H ? classifyCandlesFast(candles4H).signal : 'NÖTR',
+      tf1d: candles1D ? classifyCandlesFast(candles1D).signal : 'NÖTR',
+    },
   };
 
   if (snapshotStore.size > 120) {

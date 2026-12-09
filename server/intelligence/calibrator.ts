@@ -26,6 +26,14 @@ export interface ClientEngineContext {
   nqSuiteSummary?: string;
   unifiedScore?: number;
   confidence?: number;
+  activeSymbol?: string;
+  activeTimeframe?: string;
+  finalClass?: string;
+  action?: 'AL' | 'SAT' | 'BEKLE';
+  netDirectionalEdge?: number;
+  htfAligned?: boolean;
+  htfDir4H?: 'AL' | 'SAT' | 'NÖTR';
+  htfDir1D?: 'AL' | 'SAT' | 'NÖTR';
 }
 
 export interface CalibrationAuditEntry {
@@ -53,6 +61,8 @@ export interface AiCalibrationProfile {
   diagnosisTr: string;
   changesTr: string[];
   indicatorFocus: string[];
+  signalsLocked?: boolean;
+  targetReached70?: boolean;
   auditHistory: CalibrationAuditEntry[];
 }
 
@@ -183,6 +193,8 @@ export function setExternalCalibrationProfile(params: {
   diagnosisTr?: string;
   changesTr?: string[];
   indicatorFocus?: string[];
+  signalsLocked?: boolean;
+  targetReached70?: boolean;
 }): AiCalibrationProfile {
   const nowIso = new Date().toISOString();
   const nextThreshold = clampNum(params.confidenceThreshold, 66, 88);
@@ -220,6 +232,8 @@ export function setExternalCalibrationProfile(params: {
       params.indicatorFocus && params.indicatorFocus.length > 0
         ? params.indicatorFocus.slice(0, 5)
         : activeProfile.indicatorFocus,
+    signalsLocked: params.signalsLocked ?? activeProfile.signalsLocked ?? false,
+    targetReached70: params.targetReached70 ?? activeProfile.targetReached70 ?? false,
     auditHistory: appendAudit({
       at: nowIso,
       source: params.source,
@@ -241,58 +255,10 @@ export function applyCommanderSearchLearning(params: {
   snapshot: DecisionSnapshot;
   clientContext?: ClientEngineContext;
 }): { profile: AiCalibrationProfile; updated: boolean; noteTr: string } {
-  // Never overwrite or drift an explicit AI or Walk-Forward calibrated baseline during normal Commander chat searches
-  if (activeProfile.source === 'GEMINI_AI' || activeProfile.source === 'WALK_FORWARD') {
-    activeProfile = {
-      ...activeProfile,
-      recentQueriesAnalyzed: activeProfile.recentQueriesAnalyzed + 1,
-    };
-    safeSaveProfile(activeProfile);
-    return {
-      profile: getActiveCalibrationProfile(),
-      updated: false,
-      noteTr: `Aktif ${activeProfile.source === 'GEMINI_AI' ? 'Yapay Zeka' : 'Walk-Forward'} kalibrasyon ayarları korunuyor.`,
-    };
-  }
-
-  const { snapshot, symbol, timeframe, clientContext } = params;
+  const { snapshot, clientContext } = params;
   const a = snapshot.assessment;
-  const nextWeights = { ...activeProfile.weights };
-  const nextParams = { ...activeProfile.indicatorParams };
-  let nextThreshold = activeProfile.confidenceThreshold;
-
-  const isChopOrVeto = a.regime === 'CHOP' || snapshot.vetoes.length > 0;
-  const isExpansion = a.regime === 'EXPANSION';
   const temporalLeaders = clientContext?.temporalTopIndicators || a.temporalTopIndicators || [];
   const activeFormations = clientContext?.formations || a.formations || [];
-
-  const changes: string[] = [];
-
-  if (isChopOrVeto) {
-    // Market is noisy or vetoed -> prioritize higher timeframe context & structure, tighten noise filter
-    nextWeights.contextF = clampNum(nextWeights.contextF + 1, 8, 34);
-    nextWeights.trendB = clampNum(nextWeights.trendB + 1, 10, 42);
-    nextWeights.momentumC = clampNum(nextWeights.momentumC - 1, 12, 42);
-    nextThreshold = clampNum(nextThreshold + 1, 66, 86);
-    changes.push('Yatay/riskli piyasa tespit edildiği için üst zaman dilimi ve güvenlik eşiği güçlendirildi.');
-  } else if (a.htfAligned && activeFormations.length > 0) {
-    // Clean aligned trend + formation -> slightly reward trend & volume confirmation
-    nextWeights.trendB = clampNum(nextWeights.trendB + 1, 10, 42);
-    nextWeights.volumeD = clampNum(nextWeights.volumeD + 1, 10, 36);
-    if (nextThreshold > 74) {
-      nextThreshold = clampNum(nextThreshold - 1, 66, 86);
-    }
-    changes.push('Formasyon ve büyük zaman dilimi uyumu net olduğu için trend/hacim ağırlığı dengelendi.');
-  } else {
-    changes.push('Mevcut piyasa koşulları izlenerek denge katsayıları güncellendi.');
-  }
-
-  if (isExpansion) {
-    nextParams.atrMultiplier = clampNum(nextParams.atrMultiplier + 0.1, 1.4, 3.0, 1);
-    changes.push('Sert hareketler nedeniyle koruma sınırı aralığı hafifçe genişletildi.');
-  } else if (a.regime === 'RANGE') {
-    nextParams.nwBandwidth = clampNum(nextParams.nwBandwidth - 0.5, 5, 14, 1);
-  }
 
   const focusList: string[] = [];
   if (temporalLeaders.length > 0) {
@@ -308,36 +274,20 @@ export function applyCommanderSearchLearning(params: {
     focusList.push(`Yön Bandı: ${snapshot.utNadaraya.zone}`);
   }
 
-  const noteTr = changes[0] || 'Komutan incelemesinden yeni piyasa öğrenimi işlendi.';
-  const nowIso = new Date().toISOString();
-
   activeProfile = {
-    version: activeProfile.version + 1,
-    updatedAt: nowIso,
-    source: 'KOMUTAN_LOOP',
-    weights: clampWeights(nextWeights),
-    indicatorParams: clampIndicatorParams(nextParams),
-    confidenceThreshold: nextThreshold,
-    learningCount: activeProfile.learningCount + 1,
+    ...activeProfile,
     recentQueriesAnalyzed: activeProfile.recentQueriesAnalyzed + 1,
-    diagnosisTr: `${symbol.replace('USDT', '')} (${timeframe}) incelemesi sonrası sistem kendini güncelledi: ${noteTr}`,
-    changesTr: changes.slice(0, 4),
     indicatorFocus: focusList.length > 0 ? focusList.slice(0, 4) : activeProfile.indicatorFocus,
-    auditHistory: appendAudit({
-      at: nowIso,
-      source: 'KOMUTAN_LOOP',
-      symbol,
-      timeframe,
-      noteTr,
-      confidenceThreshold: nextThreshold,
-    }),
   };
 
   safeSaveProfile(activeProfile);
   return {
     profile: getActiveCalibrationProfile(),
-    updated: true,
-    noteTr,
+    updated: false,
+    noteTr:
+      activeProfile.source === 'GEMINI_AI' || activeProfile.source === 'WALK_FORWARD'
+        ? `Aktif ${activeProfile.source === 'GEMINI_AI' ? 'Yapay Zeka' : 'Walk-Forward'} kalibrasyon ayarları korunuyor.`
+        : 'Aktif sinyal ağırlıkları ve eşik değerleri sabit tutuluyor.',
   };
 }
 
@@ -463,6 +413,18 @@ export interface RunAiCalibrationInput {
   } | null;
   clientContext?: ClientEngineContext;
   retrospectiveAudit?: z.infer<typeof RetrospectiveAuditSchema> | null;
+  multiTokenSummary?: {
+    tokenCount: number;
+    timeframesTested: string[];
+    pooledTrades: number;
+    pooledWinRate: number;
+    pooledOutOfSampleWinRate: number;
+    pooledProfitFactor?: number | null;
+    targetReached70?: boolean;
+    iterationsCompleted?: number;
+    topIndicators?: Array<{ name: string; winRate: number; total: number }>;
+    topFormations?: Array<{ name: string; winRate: number; total: number }>;
+  } | null;
 }
 
 function deterministicOptimizeCalibration(input: RunAiCalibrationInput): {
@@ -486,16 +448,46 @@ function deterministicOptimizeCalibration(input: RunAiCalibrationInput): {
   const customGoal = (input.goalPromptTr || '').toLowerCase();
 
   const audit = input.retrospectiveAudit;
+  const mt = input.multiTokenSummary;
   const bt = audit?.alSat || input.backtestStats;
   const ledger = input.ledgerSummary;
-  const winRate = bt?.winRate ?? 55;
-  const oosWin = bt?.outOfSampleWinRate ?? winRate;
-  const pf = bt?.profitFactor ?? 1.1;
+  const winRate = mt?.pooledWinRate ?? bt?.winRate ?? 55;
+  const oosWin = mt?.pooledOutOfSampleWinRate ?? bt?.outOfSampleWinRate ?? winRate;
+  const pf = mt?.pooledProfitFactor ?? bt?.profitFactor ?? 1.1;
   const dd = bt?.maxDrawdownPct ?? 8;
 
   let strategyNameTr = 'Tam Denetimli Akıllı Kalibrasyon';
   let riskModeTr = 'Dengeli';
   let expectedImpactTr = 'Geçmiş AL/SAT, Tepe/Dip, erken sinyal, indikatör ve formasyon başarısına göre isabet oranını yükseltir.';
+
+  if (mt && mt.pooledTrades >= 20 && mt.pooledWinRate >= 70 && mt.pooledOutOfSampleWinRate >= 68) {
+    strategyNameTr = `20 Token Çoklu-Zaman %${mt.pooledWinRate} Doğrulanmış Profil`;
+    riskModeTr = 'Dengeli';
+    expectedImpactTr = `${mt.tokenCount} token (${mt.timeframesTested.join(', ')}) havuzunda %${mt.pooledWinRate} başarı (OOS %${mt.pooledOutOfSampleWinRate}) üreten parametreler korunup kilitlendi.`;
+    changes.push(`${mt.tokenCount} tokende ${mt.pooledTrades} işlem ve ${mt.iterationsCompleted ?? 1} tur sonunda %${mt.pooledWinRate} kazanma oranına ulaşıldı.`);
+    if (mt.topIndicators?.[0]) {
+      changes.push(`En güçlü gösterge lideri: ${mt.topIndicators[0].name} (%${mt.topIndicators[0].winRate}).`);
+    }
+    if (mt.topFormations?.[0]) {
+      changes.push(`En başarılı formasyon: ${mt.topFormations[0].name} (%${mt.topFormations[0].winRate}).`);
+    }
+    const mtFocus: string[] = [];
+    if (mt.topIndicators?.[0]) mtFocus.push(`Gösterge Lideri: ${mt.topIndicators[0].name} (%${mt.topIndicators[0].winRate})`);
+    if (mt.topFormations?.[0]) mtFocus.push(`Formasyon: ${mt.topFormations[0].name} (%${mt.topFormations[0].winRate})`);
+    mtFocus.push(`Havuz: ${mt.tokenCount} Token · ${mt.timeframesTested.join('/')}`);
+    return {
+      strategyNameTr,
+      riskModeTr,
+      expectedImpactTr,
+      suppressedFactorsTr: ['Yatay düşük hacimli gürültü sinyalleri'],
+      weights: clampWeights(w),
+      indicatorParams: clampIndicatorParams(p),
+      confidenceThreshold: clampNum(thresh, 66, 88),
+      diagnosisTr: `${mt.tokenCount} yüksek hacimli token (${mt.timeframesTested.join(', ')}) ve formasyon/indikatör denetiminden elde edilen %${mt.pooledWinRate} başarı profili kilitlendi.`,
+      changesTr: changes.slice(0, 5),
+      indicatorFocus: mtFocus,
+    };
+  }
 
   if (goal === 'REDUCE_FALSE_SIGNALS' || customGoal.includes('yanlış') || customGoal.includes('yatay')) {
     strategyNameTr = 'Seçici Gürültü & Tuzak Filtresi';
@@ -730,6 +722,7 @@ export async function runAiCalibration(input: RunAiCalibrationInput): Promise<{
     recentTradesSample: input.recentTradesSample ?? null,
     ledgerSummary: input.ledgerSummary ?? null,
     retrospectiveAudit: input.retrospectiveAudit ?? null,
+    multiTokenSummary: input.multiTokenSummary ?? null,
     clientContext: input.clientContext ?? null,
     previousLearningCount: activeProfile.learningCount,
   };
@@ -738,7 +731,7 @@ export async function runAiCalibration(input: RunAiCalibrationInput): Promise<{
   const aiResult = await routeFreeAiCall(
     {
       intent: 'CALIBRATION',
-      cacheKey: `ai_cal_v2_${input.symbol}_${input.timeframe}_${goalKey}_${Math.round((input.backtestStats?.winRate ?? 0) * 10)}_${input.retrospectiveAudit?.formations.totalEvaluated ?? 0}_${activeProfile.learningCount}`,
+      cacheKey: `ai_cal_v3_${input.symbol}_${input.timeframe}_${goalKey}_${Math.round((input.multiTokenSummary?.pooledWinRate ?? input.backtestStats?.winRate ?? 0) * 10)}_${input.retrospectiveAudit?.formations.totalEvaluated ?? 0}_${activeProfile.learningCount}`,
       cacheTtlMs: 20_000,
       expectJson: true,
       responseSchema: AI_CALIBRATION_GEMINI_SCHEMA,

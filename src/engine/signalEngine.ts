@@ -116,6 +116,7 @@ export interface SignalEngineContext {
   scoreboard?: ScoreboardMetrics | null;
   scannerRows?: ScannerCoinRow[];
   shadowModeOverride?: boolean;
+  scanLite?: boolean;
 }
 
 export { DivergenceEngine };
@@ -632,7 +633,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
   const derivImbBucket = ctx.derivatives
     ? Math.round(ctx.derivatives.bidAskImbalance * (isHighVolatility ? 4 : 10))
     : 0;
-  const heavyCacheKey = `${symbol}|${timeframe}|${n}|${evalIdx}|${arr.time[evalIdx]}|${arr.close[evalIdx]}|${last4HT}|${last1DT}|${btcLastT}|${regime}|${Math.round(macroBiasNorm * 20)}|${Math.round(scannerBreadthNorm * 20)}|${dir4H}|${dir1D}|${ctx.params.nwBandwidth}|${ctx.params.nwMultiplier}|${ctx.params.bub3Smoothing}|${ctx.params.minBarsBetweenMarkers}|${ctx.confidenceThreshold}|${Math.round(ctx.weights.trendB * 10)}|${Math.round(ctx.weights.momentumC * 10)}|${Math.round(ctx.weights.volumeD * 10)}|${Math.round(ctx.weights.derivativesE * 10)}|${Math.round(ctx.weights.contextF * 10)}|${Math.round(ctx.weights.whaleG * 10)}|${Math.round(ctx.weights.orderFlowH * 10)}|${Math.round(ctx.weights.onChainI * 10)}|${derivImbBucket}|${isHighVolatility ? 1 : 0}`;
+  const heavyCacheKey = `${symbol}|${timeframe}|${n}|${evalIdx}|${arr.time[evalIdx]}|${arr.close[evalIdx]}|${last4HT}|${last1DT}|${btcLastT}|${regime}|${Math.round(macroBiasNorm * 20)}|${Math.round(scannerBreadthNorm * 20)}|${dir4H}|${dir1D}|${ctx.params.nwBandwidth}|${ctx.params.nwMultiplier}|${ctx.params.bub3Smoothing}|${ctx.params.minBarsBetweenMarkers}|${ctx.confidenceThreshold}|${Math.round(ctx.weights.trendB * 10)}|${Math.round(ctx.weights.momentumC * 10)}|${Math.round(ctx.weights.volumeD * 10)}|${Math.round(ctx.weights.derivativesE * 10)}|${Math.round(ctx.weights.contextF * 10)}|${Math.round(ctx.weights.whaleG * 10)}|${Math.round(ctx.weights.orderFlowH * 10)}|${Math.round(ctx.weights.onChainI * 10)}|${derivImbBucket}|${isHighVolatility ? 1 : 0}|${ctx.scanLite ? 1 : 0}`;
 
   const cachedHeavy = SIGNAL_HEAVY_CACHE.get(heavyCacheKey);
   let heavy: CachedHeavySignalBundle;
@@ -764,9 +765,13 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
       scannerBreadthNorm,
     });
 
-    const autoFibGeo = computeAutoChartGeometry(candles, timeframe, null, subPanelConfluence);
+    const autoFibGeo = ctx.scanLite
+      ? null
+      : computeAutoChartGeometry(candles, timeframe, null, subPanelConfluence);
     const temporalRankings =
-      candles.length >= 65 ? computeTimeframeRankings(candles, timeframe, utNadarayaCombo) : null;
+      !ctx.scanLite && candles.length >= 65
+        ? computeTimeframeRankings(candles, timeframe, utNadarayaCombo)
+        : null;
 
     heavy = {
       vp,
@@ -1550,15 +1555,16 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     nqMomFlowStrength
   );
 
-  // 2) Active Chart Formations & BOS/CHoCH Structure Forecast
+  // 2) Active Chart Formations & BOS/CHoCH Structure Forecast (K3: Yalnızca TAMAMLANDI formasyonlar oy kullanır)
   const activeFormations = autoFibGeo?.formations ?? [];
+  const confirmedFormations = activeFormations.filter(
+    (fm) => fm.stage === 'TAMAMLANDI' && fm.confidence > 0 && fm.predictedDirection !== 'NÖTR'
+  );
   let formationWeightedSum = 0;
   let formationWeightDen = 0;
-  for (const fm of activeFormations) {
-    if (fm.predictedDirection === 'NÖTR') continue;
+  for (const fm of confirmedFormations) {
     const fDir = fm.predictedDirection === 'YUKARI' ? 1 : -1;
-    const stageW = fm.stage === 'TAMAMLANDI' ? 1.0 : 0.62;
-    const confW = (Math.max(55, Math.min(95, fm.confidence)) / 100) * stageW;
+    const confW = Math.max(55, Math.min(95, fm.confidence)) / 100;
     formationWeightedSum += fDir * confW;
     formationWeightDen += confW;
   }
@@ -1573,7 +1579,7 @@ export function evaluateSignalEngine(ctx: SignalEngineContext): SignalAssessment
     formationWeightDen > 0 ? Math.max(-1, Math.min(1, formationWeightedSum / Math.max(1, formationWeightDen))) : 0;
   const formationVote: TrendDirection =
     formationScoreRaw >= 0.25 ? 'AL' : formationScoreRaw <= -0.25 ? 'SAT' : 'NÖTR';
-  const topFormation = activeFormations[0] ?? null;
+  const topFormation = confirmedFormations[0] ?? activeFormations[0] ?? null;
   const formationStrength =
     formationVote === 'NÖTR'
       ? 50

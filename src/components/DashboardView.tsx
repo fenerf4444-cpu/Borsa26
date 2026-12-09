@@ -45,7 +45,7 @@ function describeStrengthLevel(val: number): string {
   return 'Zayıf';
 }
 
-export const DashboardView: React.FC<DashboardViewProps> = ({
+export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   macro,
   btcAssessment,
   scannerRows,
@@ -1016,4 +1016,4 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
     </div>
   );
-};
+});
