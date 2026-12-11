@@ -160,7 +160,19 @@ export function runCpcvPboAcrossFamilies(
     splits.push({ isScores, oosScores });
   }
 
-  return computePBO(splits);
+  // CSCV: for every split take the in-sample winner and record its normalized OOS rank.
+  const oosRanks: number[] = [];
+  for (const sp of splits) {
+    if (sp.isScores.length === 0) continue;
+    let bestIdx = 0;
+    for (let k = 1; k < sp.isScores.length; k++) {
+      if (sp.isScores[k] > sp.isScores[bestIdx]) bestIdx = k;
+    }
+    const target = sp.oosScores[bestIdx];
+    const below = sp.oosScores.filter((v) => v < target).length;
+    oosRanks.push((below + 1) / (sp.oosScores.length + 1));
+  }
+  return computePBO(oosRanks);
 }
 
 /**

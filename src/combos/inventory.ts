@@ -15,6 +15,36 @@ export const COMBO_COMPONENT_INVENTORY: ComboInventoryEntry[] = [
   // K1 — NQ TREND OMURGASI
   {
     combo: 'K1',
+    family: 'Trend Bileşiği',
+    componentName: 'Çok-ufuklu MA oranı ln(close/EMA_h)/ATR% (h=10/20/50/100)',
+    file: 'src/combos/comboEngine.ts',
+    exportedSymbol: 'evaluateFiveCombosSuite',
+    causalClass: 'A_TAM_KAUSAL',
+    status: 'MEVCUT',
+    notes: 'v3: tek MA türü (EMA), her ufuk kayan yüzdelikle normalize edilip ortalanır',
+  },
+  {
+    combo: 'K1',
+    family: 'K0/Risk',
+    componentName: 'Kayan karakter (Variance Ratio + lag-1 otokorelasyon) & vol şoku',
+    file: 'src/calibration/regime/marketCharacter.ts',
+    exportedSymbol: 'rollingMarketCharacterSeries',
+    causalClass: 'A_TAM_KAUSAL',
+    status: 'MEVCUT',
+    notes: 'Ortalamaya dönüş karakterinde K1 kurulumu yok; RASTGELE’de daha yüksek kanıt eşiği',
+  },
+  {
+    combo: 'K1',
+    family: 'Çıkış/Stop',
+    componentName: 'Ampirik MAE stop (kausal)',
+    file: 'src/combos/comboEngine.ts',
+    exportedSymbol: 'CausalMaeTracker',
+    causalClass: 'A_TAM_KAUSAL',
+    status: 'MEVCUT',
+    notes: 'Yalnızca ufku tamamen kapanmış geçmiş tetiklerin MAE’si kullanılır',
+  },
+  {
+    combo: 'K1',
     family: 'Yön',
     componentName: 'Supertrend (10,3)',
     file: 'src/engine/indicators.ts',
@@ -105,6 +135,26 @@ export const COMBO_COMPONENT_INVENTORY: ComboInventoryEntry[] = [
   },
 
   // K2 — NQ DÖNÜŞ KONFLUANSI
+  {
+    combo: 'K2',
+    family: 'Mum Teyidi',
+    componentName: 'Kausal dönüş mumu (Pin/Çekiç/Kayan Yıldız, Yutan, Cımbız, Sabah/Akşam Yıldızı)',
+    file: 'src/combos/comboEngine.ts',
+    exportedSymbol: 'detectReversalCandle',
+    causalClass: 'A_TAM_KAUSAL',
+    status: 'MEVCUT',
+    notes: 'v3: her kapanmış barda aynı kural (son-bar istisnası kaldırıldı → toplu = bar-bar)',
+  },
+  {
+    combo: 'K2',
+    family: 'Klimaks/Emilim',
+    componentName: 'Seans-normalize RVOL klimaksı + uzun fitil',
+    file: 'src/combos/comboEngine.ts',
+    exportedSymbol: 'evaluateFiveCombosSuite',
+    causalClass: 'A_TAM_KAUSAL',
+    status: 'MEVCUT',
+    notes: 'Seans RVOL yüzdeliği ≥ 90 ve dönüş yönünde fitil ≥ %45',
+  },
   {
     combo: 'K2',
     family: 'Konum (Aşırılık)',

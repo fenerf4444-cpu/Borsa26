@@ -12,7 +12,7 @@ import {
   calcKaufmanER,
   candlesToArrays,
 } from '../../engine/indicators';
-import { medianVal, normalCdf } from '../stats/coreStats';
+import { medianVal, normalCdf, rollingPercentileRank } from '../stats/coreStats';
 
 /**
  * Heteroskedasticity-robust Lo & MacKinlay (1988) Variance Ratio test for lag q.
@@ -233,37 +233,114 @@ export function analyzeMarketCharacter(
 }
 
 /**
- * Strictly causal per-bar market regime classification for trade tagging & conditional lift.
+ * Strictly causal per-bar market regime (spec §2.5): TREND | RANGE | CHOP | EXPANSION.
+ * Rule based on ROLLING PERCENTILES (no absolute thresholds except an ADX floor):
+ * ADX, Choppiness, Kaufman ER, ATR% and Bollinger width are each ranked against the
+ * previous `window` bars, so the same rules adapt to every token and timeframe.
  */
-export function classifyCausalRegimeSeries(candles: Candle[]): MarketRegime[] {
+export function classifyCausalRegimeSeries(candles: Candle[], window = 300): MarketRegime[] {
   const n = candles.length;
-  const out: MarketRegime[] = new Array(n).fill('YATAY');
+  const out: MarketRegime[] = new Array(n).fill('RANGE');
   if (n < 30) return out;
 
   const arr = candlesToArrays(candles);
   const atr = calcATR(arr.high, arr.low, arr.close, 14);
   const adx = calcADX(arr.high, arr.low, arr.close, 14);
   const chop = calcChoppiness(arr.high, arr.low, arr.close, 14);
+  const er = calcKaufmanER(arr.close, 10);
   const bb = calcBollinger(arr.close, 20, 2.0);
+  const atrPct = new Float64Array(n);
+  const bbw = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    atrPct[i] = arr.close[i] > 0 ? atr[i] / arr.close[i] : 0;
+    bbw[i] = bb.mid[i] > 0 ? (bb.upper[i] - bb.lower[i]) / bb.mid[i] : 0;
+  }
 
   for (let i = 25; i < n; i++) {
-    const c = arr.close[i];
-    const atrPct = c > 0 ? atr[i] / c : 0;
-    const bbWidth = bb.mid[i] > 0 ? (bb.upper[i] - bb.lower[i]) / bb.mid[i] : 0.04;
-    const prevDrop = i >= 6 && arr.close[i - 6] > 0 ? (c - arr.close[i - 6]) / arr.close[i - 6] : 0;
+    const w = Math.min(window, Math.max(40, i + 1));
+    const adxP = rollingPercentileRank(adx.adx, i, w);
+    const chopP = rollingPercentileRank(chop, i, w);
+    const erP = rollingPercentileRank(er, i, w);
+    const atrP = rollingPercentileRank(atrPct, i, w);
+    const bbwP = rollingPercentileRank(bbw, i, w);
 
-    if (prevDrop <= -0.08 && atrPct >= 0.03) {
-      out[i] = 'KAPİTÜLASYON';
-    } else if (atrPct >= 0.035) {
-      out[i] = 'YÜKSEK_VOL';
-    } else if (bbWidth <= 0.035 && chop[i] >= 54) {
-      out[i] = 'SIKIŞMA';
-    } else if (adx.adx[i] >= 22 && chop[i] < 54) {
+    if (atrP >= 0.85 && bbwP >= 0.8 && erP >= 0.5) {
+      out[i] = 'EXPANSION';
+    } else if (adx.adx[i] >= 18 && adxP >= 0.55 && chopP <= 0.5 && erP >= 0.45) {
       out[i] = 'TREND';
+    } else if (chopP >= 0.7 && erP <= 0.35) {
+      out[i] = 'CHOP';
     } else {
-      out[i] = 'YATAY';
+      out[i] = 'RANGE';
     }
   }
 
   return out;
+}
+
+/**
+ * Rolling, strictly causal market CHARACTER per bar (K0 input):
+ * Lo–MacKinlay variance ratio VR(q) on the last `window` log returns (homoskedastic z)
+ * plus lag-1 autocorrelation. O(n) via prefix sums.
+ *  - TREND:              VR z >= +1.64 (persistent returns)
+ *  - ORTALAMAYA_DÖNÜŞ:   VR z <= -1.64 (anti-persistent returns)
+ *  - RASTGELE:           random walk cannot be rejected
+ */
+export function rollingMarketCharacterSeries(
+  candles: Candle[],
+  window = 200,
+  q = 4
+): { character: MarketCharacterCode[]; vr: Float64Array; vrZ: Float64Array; ac1: Float64Array } {
+  const n = candles.length;
+  const character: MarketCharacterCode[] = new Array(n).fill('RASTGELE');
+  const vr = new Float64Array(n).fill(1);
+  const vrZ = new Float64Array(n);
+  const ac1 = new Float64Array(n);
+  if (n < q + 10) return { character, vr, vrZ, ac1 };
+
+  const r = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    const a = candles[i - 1].close;
+    const b = candles[i].close;
+    r[i] = a > 0 && b > 0 ? Math.log(b / a) : 0;
+  }
+  // q-period overlapping sums
+  const sq = new Float64Array(n);
+  for (let i = q; i < n; i++) {
+    let s = 0;
+    for (let k = 0; k < q; k++) s += r[i - k];
+    sq[i] = s;
+  }
+  // prefix sums
+  const P = (f: (i: number) => number) => {
+    const out = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) out[i + 1] = out[i] + f(i);
+    return out;
+  };
+  const pr = P((i) => r[i]);
+  const pr2 = P((i) => r[i] * r[i]);
+  const ps = P((i) => sq[i]);
+  const ps2 = P((i) => sq[i] * sq[i]);
+  const prr = P((i) => (i >= 1 ? r[i] * r[i - 1] : 0));
+  const sum = (p: Float64Array, a: number, b: number) => p[b + 1] - p[a];
+
+  const minW = Math.max(40, q * 8);
+  for (let i = q + minW; i < n; i++) {
+    const w = Math.min(window, i - q);
+    const a = i - w + 1;
+    const m = sum(pr, a, i) / w;
+    const var1 = sum(pr2, a, i) / w - m * m;
+    if (var1 <= 1e-18) continue;
+    const ms = sum(ps, a, i) / w;
+    const varQ = sum(ps2, a, i) / w - ms * ms;
+    const v = varQ / (q * var1);
+    const se = Math.sqrt((2 * (2 * q - 1) * (q - 1)) / (3 * q * w));
+    const z = (v - 1) / Math.max(se, 1e-9);
+    const cov1 = sum(prr, a + 1, i) / Math.max(1, w - 1) - m * m;
+    vr[i] = v;
+    vrZ[i] = z;
+    ac1[i] = cov1 / var1;
+    character[i] = z >= 1.64 ? 'TREND' : z <= -1.64 ? 'ORTALAMAYA_DÖNÜŞ' : 'RASTGELE';
+  }
+  return { character, vr, vrZ, ac1 };
 }

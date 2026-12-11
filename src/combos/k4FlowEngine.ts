@@ -101,6 +101,11 @@ export function evaluateK4FlowSeries(params: {
   const subScoreA: number[] = [];
   const subScoreB: number[] = [];
 
+  // v3: confirmed flow divergences stay valid for a few bars (they are stamped on the pivot CONFIRMATION bar)
+  const divMemory = 5;
+  let lastDivIdx = -1000;
+  let lastDivSign: 1 | -1 | 0 = 0;
+  let lastDivPivotPrice = 0;
   let prevState: ComboState = 'NOTR';
   let activeSide: 'AL' | 'SAT' | undefined;
   let activeBars = 0;
@@ -150,7 +155,10 @@ export function evaluateK4FlowSeries(params: {
         const prevHp = seenHighs[seenHighs.length - 1];
         const a1 = subScoreA[prevHp.pivotIndex] ?? 0;
         const a2 = subScoreA[hp.pivotIndex] ?? 0;
-        if (hp.price > prevHp.price && a2 < a1 - 0.12) bearFlowDiv = true;
+        const b1 = subScoreB[prevHp.pivotIndex] ?? 0;
+        const b2 = subScoreB[hp.pivotIndex] ?? 0;
+        // Spec: price higher high while BOTH realized flow (A) and pressure (B) weaken => distribution
+        if (hp.price > prevHp.price && a2 < a1 - 0.12 && b2 <= b1) bearFlowDiv = true;
       }
       seenHighs.push(hp);
     }
@@ -160,10 +168,24 @@ export function evaluateK4FlowSeries(params: {
         const prevLp = seenLows[seenLows.length - 1];
         const a1 = subScoreA[prevLp.pivotIndex] ?? 0;
         const a2 = subScoreA[lp.pivotIndex] ?? 0;
-        if (lp.price < prevLp.price && a2 > a1 + 0.12) bullFlowDiv = true;
+        const b1 = subScoreB[prevLp.pivotIndex] ?? 0;
+        const b2 = subScoreB[lp.pivotIndex] ?? 0;
+        if (lp.price < prevLp.price && a2 > a1 + 0.12 && b2 >= b1) bullFlowDiv = true;
       }
       seenLows.push(lp);
     }
+
+    if (bullFlowDiv && lp) {
+      lastDivIdx = i;
+      lastDivSign = 1;
+      lastDivPivotPrice = lp.price;
+    } else if (bearFlowDiv && hp) {
+      lastDivIdx = i;
+      lastDivSign = -1;
+      lastDivPivotPrice = hp.price;
+    }
+    const divActive = lastDivSign !== 0 && i - lastDivIdx <= divMemory;
+    const closeLoc = (arr.close[i] - arr.low[i]) / Math.max(arr.high[i] - arr.low[i], 1e-9);
 
     const lowVolumeInvalid = c.volume <= 0 || rvol[i] < 0.2;
     const atrVal = Math.max(atr[i] || 0, c.close * 0.002);
@@ -181,19 +203,26 @@ export function evaluateK4FlowSeries(params: {
       const bullAlign = scoreA > 0.22 && scoreB > 0.15;
       const bearAlign = scoreA < -0.22 && scoreB < -0.15;
 
-      if (bullFlowDiv || (absorb === 'BULL_ABSORB' && scoreA > 0.08 && arr.close[i] > arr.open[i])) {
+      const inTradeAl = (prevState === 'TETIK' || prevState === 'AKTIF') && activeSide === 'AL';
+      const inTradeSat = (prevState === 'TETIK' || prevState === 'AKTIF') && activeSide === 'SAT';
+      // Trigger: recent confirmed A+B divergence + bar turning that way, or absorption with
+      // realized flow AND pressure agreeing and a strong close location.
+      const divBullFire = divActive && lastDivSign === 1 && arr.close[i] > arr.open[i] && scoreB > -0.1;
+      const divBearFire = divActive && lastDivSign === -1 && arr.close[i] < arr.open[i] && scoreB < 0.1;
+      const absBull = absorb === 'BULL_ABSORB' && scoreA > 0.08 && scoreB > 0 && arr.close[i] > arr.open[i] && closeLoc >= 0.6;
+      const absBear = absorb === 'BEAR_ABSORB' && scoreA < -0.08 && scoreB < 0 && arr.close[i] < arr.open[i] && closeLoc <= 0.4;
+      if (!inTradeAl && (divBullFire || absBull)) {
         state = 'TETIK';
         side = 'AL';
         activeSide = 'AL';
         activeBars = 1;
-      } else if (
-        bearFlowDiv ||
-        (absorb === 'BEAR_ABSORB' && scoreA < -0.08 && arr.close[i] < arr.open[i])
-      ) {
+        if (divBullFire) lastDivSign = 0;
+      } else if (!inTradeSat && (divBearFire || absBear)) {
         state = 'TETIK';
         side = 'SAT';
         activeSide = 'SAT';
         activeBars = 1;
+        if (divBearFire) lastDivSign = 0;
       } else if (
         (prevState === 'TETIK' || prevState === 'AKTIF') &&
         activeSide === 'AL' &&
@@ -228,7 +257,14 @@ export function evaluateK4FlowSeries(params: {
       }
     }
 
-    if (side === 'AL') {
+    const divTrigger = state === 'TETIK' && lastDivSign === 0 && i - lastDivIdx <= divMemory;
+    if (divTrigger && side && lastDivPivotPrice > 0 && Math.abs(lastDivPivotPrice - c.close) <= 3 * atrVal) {
+      // Divergence trigger: invalidation is beyond the divergence pivot
+      stopRef = side === 'AL' ? Math.min(lastDivPivotPrice, c.low) - 0.25 * atrVal : Math.max(lastDivPivotPrice, c.high) + 0.25 * atrVal;
+      const dist = Math.abs(c.close - stopRef);
+      tpRef = side === 'AL' ? c.close + 2 * dist : c.close - 2 * dist;
+      invalidationRef = stopRef;
+    } else if (side === 'AL') {
       stopRef = c.low - 1.0 * atrVal;
       tpRef = c.close + 2.0 * atrVal;
       invalidationRef = stopRef;

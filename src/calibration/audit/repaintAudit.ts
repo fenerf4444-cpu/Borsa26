@@ -38,12 +38,16 @@ import {
   computeNqVectorTrend,
   computeNqCompressionCorridor,
 } from '../../engine/nqOverlays';
+import { evaluateFiveCombosSuite } from '../../combos/comboEngine';
 import {
   computeNqFlowPulse,
   computeNqPressureRadar,
   computeNqImpulseCompression,
 } from '../../engine/nqSubPanels';
 import { IndicatorAuditRow, FeatureClass } from '../types';
+import { computeTempoClock } from '../../engine/nqCore';
+import { computeNqStructureAtlas } from '../../engine/nqOverlays';
+import { calcATR } from '../../engine/indicators';
 
 export interface IndicatorInventoryEntry {
   id: string;
@@ -95,17 +99,152 @@ export const SYSTEM_INDICATOR_INVENTORY: IndicatorInventoryEntry[] = [
   { id: 'whaleG', name: 'Balina / Likidasyon (L2/OI/ForceOrder)', file: 'src/services/marketData.ts', family: 'Balina', featureClass: 'C', hasRepaintRisk: false, noteTr: 'Sınıf C (Canlı Anlık Görüntü) — tarihsel backtestte mutasyona uğratılmaz' },
   { id: 'orderFlowH', name: 'Emir Defteri / Order Flow L2', file: 'src/services/marketData.ts', family: 'OrderFlow', featureClass: 'C', hasRepaintRisk: false, noteTr: 'Sınıf C (Canlı DOM) — snapshot deposunda birikmeden optimize edilemez' },
   { id: 'onChainI', name: 'On-Chain Akış (MVRV/Netflow)', file: 'src/services/marketData.ts', family: 'On-Chain', featureClass: 'C', hasRepaintRisk: false, noteTr: 'Sınıf C — serbest veriyle tarihsel test dışı, gölge katman' },
+  { id: 'comboK1', name: 'K1 Trend Omurgası (skor+durum)', file: 'src/combos/comboEngine.ts', family: 'Kombo', featureClass: 'A', hasRepaintRisk: false, noteTr: 'Kombo çıktısı toplu vs bar-bar' },
+  { id: 'comboK2', name: 'K2 Dönüş Konfluansı (skor+durum)', file: 'src/combos/comboEngine.ts', family: 'Kombo', featureClass: 'A', hasRepaintRisk: false, noteTr: 'Kombo çıktısı toplu vs bar-bar' },
+  { id: 'comboK3', name: 'K3 Sıkışma Patlaması (skor+durum)', file: 'src/combos/comboEngine.ts', family: 'Kombo', featureClass: 'A', hasRepaintRisk: false, noteTr: 'Kombo çıktısı toplu vs bar-bar' },
+  { id: 'comboK4', name: 'K4 Akış Doğrulayıcı (skor+durum)', file: 'src/combos/comboEngine.ts', family: 'Kombo', featureClass: 'A', hasRepaintRisk: false, noteTr: 'Kombo çıktısı toplu vs bar-bar' },
+  { id: 'comboK5', name: 'K5 Yapı & Seviye (skor+durum)', file: 'src/combos/comboEngine.ts', family: 'Kombo', featureClass: 'A', hasRepaintRisk: false, noteTr: 'Kombo çıktısı toplu vs bar-bar' },
 ];
+
+/** One probe = one indicator turned into a per-bar numeric series (aligned with candles). */
+type Probe = { id: string; compute: (candles: Candle[]) => ArrayLike<number> };
+
+const STATE_CODE: Record<string, number> = { NOTR: 0, HAZIR: 1, TETIK: 2, AKTIF: 3, CIKIS: 4, GECERSIZ: 5 };
+
+function seriesOf<T>(list: T[], pick: (p: T) => number): number[] {
+  return list.map((p) => {
+    const v = pick(p);
+    return Number.isFinite(v) ? v : 0;
+  });
+}
+
+function buildProbes(timeframe: Timeframe): Probe[] {
+  const A = (c: Candle[]) => candlesToArrays(c);
+  const comboProbe = (key: 'k1' | 'k2' | 'k3' | 'k4' | 'k5'): Probe => ({
+    id: `combo${key.toUpperCase()}`,
+    compute: (c) => {
+      const suite = evaluateFiveCombosSuite({ token: 'AUDIT', tf: timeframe, candles: c });
+      // Encode score + state so both a score drift and a state flip are detected
+      return suite[key].map((o) => o.score * 10 + (STATE_CODE[o.state] ?? 0) * 100 + (o.side === 'AL' ? 1000 : o.side === 'SAT' ? 2000 : 0));
+    },
+  });
+  return [
+    { id: 'supertrend', compute: (c) => { const a = A(c); return calcSupertrend(a.high, a.low, a.close, 10, 3).direction; } },
+    { id: 'ema', compute: (c) => calcEMA(A(c).close, 21) },
+    { id: 'hull', compute: (c) => calcHullSuite(A(c).close, 55).mhull },
+    { id: 'utBot', compute: (c) => { const a = A(c); return calcUTBot(a.high, a.low, a.close).stop; } },
+    { id: 'adx', compute: (c) => { const a = A(c); return calcADX(a.high, a.low, a.close, 14).adx; } },
+    { id: 'kaufmanER', compute: (c) => calcKaufmanER(A(c).close, 10) },
+    { id: 'choppiness', compute: (c) => { const a = A(c); return calcChoppiness(a.high, a.low, a.close, 14); } },
+    { id: 'nw', compute: (c) => { const a = A(c); return calcNonRepaintingNW(a.high, a.low, a.close, 8.0, 2.6, 120).mid; } },
+    { id: 'ichimoku', compute: (c) => { const a = A(c); return calcIchimoku(a.high, a.low).tenkan; } },
+    { id: 'bollinger', compute: (c) => calcBollinger(A(c).close, 20, 2.0).upper },
+    { id: 'keltner', compute: (c) => { const a = A(c); return calcKeltner(a.high, a.low, a.close, 20, 1.5).upper; } },
+    { id: 'squeeze', compute: (c) => { const a = A(c); return calcSqueezeMomentum(a.high, a.low, a.close, 20).momentum; } },
+    { id: 'vixFix', compute: (c) => { const a = A(c); return calcVixFix(a.low, a.close, 22); } },
+    { id: 'rsi', compute: (c) => calcRSI(A(c).close, 14) },
+    { id: 'stochRsi', compute: (c) => calcStochRSI(A(c).close, 14, 14, 3, 3).k },
+    { id: 'macd', compute: (c) => calcMACD(A(c).close, 12, 26, 9).hist },
+    { id: 'waveTrend', compute: (c) => { const a = A(c); return calcWaveTrend(a.high, a.low, a.close, 10, 21).wt1; } },
+    { id: 'obv', compute: (c) => { const a = A(c); return calcOBV(a.close, a.volume); } },
+    { id: 'cvd', compute: (c) => { const a = A(c); return calcCVD(a.volume, a.takerBuy).cvd; } },
+    { id: 'cmf', compute: (c) => { const a = A(c); return calcCMF(a.high, a.low, a.close, a.volume, 20); } },
+    { id: 'mfi', compute: (c) => { const a = A(c); return calcMFI(a.high, a.low, a.close, a.volume, 14); } },
+    { id: 'rvol', compute: (c) => calcRVOL(A(c).volume, 20) },
+    { id: 'tdiPro', compute: (c) => seriesOf(computeTdiPro(c, A(c)).series, (p) => p.rsiPl) },
+    { id: 'bub3', compute: (c) => seriesOf(computeBub3(c, A(c)).series, (p) => p.bub3) },
+    { id: 'qqe', compute: (c) => seriesOf(computeQQEMod(c, A(c)).series, (p) => p.hist) },
+    { id: 'stc', compute: (c) => seriesOf(computeSchaffTrendCycle(c, A(c)).series, (p) => p.stc) },
+    { id: 'compRev', compute: (c) => seriesOf(computeCompositeReversalOscillator(c, A(c)).series, (p) => p.composite) },
+    { id: 'smartFlow', compute: (c) => seriesOf(computeSmartFlowOscillator(c, A(c)).series, (p) => p.flowLine) },
+    {
+      id: 'nqKernel',
+      compute: (c) => {
+        const a = A(c);
+        const atr = calcATR(a.high, a.low, a.close, 14);
+        return seriesOf(computeNqKernelFusionPro(c, a, computeTempoClock(c, a, atr), atr).series, (p) => p.z);
+      },
+    },
+    {
+      id: 'nqUtX',
+      compute: (c) => {
+        const a = A(c);
+        const atr = calcATR(a.high, a.low, a.close, 14);
+        return seriesOf(
+          computeNqUtFusionX(c, a, computeTempoClock(c, a, atr), calcATR(a.high, a.low, a.close, 7), calcATR(a.high, a.low, a.close, 21)).series,
+          (p) => p.fastStop
+        );
+      },
+    },
+    {
+      id: 'nqVec',
+      compute: (c) => {
+        const a = A(c);
+        const atr = calcATR(a.high, a.low, a.close, 14);
+        const st = calcSupertrend(a.high, a.low, a.close, 10, 3);
+        const adx = calcADX(a.high, a.low, a.close, 14);
+        const atlas = computeNqStructureAtlas(c, a, atr);
+        return seriesOf(
+          computeNqVectorTrend(c, a, atr, calcEMA(a.close, 9), calcEMA(a.close, 21), calcEMA(a.close, 50), calcEMA(a.close, 200), calcHullSuite(a.close, 55).mhull, st.direction, adx.diPlus, adx.diMinus, adx.adx, atlas).series,
+          (p) => p.trendScore
+        );
+      },
+    },
+    {
+      id: 'nqCorridor',
+      compute: (c) => {
+        const a = A(c);
+        const atr = calcATR(a.high, a.low, a.close, 14);
+        const bb = calcBollinger(a.close, 20, 2.0);
+        const kc = calcKeltner(a.high, a.low, a.close, 20, 1.5);
+        return seriesOf(
+          computeNqCompressionCorridor(c, a, atr, bb.upper, bb.lower, bb.widthPct, kc.upper, kc.lower, calcRVOL(a.volume, 20)).series,
+          (p) => p.squeezeBars
+        );
+      },
+    },
+    {
+      id: 'nqFlowPulse',
+      compute: (c) => {
+        const a = A(c);
+        return seriesOf(computeNqFlowPulse(c, a, calcATR(a.high, a.low, a.close, 14)).series, (p) => p.imbalance);
+      },
+    },
+    { id: 'nqPressure', compute: (c) => seriesOf(computeNqPressureRadar(c, A(c), null).series, (p) => p.crowdingZ ?? 0) },
+    {
+      id: 'nqImpulse',
+      compute: (c) => {
+        const a = A(c);
+        const atr = calcATR(a.high, a.low, a.close, 14);
+        const atrFast = calcATR(a.high, a.low, a.close, 7);
+        const atrSlow = calcATR(a.high, a.low, a.close, 21);
+        const bb = calcBollinger(a.close, 20, 2.0);
+        const kc = calcKeltner(a.high, a.low, a.close, 20, 1.5);
+        const cc = computeNqCompressionCorridor(c, a, atr, bb.upper, bb.lower, bb.widthPct, kc.upper, kc.lower, calcRVOL(a.volume, 20));
+        return seriesOf(
+          computeNqImpulseCompression(c, a, atrFast, atrSlow, cc, calcADX(a.high, a.low, a.close, 14), calcEMA(a.close, 21)).series,
+          (p) => p.composite
+        );
+      },
+    },
+    comboProbe('k1'),
+    comboProbe('k2'),
+    comboProbe('k3'),
+    comboProbe('k4'),
+    comboProbe('k5'),
+  ];
+}
 
 /**
  * Automated Batch vs. Bar-by-Bar Repaint Audit (Test T4).
- * Compares full-series computed indicator output at indices t in [start..end]
- * against prefix slices candles.slice(0, t + 1).
+ * Compares the full-series output at bar t against the output computed on candles.slice(0, t + 1).
+ * Any difference means the value at t used information from bars after t (repaint / look-ahead).
  */
 export function runBatchVsIncrementalRepaintAudit(
   candles: Candle[],
   timeframe: Timeframe = '1h',
-  sampleOffsets: number[] = [-15, -10, -5, -2]
+  sampleOffsets: number[] = [-15, -10, -5, -2],
+  onlyIds?: string[]
 ): IndicatorAuditRow[] {
   const n = candles.length;
   if (n < 90) return [];
@@ -113,132 +252,43 @@ export function runBatchVsIncrementalRepaintAudit(
   const evalIndices = sampleOffsets
     .map((off) => (off < 0 ? n + off : off))
     .filter((idx) => idx >= 65 && idx < n - 1);
-
   if (evalIndices.length === 0) return [];
 
-  const fullArr = candlesToArrays(candles);
-  const fullSupertrend = calcSupertrend(fullArr.high, fullArr.low, fullArr.close, 10, 3).direction;
-  const fullEma21 = calcEMA(fullArr.close, 21);
-  const fullHull = calcHullSuite(fullArr.close, 55).hma;
-  const fullUt = calcUTBot(fullArr.high, fullArr.low, fullArr.close, 1.5, 10, 1).trail;
-  const fullAdx = calcADX(fullArr.high, fullArr.low, fullArr.close, 14).adx;
-  const fullEr = calcKaufmanER(fullArr.close, 10);
-  const fullChop = calcChoppiness(fullArr.high, fullArr.low, fullArr.close, 14);
-  const fullNw = calcNonRepaintingNW(fullArr.high, fullArr.low, fullArr.close, 8.0, 2.5, 120).mid;
-  const fullBb = calcBollinger(fullArr.close, 20, 2.0).upper;
-  const fullKc = calcKeltner(fullArr.high, fullArr.low, fullArr.close, 20, 1.5).upper;
-  const fullSqz = calcSqueezeMomentum(fullArr.high, fullArr.low, fullArr.close, 20).momentum;
-  const fullVix = calcVixFix(fullArr.close, fullArr.low);
-  const fullRsi = calcRSI(fullArr.close, 14);
-  const fullStoch = calcStochRSI(fullArr.close, 14, 14, 3, 3).k;
-  const fullMacd = calcMACD(fullArr.close, 12, 26, 9).hist;
-  const fullWt = calcWaveTrend(fullArr.high, fullArr.low, fullArr.close, 10, 21).wt1;
-  const fullObv = calcOBV(fullArr.close, fullArr.volume);
-  const fullCvd = calcCVD(fullArr.volume, fullArr.takerBuy).cvd;
-  const fullCmf = calcCMF(fullArr.high, fullArr.low, fullArr.close, fullArr.volume, 20);
-  const fullMfi = calcMFI(fullArr.high, fullArr.low, fullArr.close, fullArr.volume, 14);
-  const fullRvol = calcRVOL(fullArr.volume, 20);
-  const fullIchi = calcIchimoku(fullArr.high, fullArr.low).tenkan;
-  const fullTdi = computeTdiPro(candles, 1.0, timeframe).points;
-  const fullBub = computeBub3(candles, 3).series;
-  const fullQqe = computeQQEMod(fullArr.close);
-  const fullStc = computeSchaffTrendCycle(fullArr.close);
-  const fullComp = computeCompositeReversalOscillator(fullArr.high, fullArr.low, fullArr.close, fullArr.volume);
-  const fullSf = computeSmartFlowOscillator(fullArr.open, fullArr.high, fullArr.low, fullArr.close, fullArr.volume, fullArr.takerBuy);
-  const fullKernel = computeNqKernelFusionPro(candles);
-  const fullUtX = computeNqUtFusionX(candles);
-  const fullVec = computeNqVectorTrend(candles);
-  const fullCorr = computeNqCompressionCorridor(candles);
-  const fullFlowP = computeNqFlowPulse(candles);
-  const fullPress = computeNqPressureRadar(candles);
-  const fullImp = computeNqImpulseCompression(candles);
-
+  const probes = buildProbes(timeframe).filter((p) => !onlyIds || onlyIds.includes(p.id));
   const maxDiffById = new Map<string, number>();
-  const bump = (id: string, a: number, b: number) => {
-    const diff = Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) : 0;
-    const prev = maxDiffById.get(id) ?? 0;
-    if (diff > prev) maxDiffById.set(id, diff);
-  };
+  const errorsById = new Map<string, string>();
 
-  for (const idx of evalIndices) {
-    const sub = candles.slice(0, idx + 1);
-    const sArr = candlesToArrays(sub);
-    const t = idx;
-
-    bump('supertrend', fullSupertrend[t], calcSupertrend(sArr.high, sArr.low, sArr.close, 10, 3).direction[t]);
-    bump('ema', fullEma21[t], calcEMA(sArr.close, 21)[t]);
-    bump('hull', fullHull[t], calcHullSuite(sArr.close, 55).hma[t]);
-    bump('utBot', fullUt[t], calcUTBot(sArr.high, sArr.low, sArr.close, 1.5, 10, 1).trail[t]);
-    bump('adx', fullAdx[t], calcADX(sArr.high, sArr.low, sArr.close, 14).adx[t]);
-    bump('kaufmanER', fullEr[t], calcKaufmanER(sArr.close, 10)[t]);
-    bump('choppiness', fullChop[t], calcChoppiness(sArr.high, sArr.low, sArr.close, 14)[t]);
-    bump('nw', fullNw[t], calcNonRepaintingNW(sArr.high, sArr.low, sArr.close, 8.0, 2.5, 120).mid[t]);
-    bump('bollinger', fullBb[t], calcBollinger(sArr.close, 20, 2.0).upper[t]);
-    bump('keltner', fullKc[t], calcKeltner(sArr.high, sArr.low, sArr.close, 20, 1.5).upper[t]);
-    bump('squeeze', fullSqz[t], calcSqueezeMomentum(sArr.high, sArr.low, sArr.close, 20).momentum[t]);
-    bump('vixFix', fullVix[t], calcVixFix(sArr.close, sArr.low)[t]);
-    bump('rsi', fullRsi[t], calcRSI(sArr.close, 14)[t]);
-    bump('stochRsi', fullStoch[t], calcStochRSI(sArr.close, 14, 14, 3, 3).k[t]);
-    bump('macd', fullMacd[t], calcMACD(sArr.close, 12, 26, 9).hist[t]);
-    bump('waveTrend', fullWt[t], calcWaveTrend(sArr.high, sArr.low, sArr.close, 10, 21).wt1[t]);
-    bump('obv', fullObv[t], calcOBV(sArr.close, sArr.volume)[t]);
-    bump('cvd', fullCvd[t], calcCVD(sArr.volume, sArr.takerBuy).cvd[t]);
-    bump('cmf', fullCmf[t], calcCMF(sArr.high, sArr.low, sArr.close, sArr.volume, 20)[t]);
-    bump('mfi', fullMfi[t], calcMFI(sArr.high, sArr.low, sArr.close, sArr.volume, 14)[t]);
-    bump('rvol', fullRvol[t], calcRVOL(sArr.volume, 20)[t]);
-    bump('ichimoku', fullIchi[t], calcIchimoku(sArr.high, sArr.low).tenkan[t]);
-
-    const subTdi = computeTdiPro(sub, 1.0, timeframe).points;
-    bump('tdiPro', fullTdi[t]?.rsi ?? 0, subTdi[t]?.rsi ?? 0);
-
-    const subBub = computeBub3(sub, 3).series;
-    bump('bub3', fullBub[t]?.bub3 ?? 0, subBub[t]?.bub3 ?? 0);
-
-    const subQqe = computeQQEMod(sArr.close);
-    bump('qqe', fullQqe.primary[t], subQqe.primary[t]);
-
-    const subStc = computeSchaffTrendCycle(sArr.close);
-    bump('stc', fullStc.stc[t], subStc.stc[t]);
-
-    const subComp = computeCompositeReversalOscillator(sArr.high, sArr.low, sArr.close, sArr.volume);
-    bump('compRev', fullComp.value[t], subComp.value[t]);
-
-    const subSf = computeSmartFlowOscillator(sArr.open, sArr.high, sArr.low, sArr.close, sArr.volume, sArr.takerBuy);
-    bump('smartFlow', fullSf.score[t], subSf.score[t]);
-
-    const subKernel = computeNqKernelFusionPro(sub);
-    bump('nqKernel', fullKernel.points[t]?.fastMid ?? 0, subKernel.points[t]?.fastMid ?? 0);
-
-    const subUtX = computeNqUtFusionX(sub);
-    bump('nqUtX', fullUtX.points[t]?.fastStop ?? 0, subUtX.points[t]?.fastStop ?? 0);
-
-    const subVec = computeNqVectorTrend(sub);
-    bump('nqVec', fullVec.points[t]?.score ?? 0, subVec.points[t]?.score ?? 0);
-
-    const subCorr = computeNqCompressionCorridor(sub);
-    bump('nqCorridor', fullCorr.points[t]?.widthPct ?? 0, subCorr.points[t]?.widthPct ?? 0);
-
-    const subFp = computeNqFlowPulse(sub);
-    bump('nqFlowPulse', fullFlowP.points[t]?.flowScore ?? 0, subFp.points[t]?.flowScore ?? 0);
-
-    const subPr = computeNqPressureRadar(sub);
-    bump('nqPressure', fullPress.points[t]?.netPressure ?? 0, subPr.points[t]?.netPressure ?? 0);
-
-    const subImp = computeNqImpulseCompression(sub);
-    bump('nqImpulse', fullImp.points[t]?.composite ?? 0, subImp.points[t]?.composite ?? 0);
+  for (const probe of probes) {
+    try {
+      const full = probe.compute(candles);
+      let maxDiff = 0;
+      for (const idx of evalIndices) {
+        const sub = probe.compute(candles.slice(0, idx + 1));
+        const a = full[idx];
+        const b = sub[idx];
+        const diff = Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) : Number.isFinite(a) === Number.isFinite(b) ? 0 : 1;
+        if (diff > maxDiff) maxDiff = diff;
+      }
+      maxDiffById.set(probe.id, maxDiff);
+    } catch (err) {
+      errorsById.set(probe.id, err instanceof Error ? err.message : String(err));
+    }
   }
 
-  return SYSTEM_INDICATOR_INVENTORY.map((item) => {
+  const probeIds = new Set(probes.map((p) => p.id));
+  return SYSTEM_INDICATOR_INVENTORY.filter((item) => item.featureClass !== 'A' || probeIds.has(item.id)).map((item) => {
     const diff = maxDiffById.get(item.id) ?? 0;
-    const isCausal = item.featureClass !== 'A' || diff <= 1e-6;
+    const err = errorsById.get(item.id);
+    const isCausal = item.featureClass !== 'A' || (!err && diff <= 1e-6);
     return {
+      id: item.id,
       name: item.name,
       file: item.file,
       family: item.family,
       featureClass: item.featureClass,
       repaintStatus: item.featureClass !== 'A' ? 'CANLI_SINIRLI' : isCausal ? 'TEMİZ' : 'REPAINT_TESPİT',
       maxBatchVsBarDiff: Number(diff.toFixed(8)),
-      noteTr: item.noteTr,
+      noteTr: err ? `Hesaplama hatası: ${err}` : item.noteTr,
     };
   });
 }
