@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import { Bell, RefreshCw, X } from 'lucide-react';
 import {
@@ -95,13 +95,13 @@ import { TopNav } from './components/TopNav';
 import { ChartWorkspace } from './components/ChartWorkspace';
 import { SignalPanel } from './components/SignalPanel';
 import { NotificationModal } from './components/NotificationModal';
-import { DashboardView } from './components/DashboardView';
-import { ScannerView } from './components/ScannerView';
-import { CalibrationView } from './components/CalibrationView';
-import { MacroView } from './components/MacroView';
-import { AnalysisView } from './components/AnalysisView';
-import { AiAnalysisView } from './components/AiAnalysisView';
-import { AiCommanderView } from './components/ai/AiCommanderView';
+const DashboardView = lazyView(() => import('./components/DashboardView'), 'DashboardView');
+const ScannerView = lazyView(() => import('./components/ScannerView'), 'ScannerView');
+const CalibrationView = lazyView(() => import('./components/CalibrationView'), 'CalibrationView');
+const MacroView = lazyView(() => import('./components/MacroView'), 'MacroView');
+const AnalysisView = lazyView(() => import('./components/AnalysisView'), 'AnalysisView');
+const AiAnalysisView = lazyView(() => import('./components/AiAnalysisView'), 'AiAnalysisView');
+const AiCommanderView = lazyView(() => import('./components/ai/AiCommanderView'), 'AiCommanderView');
 import {
   AiCalibrationGoalPreset,
   AiCalibrationProfile,
@@ -110,9 +110,12 @@ import {
   fetchAuthSession,
 } from './services/aiCommander';
 import { runAutonomous20TokenMultiTfTraining } from './engine/multiTokenTrainer';
-import { QuantIntelligenceView } from './components/QuantIntelligenceView';
-import { SettingsView } from './components/SettingsView';
+const QuantIntelligenceView = lazyView(() => import('./components/QuantIntelligenceView'), 'QuantIntelligenceView');
+const SettingsView = lazyView(() => import('./components/SettingsView'), 'SettingsView');
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
+import { ConnectionBanner } from './components/ConnectionBanner';
+import { useServerHealth } from './services/serverHealth';
+import { lazyView, ViewFallback } from './components/LazyView';
 import { evaluateNotificationRulesForSnapshot } from './engine/notificationEvaluator';
 import {
   dispatchSystemBrowserNotification,
@@ -179,6 +182,7 @@ export default function App() {
       .catch(() => {});
   }, []);
   const [activeTab, setActiveTab] = useState<TabKey>('GRAFİK');
+  const serverLink = useServerHealth();
   const [macroFocusAsset, setMacroFocusAsset] = useState<MacroAssetKey>('BTCDOM');
   const [symbol, setSymbol] = useState<string>(() => loadSettings().activeSymbol || 'BTCUSDT');
   const [timeframe, setTimeframe] = useState<Timeframe>(() => loadSettings().activeTimeframe || '1h');
@@ -2749,6 +2753,8 @@ export default function App() {
       />
 
       <main className="main-scroll-area mx-auto max-w-[1600px] px-2.5 sm:px-5 pt-2.5 sm:pt-3 space-y-3 sm:space-y-4 px-safe">
+        <ConnectionBanner link={serverLink} />
+        <Suspense fallback={<ViewFallback />}>
         {alertBanner && (
           <div
             role="status"
@@ -2797,7 +2803,7 @@ export default function App() {
         )}
 
         {activeTab === 'GRAFİK' && (
-          <ModuleErrorBoundary name="Grafik & Sinyal">
+          <ModuleErrorBoundary name="Grafik & Sinyal" resetKeys={[symbol, timeframe]}>
             {chartError ? (
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-6 text-center space-y-3">
                 <div className="text-xs font-semibold text-rose-500">Hata: {chartError}</div>
@@ -2954,7 +2960,7 @@ export default function App() {
         )}
 
         {activeTab === 'ANALİZ' && (
-          <ModuleErrorBoundary name="Analiz">
+          <ModuleErrorBoundary name="Analiz" resetKeys={[symbol]}>
             <AnalysisView
               symbol={symbol}
               assessment={assessment}
@@ -2975,7 +2981,7 @@ export default function App() {
         )}
 
         {activeTab === 'AI' && (
-          <ModuleErrorBoundary name="AI Analiz">
+          <ModuleErrorBoundary name="AI Analiz" resetKeys={[symbol, timeframe]}>
             <AiAnalysisView
               symbol={symbol}
               timeframe={timeframe}
@@ -3122,6 +3128,7 @@ export default function App() {
             />
           </ModuleErrorBoundary>
         )}
+        </Suspense>
       </main>
     </div>
   );

@@ -109,6 +109,11 @@ export class SlidingWindowRateLimiter {
 
   consume(key: string): { allowed: boolean; retryAfterSec: number } {
     const now = Date.now();
+    if (this.hits.size > 5000) {
+      for (const [k, e] of this.hits.entries()) {
+        if (now > e.resetAt) this.hits.delete(k);
+      }
+    }
     let entry = this.hits.get(key);
     if (!entry || now > entry.resetAt) {
       entry = { count: 0, resetAt: now + this.windowMs };
