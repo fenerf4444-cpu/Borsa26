@@ -1,5 +1,6 @@
 import { AiNarrative, AiNarrativeSchema, DecisionClass } from '../ai/schemas';
 import { routeFreeAiCall } from '../ai/router';
+import { checkNumericGrounding, collectReferenceNumbers } from './numericGrounding';
 import { buildDecisionSnapshot, DecisionSnapshot, TfDirectionItem } from './snapshot';
 import { runOpportunityScan, ScanJobResult, ScanMode } from './scanner';
 import { getPosition, listPositions, reviewPositionWithSnapshot } from './positions';
@@ -421,11 +422,23 @@ export function buildDeterministicNarrative(
   };
 }
 
+/**
+ * Win-probability / success-rate claims in Turkish or English, in either order
+ * ("%72 olasılık", "olasılığı %72", "başarı oranı %80", "72% chance", "kazanma ihtimali yüksek değil" is fine).
+ */
+export function hasProbabilityClaim(text: string): boolean {
+  const word = '(olasılı[kğ]\\w*|ihtimal\\w*|kazanma\\w*|başarı\\w*|isabet\\w*|win\\s?rate|probability|chance)';
+  const pct = '(%\\s?\\d{1,3}([.,]\\d+)?|\\d{1,3}([.,]\\d+)?\\s?%)';
+  return new RegExp(`${pct}\\s*(lık|lik|luk|lük)?\\s*${word}`, 'i').test(text) || new RegExp(`${word}[^.%\\d]{0,24}${pct}`, 'i').test(text);
+}
+
 export function validateAndSanitizeNarrative(
   rawText: string,
   snap: DecisionSnapshot,
   fallbackNarrative: AiNarrative,
-  expectedSymbol?: string | null
+  expectedSymbol?: string | null,
+  /** Everything the model was shown (dossier JSON). Price-like numbers in its text must come from here or the snapshot. */
+  referenceText?: string
 ): { narrative: AiNarrative; rejectedReason: string | null } {
   try {
     const parsedJson = JSON.parse(rawText);
@@ -451,8 +464,21 @@ export function validateAndSanitizeNarrative(
       return { narrative: fallbackNarrative, rejectedReason: 'DIRECTION_CONFLICT' };
     }
 
-    if (snap.plan.calibrationStatus === 'UNCALIBRATED' && /%\d+\s*(olasılık|ihtimal|kazanma)/i.test(n.summaryTr)) {
-      return { narrative: fallbackNarrative, rejectedReason: 'UNCALIBRATED_PROBABILITY_CLAIM' };
+    if (snap.plan.calibrationStatus === 'UNCALIBRATED') {
+      const narrativeText = [n.summaryTr, n.conditionalTriggerTr, n.invalidationTr, n.alternativeScenarioTr].join(' ');
+      if (hasProbabilityClaim(narrativeText)) {
+        return { narrative: fallbackNarrative, rejectedReason: 'UNCALIBRATED_PROBABILITY_CLAIM' };
+      }
+    }
+
+    // No fake numbers: every price-like number the model writes must exist in the data it was given
+    const refs = collectReferenceNumbers(`${referenceText ?? ''} ${JSON.stringify(snap)}`);
+    const grounding = checkNumericGrounding(
+      [n.summaryTr, n.conditionalTriggerTr, n.invalidationTr, n.alternativeScenarioTr].join(' \n '),
+      refs
+    );
+    if (!grounding.ok) {
+      return { narrative: fallbackNarrative, rejectedReason: `UNGROUNDED_NUMBER: ${grounding.ungrounded.join(', ')}` };
     }
 
     if (expectedSymbol) {
@@ -769,7 +795,8 @@ export async function executeCommanderQuery(params: {
     aiResult.text,
     snap,
     detNarrative,
-    resolved.primarySymbol
+    resolved.primarySymbol,
+    JSON.stringify(compactDossier)
   );
 
   // Enforce concise non-redundant summary on scans & long LLM paragraphs

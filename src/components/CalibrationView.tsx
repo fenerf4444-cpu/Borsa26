@@ -417,7 +417,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     setGlobalCalibration(summary);
     pushGlobalSettingsToServer('WALK_FORWARD', bestWeights, bestParams, bestThreshold, {
       strategyNameTr: `Tek Parite Optimize (${symbol})`,
-      diagnosisTr: `${symbol} (${timeframe}) için %${result.winRate} başarı (%${result.outOfSampleWinRate} test) üreten ayarlar tüm sisteme uygulandı.`,
+      diagnosisTr: `${symbol} (${timeframe}) için eğitim dönemindeki net beklentiye göre seçilen ayarlar uygulandı. Test dönemi (seçimde kullanılmadı): ${result.outOfSampleTrades} işlem, kazanma %${result.outOfSampleWinRate}; tüm dönem net beklenti ${result.expectancyR}R (maliyet dahil). Durum: ${result.verificationStatus ?? 'DOĞRULANMADI'}.`,
       changesTr: [`Güven eşiği %${bestThreshold}, koruma çarpanı ${bestParams.atrMultiplier}x olarak tüm sistemde aktif edildi.`],
     });
 
@@ -688,19 +688,21 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           finalThreshold,
           macroBiasNorm
         );
-        const aiScore =
-          (afterBt.totalTrades >= 2 ? afterBt.outOfSampleWinRate * 0.45 + afterBt.winRate * 0.35 + afterBt.expectancyR * 32 : -999);
-        const wfScore =
-          (wfBest.result.totalTrades >= 2 ? wfBest.result.outOfSampleWinRate * 0.45 + wfBest.result.winRate * 0.35 + wfBest.result.expectancyR * 32 : -999);
+        // Compare on IN-SAMPLE net expectancy after costs (R) only: neither win rate (small targets can
+        // win often and still lose money) nor the OOS period, which must stay an untouched test.
+        const isScore = (r: BacktestResult) =>
+          (r.inSampleTrades ?? 0) >= 10 && r.inSampleExpectancyR !== undefined ? r.inSampleExpectancyR : -999;
+        const aiScore = isScore(afterBt);
+        const wfScore = isScore(wfBest.result);
 
-        if (wfScore > aiScore + 2.5 && wfBest.result.winRate >= afterBt.winRate) {
+        if (wfScore > aiScore + 0.05) {
           finalWeights = { ...wfBest.bestWeights };
           finalParams = { ...wfBest.bestParams };
           finalThreshold = wfBest.bestThreshold;
           afterBt = wfBest.result;
 
           const extraChanges = [
-            `Walk-Forward doğrulaması ile başarı %${wfBest.result.winRate} (test %${wfBest.result.outOfSampleWinRate}) seviyesine yükseltildi.`,
+            `Walk-Forward (eğitim dönemi) ayarları seçildi: net beklenti ${wfBest.result.expectancyR}R, test dönemi kazanma %${wfBest.result.outOfSampleWinRate} (${wfBest.result.outOfSampleTrades} işlem).`,
             ...res.profile.changesTr,
           ].slice(0, 5);
 

@@ -50,6 +50,19 @@ import { fuseComboSeries } from '../../combos/fusionEngine';
 import { tuneComboParams } from '../../combos/paramTuner';
 import { ComboOutput } from '../types';
 import { DEFAULT_SETTINGS } from '../../utils/storage';
+import {
+  fitProbabilityCalibration,
+  isCalibrationModelTrusted,
+  predictCalibratedProbability,
+} from '../../engine/adaptiveV3/probabilityModel';
+import { inSampleSelectionScore } from '../../engine/backtest';
+import {
+  collectDeepAnalysisPriceRefs,
+  enforceDeepAnalysisVerdict,
+  hasDirectionalAdvice,
+} from '../../../server/intelligence/commanderValidator';
+import { checkNumericGrounding, collectReferenceNumbers } from '../../../server/intelligence/numericGrounding';
+import { hasProbabilityClaim } from '../../../server/intelligence/commander';
 
 let passedCount = 0;
 let failedCount = 0;
@@ -813,6 +826,113 @@ console.log('\n=== K3 / K4 / K5 v3 + BİRLEŞİK SİNYAL TESTLERİ ===');
     'Parametre ızgarası — gürültüde toplu "doğrulandı" yok',
     rep.rows.length === 4 && adopted <= 1,
     `${rep.rows.length} parametre, OOS onaylı=${adopted}, deneme=${rep.trialsCount}`
+  );
+}
+
+console.log('\n=== SİNYAL GÜVENİLİRLİĞİ DENETİMİ TESTLERİ ===');
+
+// Platt calibration: uninformative scores must never be marked "calibrated" (holdout skill, not in-sample)
+{
+  const rng = seededRng(7101);
+  const noise = Array.from({ length: 240 }, () => ({ strengthScore: 40 + rng() * 50, won: rng() < 0.55 }));
+  const mNoise = fitProbabilityCalibration(noise, '1h');
+  const informative = Array.from({ length: 240 }, () => {
+    const s = 20 + rng() * 70;
+    return { strengthScore: s, won: rng() < 0.15 + (s - 20) / 85 };
+  });
+  const mInf = fitProbabilityCalibration(informative, '1h');
+  const legacy = { ...mInf, skillEvaluation: undefined };
+  const legacyPred = predictCalibratedProbability(legacy, 80);
+  assertTest(
+    'Kalibrasyon — bilgisiz skor holdout’ta kalibre sayılmaz, bilgili skor sayılır, eski in-sample model güvenilmez',
+    !mNoise.beatsBaseline && mNoise.skillEvaluation === 'HOLDOUT' && mInf.beatsBaseline && isCalibrationModelTrusted(mInf) && !legacyPred.calibrated,
+    `gürültü BSS(holdout)=${mNoise.brierSkillScore}, bilgili BSS(holdout)=${mInf.brierSkillScore}, eski model kalibre=${legacyPred.calibrated}`
+  );
+}
+
+// Too few samples for a holdout -> YETERSİZ, never trusted
+{
+  const m = fitProbabilityCalibration(Array.from({ length: 30 }, (_, i) => ({ strengthScore: i * 3, won: i > 15 })), '1h');
+  assertTest(
+    'Kalibrasyon — küçük örneklemde holdout yok ⇒ YETERSİZ, güvenilmez',
+    m.skillEvaluation === 'YETERSIZ' && !m.beatsBaseline,
+    `n=30, değerlendirme=${m.skillEvaluation}, beatsBaseline=${m.beatsBaseline}`
+  );
+}
+
+// Optimizer objective: in-sample net expectancy, not win rate; tiny samples not selectable
+{
+  const highWinNegExp = inSampleSelectionScore(40 * -0.05, 40); // e.g. 70 % win, -0.05R avg
+  const lowerWinPosExp = inSampleSelectionScore(40 * 0.12, 40);
+  const tiny = inSampleSelectionScore(5 * 1.0, 5);
+  assertTest(
+    'Optimizer — seçim ölçütü IS net beklenti (kazanma oranı değil), <10 IS işlem seçilemez',
+    lowerWinPosExp > highWinNegExp && tiny === Number.NEGATIVE_INFINITY,
+    `+0.12R=${lowerWinPosExp.toFixed(3)} > -0.05R=${highWinNegExp.toFixed(3)}, 5 işlem=${tiny}`
+  );
+}
+
+// AI deep analysis: downgrade-only
+{
+  const up = enforceDeepAnalysisVerdict('GÜÇLÜ AL', 'NÖTR', false);
+  const early = enforceDeepAnalysisVerdict('AL', 'ERKEN AL', false);
+  const flip = enforceDeepAnalysisVerdict('SAT', 'AL', false);
+  const stronger = enforceDeepAnalysisVerdict('GÜÇLÜ SAT', 'SAT', false);
+  const weaker = enforceDeepAnalysisVerdict('AL', 'GÜÇLÜ AL', false);
+  const down = enforceDeepAnalysisVerdict('BEKLE', 'AL', false);
+  const veto = enforceDeepAnalysisVerdict('AL', 'AL', true);
+  assertTest(
+    'AI derin analiz — yükseltme/ters çevirme/güçlendirme yok, düşürme serbest, skeptic veto BEKLE',
+    up.verdict === 'BEKLE' && early.verdict === 'BEKLE' && flip.verdict === 'AL' && stronger.verdict === 'SAT' &&
+      weaker.verdict === 'AL' && !weaker.verdictAdjusted && down.verdict === 'BEKLE' && veto.verdict === 'BEKLE',
+    `NÖTR+GÜÇLÜ AL→${up.verdict}, ERKEN AL+AL→${early.verdict}, AL+SAT→${flip.verdict}, SAT+GÜÇLÜ SAT→${stronger.verdict}, GÜÇLÜ AL+AL→${weaker.verdict}`
+  );
+}
+
+// No fake numbers: invented price levels and uncalibrated probability claims are caught
+{
+  const refs = collectReferenceNumbers(JSON.stringify({ price: 83509.03, stop: 82100.5, tp1: 84450, doge: 0.18234 }));
+  const okText = checkNumericGrounding('Fiyat $83,509 civarında; stop 82.100 altı, TP1 84450. RSI 64, %50 kâr al, 4s/1g uyumlu.', refs);
+  const fake = checkNumericGrounding('Hedef $86.000, sonra 91500.', refs);
+  const probs = ['%72 olasılıkla yükseliş', 'kazanma olasılığı %68', 'başarı oranı %80', '72% chance'].every(hasProbabilityClaim);
+  const notProb = !hasProbabilityClaim('Kalibrasyon yok, olasılık verilemez; fiyat 1 saatte %2 düştü.');
+  assertTest(
+    'AI anlatı — motor verisinde olmayan fiyat ve kalibrasyonsuz olasılık iddiası yakalanır',
+    okText.ok && !fake.ok && fake.ungrounded.length === 2 && probs && notProb,
+    `geçerli metin=${okText.ok}, uydurma=${fake.ungrounded.join(' ')}, olasılık iddiaları yakalandı=${probs}, yanlış pozitif yok=${notProb}`
+  );
+}
+
+// Fusion: an uncalibrated K5 (or K3) trigger alone cannot open an AL/SAT idea; once measured it can
+{
+  const mk = (combo: ComboOutput['combo'], state: ComboOutput['state'], side: 'AL' | 'SAT' | undefined, score: number, stop?: number, tp?: number): ComboOutput => ({
+    combo, token: 'F', tf: '1h', barCloseTs: 1, score, state, side, stopRef: stop, tpRef: tp, reasons: [], regime: 'TREND',
+    dataQuality: { stale: false, latencyMs: 0, missing: [] },
+  });
+  const series = {
+    K1: [mk('K1', 'NOTR', undefined, 0)], K2: [mk('K2', 'NOTR', undefined, 0)], K3: [mk('K3', 'NOTR', undefined, 0)],
+    K4: [mk('K4', 'NOTR', undefined, 0)], K5: [mk('K5', 'TETIK', 'AL', 0.7, 98, 104)],
+  };
+  const prior = fuseComboSeries({ series, closes: [100] })[0];
+  const measured = fuseComboSeries({ series, closes: [100], weights: { weights: { K1: 1, K2: 0, K3: 0, K4: 0, K5: 0.6 }, calibrated: true, source: 'test' } })[0];
+  assertTest(
+    'Birleşik sinyal — ölçülmemiş K5 tek başına AL/SAT açamaz, Katkı ölçümüyle açabilir',
+    prior.state !== 'AL' && measured.state === 'AL',
+    `öncül ağırlık=${prior.state}, ölçülmüş K5=${measured.state}`
+  );
+}
+
+// Deep analysis: only real price fields ground a quoted level; BEKLE text may not carry an AL/SAT call
+{
+  const refs = collectDeepAnalysisPriceRefs({ price: 83509, unifiedScore: 100, tradePlan: { entry: 83509, stopLoss: 82100, tp1: 84450 } });
+  const scoreNotPrice = checkNumericGrounding('Hedef $100', refs);
+  const planOk = checkNumericGrounding('Stop $82,100, TP1 $84,450', refs);
+  const advice = hasDirectionalAdvice('Şimdi AL, stop 82100') && hasDirectionalAdvice('GÜÇLÜ SAT bölgesi');
+  const prose = !hasDirectionalAdvice('TP1 seviyesinde kâr al; satış baskısı azalıyor, bekle.');
+  assertTest(
+    'AI derin analiz — skor sayıları fiyat sayılmaz, BEKLE metninde AL/SAT çağrısı yakalanır',
+    !scoreNotPrice.ok && planOk.ok && advice && prose,
+    `$100 (skor)=${scoreNotPrice.ok ? 'kabul' : 'red'}, plan seviyeleri=${planOk.ok}, AL/SAT çağrısı=${advice}, düz metin yanlış pozitif yok=${prose}`
   );
 }
 

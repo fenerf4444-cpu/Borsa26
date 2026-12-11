@@ -33,6 +33,46 @@ function sigmoid(z: number): number {
   return 1 / (1 + Math.exp(-z));
 }
 
+/** Regularized logistic regression (Platt scaling) on x = (strengthScore - 50) / 25. */
+function trainPlatt(samples: CalibrationSample[]): { a: number; b: number } {
+  const n = samples.length;
+  const wins = samples.reduce((acc, s) => acc + (s.won ? 1 : 0), 0);
+  const base = n > 0 ? wins / n : 0.5;
+  let a = 0.8;
+  let b = Math.log(Math.max(0.05, base) / Math.max(0.05, 1 - base));
+  const lr = 0.08;
+  const l2 = 0.02;
+  if (n === 0) return { a: 0, b: 0 };
+  for (let epoch = 0; epoch < 220; epoch++) {
+    let gradA = 0;
+    let gradB = 0;
+    for (const s of samples) {
+      const x = (Math.max(0, Math.min(100, s.strengthScore)) - 50) / 25;
+      const y = s.won ? 1 : 0;
+      const err = sigmoid(a * x + b) - y;
+      gradA += err * x;
+      gradB += err;
+    }
+    a -= lr * (gradA / n + l2 * a);
+    b -= lr * (gradB / n + l2 * b);
+  }
+  return { a, b };
+}
+
+/** Fraction of the (chronologically ordered) samples kept out of the fit to score it honestly. */
+export const CALIBRATION_HOLDOUT_FRACTION = 0.3;
+/** A holdout smaller than this cannot show skill; the model then stays "kalibrasyonsuz". */
+export const MIN_CALIBRATION_HOLDOUT = 12;
+
+/**
+ * Platt calibration with an honest, out-of-sample skill check.
+ *
+ * `samples` MUST be in chronological order (oldest first). The model is fitted on the first 70 %,
+ * and Brier / Brier-skill are measured on the last 30 % against the training base rate. Only a
+ * holdout skill of at least +0.02 marks the model `beatsBaseline`; an in-sample fit always "beats"
+ * the base rate a little, so in-sample skill is never used for that flag. The final Platt
+ * coefficients are then refitted on all samples (the holdout only decides whether they are trusted).
+ */
 export function fitProbabilityCalibration(
   samples: CalibrationSample[],
   timeframe: Timeframe,
@@ -55,58 +95,55 @@ export function fitProbabilityCalibration(
       plattA: 0,
       plattB: 0,
       bins: [],
+      skillEvaluation: 'YETERSIZ',
+      holdoutSampleCount: 0,
     };
   }
 
   const winsTotal = samples.reduce((acc, s) => acc + (s.won ? 1 : 0), 0);
   const baselineWinRate = winsTotal / n;
-  const baselineBrier =
-    samples.reduce((acc, s) => {
-      const y = s.won ? 1 : 0;
-      return acc + (y - baselineWinRate) * (y - baselineWinRate);
-    }, 0) / n;
 
-  // Regularized logistic regression (Platt scaling) on x = (strengthScore - 50) / 25
-  let a = 0.8;
-  let b = Math.log(Math.max(0.05, baselineWinRate) / Math.max(0.05, 1 - baselineWinRate));
-  const lr = 0.08;
-  const l2 = 0.02;
-
-  for (let epoch = 0; epoch < 220; epoch++) {
-    let gradA = 0;
-    let gradB = 0;
-    for (const s of samples) {
+  // ---- out-of-sample skill (chronological holdout)
+  const nHold = Math.floor(n * CALIBRATION_HOLDOUT_FRACTION);
+  const train = samples.slice(0, n - nHold);
+  const hold = samples.slice(n - nHold);
+  let holdBrier = 0.25;
+  let holdBaseBrier = 0.25;
+  let holdSkill = 0;
+  const holdoutUsable = n >= minSamples && nHold >= MIN_CALIBRATION_HOLDOUT;
+  if (holdoutUsable) {
+    const fitTrain = trainPlatt(train);
+    const trainBase = train.reduce((acc, s) => acc + (s.won ? 1 : 0), 0) / Math.max(1, train.length);
+    let bs = 0;
+    let bb = 0;
+    for (const s of hold) {
       const x = (Math.max(0, Math.min(100, s.strengthScore)) - 50) / 25;
       const y = s.won ? 1 : 0;
-      const p = sigmoid(a * x + b);
-      const err = p - y;
-      gradA += err * x;
-      gradB += err;
+      const p = sigmoid(fitTrain.a * x + fitTrain.b);
+      bs += (p - y) * (p - y);
+      bb += (trainBase - y) * (trainBase - y);
     }
-    a -= lr * (gradA / n + l2 * a);
-    b -= lr * (gradB / n + l2 * b);
+    holdBrier = bs / nHold;
+    holdBaseBrier = bb / nHold;
+    holdSkill = holdBaseBrier > 1e-9 ? 1 - holdBrier / holdBaseBrier : 0;
   }
 
-  let brierSum = 0;
+  const { a, b } = trainPlatt(samples);
+
   const binCount = NEXUS_CONFIG.calibration.reliabilityBins;
   const binBuckets: Array<{ preds: number[]; wins: number }> = Array.from({ length: binCount }, () => ({
     preds: [],
     wins: 0,
   }));
-
   for (const s of samples) {
     const x = (Math.max(0, Math.min(100, s.strengthScore)) - 50) / 25;
-    const y = s.won ? 1 : 0;
     const p = sigmoid(a * x + b);
-    brierSum += (p - y) * (p - y);
     const binIdx = Math.min(binCount - 1, Math.max(0, Math.floor(p * binCount)));
     binBuckets[binIdx].preds.push(p);
     if (s.won) binBuckets[binIdx].wins++;
   }
 
-  const brierScore = brierSum / n;
-  const brierSkillScore = baselineBrier > 1e-9 ? 1 - brierScore / baselineBrier : 0;
-  const beatsBaseline = n >= minSamples && brierSkillScore >= 0.02;
+  const beatsBaseline = holdoutUsable && holdSkill >= 0.02;
 
   const bins: CalibrationReliabilityBin[] = binBuckets.map((bk, idx) => {
     const cnt = bk.preds.length;
@@ -129,14 +166,31 @@ export function fitProbabilityCalibration(
     timeframe,
     sampleCount: n,
     baselineWinRate: Number(baselineWinRate.toFixed(4)),
-    brierScore: Number(brierScore.toFixed(5)),
-    baselineBrier: Number(baselineBrier.toFixed(5)),
-    brierSkillScore: Number(brierSkillScore.toFixed(4)),
+    // Brier numbers are the OUT-OF-SAMPLE holdout values (0.25/0.25 when the holdout is too small)
+    brierScore: Number(holdBrier.toFixed(5)),
+    baselineBrier: Number(holdBaseBrier.toFixed(5)),
+    brierSkillScore: Number(holdSkill.toFixed(4)),
     beatsBaseline,
     plattA: Number(a.toFixed(4)),
     plattB: Number(b.toFixed(4)),
     bins,
+    skillEvaluation: holdoutUsable ? 'HOLDOUT' : 'YETERSIZ',
+    holdoutSampleCount: holdoutUsable ? nHold : 0,
   };
+}
+
+/**
+ * A calibration model is trusted only when its skill was measured on an out-of-sample holdout and
+ * beat the base rate there. Models saved before holdout scoring existed were scored in-sample, so
+ * they are not trusted until refitted.
+ */
+export function isCalibrationModelTrusted(model: ProbabilityCalibrationModel | null | undefined): boolean {
+  return Boolean(
+    model &&
+      model.sampleCount >= NEXUS_CONFIG.calibration.minCalibrationSamples &&
+      model.beatsBaseline &&
+      model.skillEvaluation === 'HOLDOUT'
+  );
 }
 
 export function predictCalibratedProbability(
@@ -152,7 +206,11 @@ export function predictCalibratedProbability(
   label: string;
 } {
   const clampedStrength = Math.round(Math.max(0, Math.min(100, strengthScore)));
-  if (!model || model.sampleCount < NEXUS_CONFIG.calibration.minCalibrationSamples || (requireBeatsBaseline && !model.beatsBaseline)) {
+  if (
+    !model ||
+    model.sampleCount < NEXUS_CONFIG.calibration.minCalibrationSamples ||
+    (requireBeatsBaseline && !isCalibrationModelTrusted(model))
+  ) {
     return {
       calibrated: false,
       prob: null,
