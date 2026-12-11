@@ -1,0 +1,6 @@
+# Caddy, Let's Encrypt sertifikasını otomatik alır ve yeniler.
+# DOMAIN örneği: 130-61-12-34.sslip.io (alan adı satın almadan HTTPS)
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:3000
+}

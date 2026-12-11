@@ -356,6 +356,12 @@ export async function startServer() {
   }, 60 * 1000).unref();
 
   const app = express();
+  // Behind a reverse proxy (Caddy on the Oracle VM) req.ip would otherwise be
+  // the proxy's address for everyone, so login lockouts would hit all users.
+  const trustProxy = process.env.TRUST_PROXY?.trim();
+  if (trustProxy) {
+    app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+  }
   app.use(express.json({ limit: '2mb' }));
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1692,6 +1698,23 @@ const isMainModule =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isMainModule) {
+  // Process-level guards: a stray rejected promise (e.g. an upstream fetch
+  // timing out inside a background scan) must not take the whole app down.
+  process.on('unhandledRejection', (reason) => {
+    console.error('[guard] unhandledRejection:', reason);
+  });
+  // An uncaught exception leaves state unknown: log it and exit so the
+  // supervisor (Docker restart policy / Render) starts a clean process.
+  process.on('uncaughtException', (err) => {
+    console.error('[guard] uncaughtException, restarting:', err);
+    setTimeout(() => process.exit(1), 250).unref();
+  });
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.once(signal, () => {
+      console.log(`[guard] ${signal} received, shutting down.`);
+      process.exit(0);
+    });
+  }
   startServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);

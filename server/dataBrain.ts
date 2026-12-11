@@ -16,7 +16,9 @@ import {
   Timeframe,
 } from '../src/types/nexus';
 
-export const DATA_BRAIN_ROOT = path.resolve(process.cwd(), 'nexus-data');
+// NEXUS_DATA_DIR lets a host mount a persistent volume (e.g. Docker /data).
+// Defaults to ./nexus-data so local dev and Render keep working unchanged.
+export const DATA_BRAIN_ROOT = path.resolve(process.env.NEXUS_DATA_DIR?.trim() || path.join(process.cwd(), 'nexus-data'));
 const MANIFEST_DIR = path.join(DATA_BRAIN_ROOT, 'manifests');
 const MAX_DISK_BYTES = 45 * 1024 * 1024; // 45 MB total budget
 const MAX_ARCHIVE_DOWNLOAD_BYTES = 12 * 1024 * 1024;
