@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Candle, DerivativesData, Timeframe } from '../types/nexus';
 import { ComboId, ComboOutput, ComboState } from '../calibration/types';
 import { evaluateFiveCombosSuite } from '../combos/comboEngine';
@@ -9,6 +9,8 @@ import { suiteArgsFromParams } from '../combos/paramTuner';
 import { formatPrice, formatShortDateTime } from '../utils/format';
 
 interface ComboPanelsBarProps {
+  /** Increment to open the detailed K1–K5 panels from outside (toolbar button). */
+  openRequest?: number;
   symbol: string;
   timeframe: Timeframe;
   candles: Candle[];
@@ -70,8 +72,12 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
   candles,
   htfCandles,
   derivatives,
+  openRequest = 0,
 }) => {
   const [panelsOpen, setPanelsOpen] = useState(false);
+  useEffect(() => {
+    if (openRequest > 0) setPanelsOpen(true);
+  }, [openRequest]);
   const [enabledPanels, setEnabledPanels] = useState<Record<ComboId, boolean>>({
     K1: true,
     K2: true,
@@ -138,10 +144,14 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
 
   if (!suite) {
     return suiteError ? (
-      <section className="rounded-xl border border-rose-300/60 dark:border-rose-900 px-3 py-2 text-[11px] font-mono text-rose-600 dark:text-rose-400">
+      <section id="kombo-k1-k5" className="rounded-xl border border-rose-300/60 dark:border-rose-900 px-3 py-2 text-[11px] font-mono text-rose-600 dark:text-rose-400">
         K1–K5 kombo motoru bu veride hesaplanamadı: {suiteError}
       </section>
-    ) : null;
+    ) : (
+      <section id="kombo-k1-k5" className="rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+        K1–K5 Kombo Özeti: en az 40 kapanmış mum gerekiyor, veri yükleniyor…
+      </section>
+    );
   }
 
   const comboSeriesMap: Record<ComboId, ComboOutput[]> = {
@@ -156,6 +166,7 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
 
   return (
     <section
+      id="kombo-k1-k5"
       aria-label="K1-K5 Kombo Özeti ve Alt Paneller"
       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b101b] overflow-hidden"
     >
