@@ -142,7 +142,7 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
     }
   }, [suite, live]);
 
-  if (!suite) {
+  if (!suite || suite.k1.length === 0) {
     return suiteError ? (
       <section id="kombo-k1-k5" className="rounded-xl border border-rose-300/60 dark:border-rose-900 px-3 py-2 text-[11px] font-mono text-rose-600 dark:text-rose-400">
         K1–K5 kombo motoru bu veride hesaplanamadı: {suiteError}
