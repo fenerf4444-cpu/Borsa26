@@ -1,0 +1,40 @@
+# Oracle Cloud Always Free VM (veya herhangi bir Linux VPS) için.
+# Kullanım: deploy/oracle/setup.sh bu dosyayı kendisi çalıştırır.
+services:
+  app:
+    build:
+      context: ../..
+    image: borsa26:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      NEXUS_DATA_DIR: /data
+      TRUST_PROXY: "1"   # Caddy tek vekil sunucu (varsayılan da 1)
+    volumes:
+      # Pozisyonlar, alarmlar, kalibrasyon ve veri setleri burada kalıcıdır.
+      - ./data:/data
+    expose:
+      - "3000"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -66,7 +66,10 @@ export interface AiCalibrationProfile {
   auditHistory: CalibrationAuditEntry[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'nexus-data', 'commander');
+const DATA_DIR = path.join(
+  path.resolve(process.env.NEXUS_DATA_DIR?.trim() || path.join(process.cwd(), 'nexus-data')),
+  'commander',
+);
 const CALIBRATION_FILE = path.join(DATA_DIR, 'ai-calibration.json');
 
 function safeLoadProfile(): AiCalibrationProfile | null {

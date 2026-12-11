@@ -68,7 +68,10 @@ export interface AlertRecord {
   createdAt: string;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'nexus-data', 'commander');
+const DATA_DIR = path.join(
+  path.resolve(process.env.NEXUS_DATA_DIR?.trim() || path.join(process.cwd(), 'nexus-data')),
+  'commander',
+);
 const POSITIONS_FILE = path.join(DATA_DIR, 'positions.json');
 const ALERTS_FILE = path.join(DATA_DIR, 'alerts.json');
 

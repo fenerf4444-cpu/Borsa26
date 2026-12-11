@@ -368,7 +368,11 @@ export async function startServer() {
 
   const app = express();
   makeAsyncSafe(app);
-  app.set('trust proxy', 1);
+  // One proxy hop (Render's router or Caddy on the Oracle VM) by default so
+  // req.ip is the real client and login lockouts don't hit everyone at once.
+  // TRUST_PROXY can override it (a hop count or an Express trust-proxy value).
+  const trustProxy = process.env.TRUST_PROXY?.trim();
+  app.set('trust proxy', trustProxy ? (/^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy) : 1);
   app.use(express.json({ limit: '2mb' }));
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');

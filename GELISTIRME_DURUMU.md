@@ -16,5 +16,5 @@
 - **Doğrulama**: `npm run lint`, `npm run build`, `verify-nq4.ts`, `verify-data-brain.ts`, `verify-ai-commander.ts` ve 22 maddelik `verify-commander-v2.ts` testlerinin tamamı geçti.
 
 ## Bilinen Kısıtlar (Render Free)
-- Render Free disk geçicidir; sunucu yeniden başladığında yerel `positions.json` sıfırlanabilir.
+- Render Free disk geçicidir; sunucu yeniden başladığında yerel `positions.json` sıfırlanabilir. Uyumayan ve kalıcı diskli kurulum için bkz. `docs/BARINDIRMA.md` (Oracle Always Free + Docker).
 - Başlangıç şifresi kısa olduğu için giriş sonrası **Sağlayıcılar & Güvenlik** sekmesinden güçlü şifreye geçilmesi önerilir.
