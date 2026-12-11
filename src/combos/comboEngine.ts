@@ -108,6 +108,24 @@ export function computeFamilyTanhScore(
   return Number(Math.tanh((weightedSum / totalW) * 1.65).toFixed(4));
 }
 
+function insertSorted(list: number[], v: number): void {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid] < v) lo = mid + 1;
+    else hi = mid;
+  }
+  list.splice(lo, 0, v);
+}
+
+function quantileSorted(sorted: number[], q: number): number {
+  const pos = q * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
 function rollingMax(series: ArrayLike<number>, idx: number, len: number): number {
   let m = -Infinity;
   for (let j = Math.max(0, idx - len + 1); j <= idx; j++) if (series[j] > m) m = series[j];
@@ -296,6 +314,8 @@ export function evaluateFiveCombosSuite(params: {
   /** Time barrier (bars) for an open K1 / K2 idea. */
   k1TimeBarrier?: number;
   k2TimeBarrier?: number;
+  /** Bars a K2 setup / divergence / climax stays valid. */
+  k2MemoryBars?: number;
 }): ComboSuiteEvaluation {
   const {
     token,
@@ -310,6 +330,7 @@ export function evaluateFiveCombosSuite(params: {
     trendHorizons = [10, 20, 50, 100],
     k1TimeBarrier = 24,
     k2TimeBarrier = 16,
+    k2MemoryBars = 6,
   } = params;
 
   const closedCandles = candles.filter((c) => c.isClosed !== false);
@@ -539,13 +560,29 @@ export function evaluateFiveCombosSuite(params: {
   let k1Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } | null = null;
   let k1LastPullbackIdx = -1000;
   let k1LastPullbackDir: 1 | -1 = 1;
-  const k2MemoryBars = 6;
   let k2Armed: { side: 'AL' | 'SAT'; armedIdx: number; extreme: number } | null = null;
   let k2Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } | null = null;
   let k2LastDivIdx = -1000;
   let k2LastDivSign: 1 | -1 | 0 = 0;
   let k2LastClimaxIdx = -1000;
   let k2LastClimaxSign: 1 | -1 | 0 = 0;
+
+  // K3 v3 state (measured expansion probability, retest entries)
+  const k3Horizon = 12;
+  let k3SqzRun = 0;
+  let k3PrevSqzRun = 0;
+  const k3BucketByBar = new Int8Array(n);
+  const k3ResolvedRatios: number[] = [];
+  const k3BucketN = new Array<number>(6).fill(0);
+  const k3BucketHit = new Array<number>(6).fill(0);
+  let k3TotalN = 0;
+  let k3TotalHit = 0;
+  let k3Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } | null = null;
+  let k3PendingRetest: { side: 'AL' | 'SAT'; level: number; idx: number } | null = null;
+  // K5 v3 state (structure-event memory)
+  const k5StructMemory = 12;
+  let k5LastStruct: { dir: number; idx: number; label: string; kind: string; level: number } | null = null;
+  let k5Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number; tp: number } | null = null;
 
   const k1Out: ComboOutput[] = [];
   const k2Out: ComboOutput[] = [];
@@ -1065,54 +1102,87 @@ export function evaluateFiveCombosSuite(params: {
     });
 
     // =========================================================================
-    // K3 — NQ SIKIŞMA PATLAMASI (T8 Sahte Kırılım Korumalı)
+    // K3 — NQ VOLATİLİTE GENİŞLEME MOTORU v3 (Sıkışma → Genişleme)
+    // expansionProb is MEASURED (causal empirical frequency per squeeze bucket), never hard-coded.
     // =========================================================================
     const ccPt = compressionCorridor.series[i];
     const icPt = impulseCompression.series[i];
-    const isSqzNow = sqz.squeezeOn[i] || Boolean(ccPt?.isSqueeze);
-    const hadLongSqz =
-      (ccPt && ccPt.squeezeBars >= squeezeMinBars) ||
-      (i >= squeezeMinBars &&
-        sqz.squeezeOn.slice(Math.max(0, i - squeezeMinBars), i).every(Boolean));
+    const isSqzNow = sqz.squeezeOn[i] === 1 || Boolean(ccPt?.isSqueeze);
+    if (isSqzNow) k3SqzRun++;
+    else k3SqzRun = 0;
+    const priorSqzRun = k3PrevSqzRun;
+    k3PrevSqzRun = k3SqzRun;
+    const hadLongSqz = Math.max(priorSqzRun, ccPt?.squeezeBars ?? 0) >= squeezeMinBars;
     const sqzTightness = clampUnit(
       ((1 - 2 * bbWidthPctRank) + (1 - 2 * atrPctRank) + (1 - 2 * parkPctRank)) / 3
     );
+
+    // --- expansionProb: resolve the bar whose H-bar window just closed, then read this bar's bucket
+    const bucketOf = (tight: number, sq: boolean) => (sq ? 3 : 0) + (tight >= 0.35 ? 2 : tight > -0.2 ? 1 : 0);
+    k3BucketByBar[i] = bucketOf(sqzTightness, isSqzNow);
+    const resolveIdx = i - k3Horizon;
+    if (resolveIdx >= 30) {
+      let hh = -Infinity;
+      let ll = Infinity;
+      for (let j = resolveIdx + 1; j <= i; j++) {
+        if (arr.high[j] > hh) hh = arr.high[j];
+        if (arr.low[j] < ll) ll = arr.low[j];
+      }
+      const aR = Math.max(atr14[resolveIdx] || 0, arr.close[resolveIdx] * 0.002);
+      const ratio = (hh - ll) / aR;
+      // θ = causal p75 of previously resolved range ratios (token/TF specific)
+      const theta = k3ResolvedRatios.length >= 30 ? quantileSorted(k3ResolvedRatios, 0.75) : null;
+      insertSorted(k3ResolvedRatios, ratio);
+      if (theta !== null) {
+        const b = k3BucketByBar[resolveIdx];
+        const hit = ratio >= theta ? 1 : 0;
+        k3BucketN[b]++;
+        k3BucketHit[b] += hit;
+        k3TotalN++;
+        k3TotalHit += hit;
+      }
+    }
+    const curBucket = k3BucketByBar[i];
+    const k3BaseRate = k3TotalN >= 60 ? k3TotalHit / k3TotalN : null;
+    const expansionProb =
+      k3BaseRate !== null
+        ? Number(((k3BucketHit[curBucket] + 20 * k3BaseRate) / (k3BucketN[curBucket] + 20)).toFixed(4))
+        : undefined;
+    const expansionLift = expansionProb !== undefined && k3BaseRate !== null ? expansionProb - k3BaseRate : 0;
 
     const sqzMomDir = sqz.momentum[i] > 0 && sqzMomSlope[i] >= 0 ? 1 : sqz.momentum[i] < 0 && sqzMomSlope[i] <= 0 ? -1 : 0;
     const macdSlopeDir = macdHistSlope[i] > 0 ? 1 : macdHistSlope[i] < 0 ? -1 : 0;
     const ichiPt = ichimokuFusion.series[i];
     const ichiDir = ichiPt?.cloudPos === 'BULUT ÜSTÜ' ? 1 : ichiPt?.cloudPos === 'BULUT ALTI' ? -1 : 0;
 
-    // Prior bar Donchian breakout bounds (causal)
+    // Prior-bar Donchian bounds (causal)
     const priorDonchHi = i > 0 ? donchian.upper[i - 1] : donchian.upper[i];
     const priorDonchLo = i > 0 ? donchian.lower[i - 1] : donchian.lower[i];
     const breakUp = c.close > priorDonchHi || c.close > kc.upper[i];
     const breakDown = c.close < priorDonchLo || c.close < kc.lower[i];
     const breakSign = breakUp ? 1 : breakDown ? -1 : 0;
 
-    // Same-bar failed breakout or chasing FOMO bar > 2.2 * ATR
     const intrabarPopUpFailed = c.high > priorDonchHi && c.close <= priorDonchHi - 0.05 * atrVal;
     const intrabarPopDownFailed = c.low < priorDonchLo && c.close >= priorDonchLo + 0.05 * atrVal;
-    const chasingTooFar =
-      (breakUp && (c.close - priorDonchHi > 2.2 * atrVal || c.high - c.low > 2.6 * atrVal)) ||
-      (breakDown && (priorDonchLo - c.close > 2.2 * atrVal || c.high - c.low > 2.6 * atrVal));
     const sameBarFailure =
       intrabarPopUpFailed ||
       intrabarPopDownFailed ||
       ccPt?.state === 'FAILED_BREAKOUT_UP' ||
-      ccPt?.state === 'FAILED_BREAKOUT_DOWN' ||
-      chasingTooFar;
+      ccPt?.state === 'FAILED_BREAKOUT_DOWN';
+    // FOMO bar: too wide + extreme volume => no chase, wait for a retest of the broken level
+    const fomoBar =
+      breakSign !== 0 &&
+      (c.high - c.low > 2.0 * atrVal || Math.abs(c.close - (breakUp ? priorDonchHi : priorDonchLo)) > 2.2 * atrVal) &&
+      sessionRvolPct >= 0.9;
 
     const rvolGate = sessionRvolPct >= 0.75 ? 1 : sessionRvolPct >= 0.55 ? 0.5 : 0;
     const cvdDir = cvd5[i] > 0 ? 1 : cvd5[i] < 0 ? -1 : 0;
-
-    // Directional score: during squeeze release or breakout uses directional confirmation;
-    // while inside squeeze, direction score blends sqzMomDir & ichimoku biased gently
     const dirLead = meanArr([sqzMomDir, macdSlopeDir, ichiDir]) || (breakSign !== 0 ? breakSign : 0);
+    // Direction is NOT K3's evidence (spec v3): K3 score = direction lead × measured expansion edge
     const k3Score = computeFamilyTanhScore(
       {
         sikisma: [dirLead * Math.max(0, sqzTightness)],
-        yon: [sqzMomDir, macdSlopeDir, ichiDir],
+        yon: [sqzMomDir, macdSlopeDir, ichiDir, htfDir],
         kirilim: [breakSign],
         teyit: [rvolGate * (breakSign !== 0 ? breakSign : dirLead), cvdDir],
       },
@@ -1121,43 +1191,82 @@ export function evaluateFiveCombosSuite(params: {
 
     let nextK3State: ComboState = 'NOTR';
     let nextK3Side: 'AL' | 'SAT' | undefined = breakSign > 0 ? 'AL' : breakSign < 0 ? 'SAT' : undefined;
-    if (sameBarFailure) {
+    let k3Reason = '';
+    const k3EdgeOk = expansionProb === undefined || expansionLift >= 0; // measured: this bucket expands at least as often as base
+
+    if (k3Trade) {
+      const t: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } = k3Trade;
+      const stopHit = t.side === 'AL' ? c.close < t.stop : c.close > t.stop;
+      const timeUp = i - t.entryIdx >= k3Horizon;
+      if (stopHit || timeUp) {
+        nextK3State = 'CIKIS';
+        nextK3Side = t.side;
+        k3Reason = stopHit ? 'Koridor karşı ucu kırıldı' : 'Zaman bariyeri';
+        k3Trade = null;
+      } else {
+        nextK3State = 'AKTIF';
+        nextK3Side = t.side;
+        // trail to Donchian mid once in profit
+        t.stop = t.side === 'AL' ? Math.max(t.stop, Math.min(donchian.mid[i], c.close - atrVal)) : Math.min(t.stop, Math.max(donchian.mid[i], c.close + atrVal));
+      }
+    } else if (sameBarFailure) {
       nextK3State = 'GECERSIZ';
       nextK3Side = undefined;
-    } else if (i >= 35) {
-      const releaseUp =
-        hadLongSqz &&
-        breakUp &&
-        sessionRvolPct >= 0.65 &&
-        cvdDir >= 0 &&
-        sqzMomDir >= 0;
-      const releaseDown =
-        hadLongSqz &&
-        breakDown &&
-        sessionRvolPct >= 0.65 &&
-        cvdDir <= 0 &&
-        sqzMomDir <= 0;
-      const htfVolOk = !(breakUp && htfDir === -1 && sessionRvolPct < 0.75) && !(breakDown && htfDir === 1 && sessionRvolPct < 0.75);
+      k3PendingRetest = null;
+      k3Reason = 'Aynı barda geri alınan kırılım';
+    } else if (i >= 60) {
+      const htfAgainstUp = htfBias === -1 && htfStrong;
+      const htfAgainstDown = htfBias === 1 && htfStrong;
+      const releaseUp = hadLongSqz && breakUp && sessionRvolPct >= 0.65 && cvdDir >= 0 && sqzMomDir >= 0;
+      const releaseDown = hadLongSqz && breakDown && sessionRvolPct >= 0.65 && cvdDir <= 0 && sqzMomDir <= 0;
 
-      if (!htfVolOk && (releaseUp || releaseDown)) {
+      // Retest entry after a FOMO breakout bar
+      let retestFire: 'AL' | 'SAT' | null = null;
+      if (k3PendingRetest && i - k3PendingRetest.idx <= 6) {
+        const pr = k3PendingRetest;
+        if (pr.side === 'AL' && c.low <= pr.level + 0.25 * atrVal && c.close > pr.level && c.close > c.open) retestFire = 'AL';
+        if (pr.side === 'SAT' && c.high >= pr.level - 0.25 * atrVal && c.close < pr.level && c.close < c.open) retestFire = 'SAT';
+        if ((pr.side === 'AL' && c.close < pr.level - 0.5 * atrVal) || (pr.side === 'SAT' && c.close > pr.level + 0.5 * atrVal)) k3PendingRetest = null;
+      } else {
+        k3PendingRetest = null;
+      }
+
+      if ((releaseUp && htfAgainstUp && sessionRvolPct < 0.75) || (releaseDown && htfAgainstDown && sessionRvolPct < 0.75)) {
         nextK3State = 'GECERSIZ';
         nextK3Side = undefined;
-      } else if (releaseUp) {
+        k3Reason = 'Üst TF ters + zayıf hacim';
+      } else if ((releaseUp || releaseDown) && fomoBar) {
+        k3PendingRetest = { side: releaseUp ? 'AL' : 'SAT', level: releaseUp ? priorDonchHi : priorDonchLo, idx: i };
+        nextK3State = 'HAZIR';
+        nextK3Side = releaseUp ? 'AL' : 'SAT';
+        k3Reason = 'FOMO kırılım barı: kovalamak yok, retest bekleniyor';
+      } else if (((releaseUp || releaseDown) && k3EdgeOk) || retestFire) {
         nextK3State = 'TETIK';
-        nextK3Side = 'AL';
-      } else if (releaseDown) {
-        nextK3State = 'TETIK';
-        nextK3Side = 'SAT';
-      } else if ((k3State === 'TETIK' || k3State === 'AKTIF') && ((k3Side === 'AL' && c.close > donchian.mid[i]) || (k3Side === 'SAT' && c.close < donchian.mid[i]))) {
-        nextK3State = 'AKTIF';
-        nextK3Side = k3Side;
-      } else if (isSqzNow && ((ccPt?.squeezeBars ?? 0) >= squeezeMinBars || sqzTightness > 0.35)) {
+        nextK3Side = retestFire ?? (releaseUp ? 'AL' : 'SAT');
+        k3Reason = retestFire ? 'Kırılım seviyesine retest + teyit' : 'Sıkışma çözülmesi + hacimli kapanış';
+        k3PendingRetest = null;
+      } else if (isSqzNow && (k3SqzRun >= squeezeMinBars || sqzTightness > 0.35)) {
         nextK3State = 'HAZIR';
         nextK3Side = sqzMomDir > 0 ? 'AL' : sqzMomDir < 0 ? 'SAT' : undefined;
-      } else if (k3State === 'AKTIF') {
-        nextK3State = 'CIKIS';
+        k3Reason = `Sıkışma ${k3SqzRun} bar`;
       }
     }
+
+    let k3StopRef: number | undefined;
+    let k3TpRef: number | undefined;
+    if (nextK3State === 'TETIK' && nextK3Side) {
+      const corridorLo = rollingMin(arr.low, i - 1, Math.max(squeezeMinBars, 6));
+      const corridorHi = rollingMax(arr.high, i - 1, Math.max(squeezeMinBars, 6));
+      const width = Math.max(corridorHi - corridorLo, atrVal);
+      const rawStop = nextK3Side === 'AL' ? Math.max(corridorLo, c.close - 2.5 * atrVal) : Math.min(corridorHi, c.close + 2.5 * atrVal);
+      k3StopRef = nextK3Side === 'AL' ? Math.min(rawStop, c.close - 0.8 * atrVal) : Math.max(rawStop, c.close + 0.8 * atrVal);
+      const dist = Math.abs(c.close - k3StopRef);
+      k3TpRef = nextK3Side === 'AL' ? c.close + Math.max(2 * dist, 1.5 * width) : c.close - Math.max(2 * dist, 1.5 * width);
+      k3Trade = { side: nextK3Side, entryIdx: i, stop: k3StopRef };
+    } else if (k3Trade && nextK3State === 'AKTIF') {
+      k3StopRef = k3Trade.stop;
+    }
+
     k3State = nextK3State;
     k3Side = nextK3Side;
     k3Out.push({
@@ -1166,86 +1275,98 @@ export function evaluateFiveCombosSuite(params: {
       tf,
       barCloseTs: c.time,
       score: k3Score,
+      expansionProb,
       state: k3State,
       side: k3Side,
-      stopRef:
-        k3Side === 'AL' ? donchian.mid[i] : k3Side === 'SAT' ? donchian.mid[i] : undefined,
-      tpRef:
-        k3Side === 'AL'
-          ? c.close + 2.5 * atrVal
-          : k3Side === 'SAT'
-          ? c.close - 2.5 * atrVal
-          : undefined,
-      invalidationRef: donchian.mid[i],
+      stopRef: k3StopRef,
+      tpRef: k3TpRef,
+      invalidationRef: k3StopRef ?? donchian.mid[i],
       reasons: [
-        { component: isSqzNow ? `Sıkışma (${ccPt?.squeezeBars ?? 0} bar)` : 'Normal Bant', family: 'Sıkışma', value: Number(sqzTightness.toFixed(2)), contributes: Number(sqzTightness.toFixed(2)) },
+        { component: isSqzNow ? `Sıkışma (${k3SqzRun} bar)` : 'Normal Bant', family: 'Sıkışma', value: Number(sqzTightness.toFixed(2)), contributes: Number(sqzTightness.toFixed(2)) },
+        {
+          component:
+            expansionProb !== undefined && k3BaseRate !== null
+              ? `Genişleme olasılığı %${(expansionProb * 100).toFixed(0)} (taban %${(k3BaseRate * 100).toFixed(0)}, n=${k3BucketN[curBucket]})`
+              : 'Genişleme olasılığı: yetersiz veri',
+          family: 'Ölçülen Genişleme',
+          value: expansionProb ?? 0,
+          contributes: Number(expansionLift.toFixed(3)),
+        },
         { component: `Seans RVOL %${Math.round(sessionRvolPct * 100)}`, family: 'Teyit', value: Number(rvol[i].toFixed(2)), contributes: Number(rvolGate.toFixed(2)) },
-        { component: sameBarFailure ? 'Sahte Kırılım / FOMO Koruması' : icPt?.phase ?? 'Yön', family: 'Kırılım', value: breakSign, contributes: breakSign },
+        { component: sameBarFailure ? 'Sahte Kırılım / FOMO Koruması' : k3Reason || (icPt?.phase ?? 'Yön'), family: 'Kırılım', value: breakSign, contributes: breakSign },
       ],
       regime,
+      character,
+      riskGate,
       dataQuality: { stale: false, latencyMs: 0, missing: [] },
     });
 
     // =========================================================================
-    // K5 — NQ YAPI & KURUMSAL SEVİYE (Konum Motoru, Bağımsız Kaynak Konfluansı)
+    // K5 — NQ YAPI & SEVİYE v3 (Konum Motoru, Bağımsız Kaynak Konfluansı, yapı hafızası)
     // =========================================================================
     const stPt = structureAtlas.series[i];
     const stEv = structEventByBar.get(i);
-    const levels: StructureLevelCandidate[] = [];
+    if (stEv) {
+      const dir =
+        stEv.type === 'BOS_UP' || stEv.type === 'CHOCH_UP' || stEv.type === 'SWEEP_LOW'
+          ? 1
+          : -1;
+      k5LastStruct = { dir, idx: i, label: stEv.label, kind: stEv.type, level: stEv.levelPrice };
+    }
+    const structAge = k5LastStruct ? i - k5LastStruct.idx : 9999;
+    const structActive = k5LastStruct !== null && structAge <= k5StructMemory;
+    const structDir: 1 | -1 | 0 = structActive && k5LastStruct ? (k5LastStruct.dir as 1 | -1) : 0;
 
-    // 1. Fib levels from SAME confirmed swing share sourceGroup = 'FIB' (counted ONCE per zone!)
+    const levels: StructureLevelCandidate[] = [];
     if (lastSwingHigh !== null && lastSwingLow !== null && lastSwingHigh > lastSwingLow) {
       const span = lastSwingHigh - lastSwingLow;
-      levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.5, label: 'Fib 0.50' });
-      levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.618, label: 'Fib 0.618' });
-      levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.786, label: 'Fib 0.786' });
+      // Retracement pocket measured from the swing in the structure direction (both share one source group)
+      if (structDir >= 0) {
+        levels.push({ sourceGroup: 'FIB', level: lastSwingHigh - span * 0.5, label: 'Fib 0.50' });
+        levels.push({ sourceGroup: 'FIB', level: lastSwingHigh - span * 0.618, label: 'Fib 0.618' });
+        levels.push({ sourceGroup: 'FIB', level: lastSwingHigh - span * 0.786, label: 'Fib 0.786' });
+      }
+      if (structDir <= 0) {
+        levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.5, label: 'Fib 0.50' });
+        levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.618, label: 'Fib 0.618' });
+        levels.push({ sourceGroup: 'FIB', level: lastSwingLow + span * 0.786, label: 'Fib 0.786' });
+      }
     }
-    // 2. Causal Volume Profile POC/VAH/VAL -> sourceGroup = 'VOLUME_PROFILE'
     if (stPt?.poc) levels.push({ sourceGroup: 'VOLUME_PROFILE', level: stPt.poc, label: 'VP POC' });
     if (stPt?.vah) levels.push({ sourceGroup: 'VOLUME_PROFILE', level: stPt.vah, label: 'VP VAH' });
     if (stPt?.val) levels.push({ sourceGroup: 'VOLUME_PROFILE', level: stPt.val, label: 'VP VAL' });
-    // 3. Causal Swing AVWAP -> sourceGroup = 'AVWAP'
     if (stPt?.avwap) levels.push({ sourceGroup: 'AVWAP', level: stPt.avwap, label: 'Swing AVWAP' });
-    // 4. Confirmed S/R -> sourceGroup = 'SR'
     if (stPt?.activeSupport) levels.push({ sourceGroup: 'SR', level: stPt.activeSupport, label: 'Destek' });
     if (stPt?.activeResistance) levels.push({ sourceGroup: 'SR', level: stPt.activeResistance, label: 'Direnç' });
-    // 5. Confirmed OB / FVG -> sourceGroup = 'OB_FVG'
     for (const z of activeObs) {
+      // Only zones that agree with the structure direction (bull OB/FVG for longs, bear for shorts)
+      const zDir = z.kind === 'BULL_OB' || z.kind === 'BULL_FVG' ? 1 : -1;
+      if (structDir !== 0 && zDir !== structDir) continue;
       levels.push({ sourceGroup: 'OB_FVG', level: (z.top + z.bottom) * 0.5, label: z.kind });
     }
+    if (k5LastStruct && structActive && (k5LastStruct.kind.startsWith('BOS') || k5LastStruct.kind.startsWith('CHOCH'))) {
+      // Role reversal: the broken level becomes the retest level
+      levels.push({ sourceGroup: 'BROKEN_LEVEL', level: k5LastStruct.level, label: 'Kırılan seviye (rol değişimi)' });
+    }
 
-    const confluence = countIndependentConfluenceSources(levels, c.close, fibAtrMult * atrVal);
-    const bullStructBias =
-      stEv?.type === 'BOS_UP' || stEv?.type === 'CHOCH_UP' || stEv?.type === 'SWEEP_LOW'
-        ? 1
-        : stEv?.type === 'BOS_DOWN' || stEv?.type === 'CHOCH_DOWN' || stEv?.type === 'SWEEP_HIGH'
-        ? -1
-        : stPt?.activeSupport && Math.abs(c.close - stPt.activeSupport) <= fibAtrMult * atrVal
-        ? 0.6
-        : stPt?.activeResistance && Math.abs(c.close - stPt.activeResistance) <= fibAtrMult * atrVal
-        ? -0.6
-        : 0;
-
+    const tolAbs = fibAtrMult * atrVal;
+    // Test the zone the bar actually visited (wick into the level counts), measured at the bar's extreme
+    const probePrice = structDir > 0 ? c.low : structDir < 0 ? c.high : c.close;
+    const confluence = countIndependentConfluenceSources(levels, probePrice, tolAbs);
     const confStrength = clampUnit(confluence.count / 3);
-    const dirHint =
-      bullStructBias !== 0
-        ? Math.sign(bullStructBias)
-        : stPt?.avwap && c.close >= stPt.avwap
-        ? 1
-        : -1;
-    const fibNear = confluence.matchedSources.includes('FIB') ? dirHint * 0.85 : 0;
+
+    const fibNear = confluence.matchedSources.includes('FIB') ? structDir * 0.85 : 0;
     const vpNear =
-      confluence.matchedSources.includes('VOLUME_PROFILE') || confluence.matchedSources.includes('AVWAP')
-        ? dirHint * 0.85
-        : 0;
+      confluence.matchedSources.includes('VOLUME_PROFILE') || confluence.matchedSources.includes('AVWAP') ? structDir * 0.85 : 0;
     const srNear =
-      confluence.matchedSources.includes('SR') || confluence.matchedSources.includes('OB_FVG')
-        ? dirHint * 0.85
+      confluence.matchedSources.includes('SR') || confluence.matchedSources.includes('OB_FVG') || confluence.matchedSources.includes('BROKEN_LEVEL')
+        ? structDir * 0.85
         : 0;
+    const structFresh = structActive ? structDir * (1 - structAge / (k5StructMemory + 1)) : 0;
 
     const k5Score = computeFamilyTanhScore(
       {
-        yapi: [bullStructBias, dirHint * confStrength],
+        yapi: [structFresh, structDir * confStrength],
         fibonacci: [fibNear],
         hacimSeviye: [vpNear],
         destekDirenc: [srNear],
@@ -1254,34 +1375,66 @@ export function evaluateFiveCombosSuite(params: {
     );
 
     let nextK5State: ComboState = 'NOTR';
-    let nextK5Side: 'AL' | 'SAT' | undefined = dirHint > 0 ? 'AL' : 'SAT';
-    const brokenSupport =
-      k5Side === 'AL' && stPt?.activeSupport && c.close < stPt.activeSupport - 0.5 * atrVal;
-    const brokenRes =
-      k5Side === 'SAT' && stPt?.activeResistance && c.close > stPt.activeResistance + 0.5 * atrVal;
+    let nextK5Side: 'AL' | 'SAT' | undefined = structDir > 0 ? 'AL' : structDir < 0 ? 'SAT' : undefined;
+    let k5Reason = '';
 
-    if (brokenSupport || brokenRes) {
-      nextK5State = 'GECERSIZ';
-      nextK5Side = undefined;
-    } else if (i >= 35) {
-      const bullCandleConfirm = c.close > c.open && (c.close - c.low) / Math.max(c.high - c.low, 1e-9) >= 0.55;
-      const bearCandleConfirm = c.close < c.open && (c.high - c.close) / Math.max(c.high - c.low, 1e-9) >= 0.55;
-
-      if (confluence.count >= 2 && bullCandleConfirm && dirHint > 0) {
-        nextK5State = 'TETIK';
-        nextK5Side = 'AL';
-      } else if (confluence.count >= 2 && bearCandleConfirm && dirHint < 0) {
-        nextK5State = 'TETIK';
-        nextK5Side = 'SAT';
-      } else if (confluence.count >= 2) {
-        nextK5State = 'HAZIR';
-      } else if (k5State === 'TETIK') {
-        nextK5State = 'AKTIF';
-        nextK5Side = k5Side;
-      } else if (k5State === 'AKTIF') {
+    if (k5Trade) {
+      const t: { side: 'AL' | 'SAT'; entryIdx: number; stop: number; tp: number } = k5Trade;
+      const stopHit = t.side === 'AL' ? c.close < t.stop : c.close > t.stop;
+      const tpHit = t.side === 'AL' ? c.high >= t.tp : c.low <= t.tp;
+      const timeUp = i - t.entryIdx >= k3Horizon * 2;
+      if (stopHit || tpHit || timeUp) {
         nextK5State = 'CIKIS';
+        nextK5Side = t.side;
+        k5Reason = stopHit ? 'Bölge kapanışla kırıldı' : tpHit ? 'Hedef likiditeye ulaşıldı' : 'Zaman bariyeri';
+        k5Trade = null;
+      } else {
+        nextK5State = 'AKTIF';
+        nextK5Side = t.side;
+      }
+    } else if (i >= 60 && structDir !== 0) {
+      const zoneBroken =
+        structDir > 0
+          ? k5LastStruct !== null && c.close < Math.min(k5LastStruct.level, lastSwingLow ?? k5LastStruct.level) - 0.25 * atrVal && k5LastStruct.kind !== 'SWEEP_LOW'
+          : k5LastStruct !== null && c.close > Math.max(k5LastStruct.level, lastSwingHigh ?? k5LastStruct.level) + 0.25 * atrVal && k5LastStruct.kind !== 'SWEEP_HIGH';
+      if (zoneBroken) {
+        nextK5State = 'GECERSIZ';
+        nextK5Side = undefined;
+        k5Reason = 'Yapı seviyesi kapanışla kırıldı';
+        k5LastStruct = null;
+      } else if (confluence.count >= 2) {
+        const candle = detectReversalCandle(closedCandles, i, atrVal);
+        const closeLoc = (c.close - c.low) / Math.max(c.high - c.low, 1e-9);
+        const confirm =
+          candle.sign === structDir ||
+          (structDir > 0 ? c.close > c.open && closeLoc >= 0.6 : c.close < c.open && closeLoc <= 0.4);
+        if (confirm && structAge >= 1) {
+          nextK5State = 'TETIK';
+          k5Reason = `${k5LastStruct?.label ?? 'Yapı'} sonrası ${confluence.count} bağımsız kaynakta onay mumu`;
+        } else {
+          nextK5State = 'HAZIR';
+          k5Reason = `${confluence.count} bağımsız kaynak bölgesinde, onay mumu bekleniyor`;
+        }
       }
     }
+
+    let k5StopRef: number | undefined;
+    let k5TpRef: number | undefined;
+    if (nextK5State === 'TETIK' && nextK5Side) {
+      const zoneLevels = levels.filter((l) => Math.abs(l.level - probePrice) <= tolAbs).map((l) => l.level);
+      const zoneEdge = nextK5Side === 'AL' ? Math.min(c.low, ...zoneLevels) : Math.max(c.high, ...zoneLevels);
+      k5StopRef = nextK5Side === 'AL' ? Math.min(zoneEdge - 0.25 * atrVal, c.close - 0.6 * atrVal) : Math.max(zoneEdge + 0.25 * atrVal, c.close + 0.6 * atrVal);
+      const dist = Math.abs(c.close - k5StopRef);
+      // Next liquidity pool: the opposite confirmed swing, else 2R
+      const liq = nextK5Side === 'AL' ? lastSwingHigh : lastSwingLow;
+      const liqOk = liq !== null && (nextK5Side === 'AL' ? liq - c.close >= 1.5 * dist : c.close - liq >= 1.5 * dist);
+      k5TpRef = liqOk && liq !== null ? liq : nextK5Side === 'AL' ? c.close + 2 * dist : c.close - 2 * dist;
+      k5Trade = { side: nextK5Side, entryIdx: i, stop: k5StopRef, tp: k5TpRef };
+    } else if (k5Trade && nextK5State === 'AKTIF') {
+      k5StopRef = k5Trade.stop;
+      k5TpRef = k5Trade.tp;
+    }
+
     k5State = nextK5State;
     k5Side = nextK5Side;
     k5Out.push({
@@ -1292,25 +1445,18 @@ export function evaluateFiveCombosSuite(params: {
       score: k5Score,
       state: k5State,
       side: k5Side,
-      stopRef:
-        k5Side === 'AL'
-          ? (stPt?.activeSupport ?? c.close - 1.2 * atrVal) - 0.4 * atrVal
-          : k5Side === 'SAT'
-          ? (stPt?.activeResistance ?? c.close + 1.2 * atrVal) + 0.4 * atrVal
-          : undefined,
-      tpRef:
-        k5Side === 'AL'
-          ? stPt?.vah ?? c.close + 2.2 * atrVal
-          : k5Side === 'SAT'
-          ? stPt?.val ?? c.close - 2.2 * atrVal
-          : undefined,
-      invalidationRef: k5Side === 'AL' ? stPt?.activeSupport ?? undefined : stPt?.activeResistance ?? undefined,
+      stopRef: k5StopRef,
+      tpRef: k5TpRef,
+      invalidationRef: k5StopRef,
       reasons: [
         { component: `Bağımsız Konfluans: ${confluence.count} kaynak`, family: 'Konfluans', value: confluence.count, contributes: Number(confStrength.toFixed(2)) },
-        { component: stEv?.label ?? 'Seviye Yakınlığı', family: 'Yapı', value: bullStructBias, contributes: bullStructBias },
+        { component: structActive && k5LastStruct ? `${k5LastStruct.label} (${structAge} bar önce)` : 'Taze yapı olayı yok', family: 'Yapı', value: structDir, contributes: Number(structFresh.toFixed(2)) },
         { component: confluence.matchedLabels.join(', ') || 'Seviye dışı', family: 'Seviyeler', value: confluence.matchedSources.length, contributes: Number(confStrength.toFixed(2)) },
+        { component: k5Reason || '—', family: 'Durum', value: 0, contributes: 0 },
       ],
       regime,
+      character,
+      riskGate,
       dataQuality: { stale: false, latencyMs: 0, missing: [] },
     });
 

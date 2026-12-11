@@ -46,6 +46,9 @@ import { evaluateClosedBarFormationsSnapshot } from '../../engine/chartGeometry'
 import { computeTdiPro } from '../../engine/tdiPro';
 import { computeBub3 } from '../../engine/bub3';
 import { rollingMarketCharacterSeries } from '../regime/marketCharacter';
+import { fuseComboSeries } from '../../combos/fusionEngine';
+import { tuneComboParams } from '../../combos/paramTuner';
+import { ComboOutput } from '../types';
 import { DEFAULT_SETTINGS } from '../../utils/storage';
 
 let passedCount = 0;
@@ -470,7 +473,7 @@ console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
       for (let j = prefixIdx - 5; j <= prefixIdx; j++) {
         const a = fullSuite[k][j];
         const b = prefixSuite[k][j];
-        if (!a || !b || Math.abs(a.score - b.score) > 1e-9 || a.state !== b.state || a.side !== b.side) {
+        if (!a || !b || Math.abs(a.score - b.score) > 1e-9 || a.state !== b.state || a.side !== b.side || a.expansionProb !== b.expansionProb || a.stopRef !== b.stopRef) {
           mismatches.push(`${k}@${j}`);
         }
       }
@@ -748,6 +751,68 @@ console.log('\n=== K1 / K2 v3 GÜÇLENDİRME TESTLERİ ===');
     'K0 — Kayan karakter (VR) trend / ortalamaya dönüş ayrımı',
     trShare >= 0.6 && mrShare >= 0.6,
     `AR(+0.45) TREND payı=%${(trShare * 100).toFixed(0)}, AR(-0.45) ORT.DÖNÜŞ payı=%${(mrShare * 100).toFixed(0)}`
+  );
+}
+
+console.log('\n=== K3 / K4 / K5 v3 + BİRLEŞİK SİNYAL TESTLERİ ===');
+
+// K3 v3: expansionProb is measured (appears only after enough resolved history, stays in [0,1])
+{
+  const c = makeSyntheticCandles(700, 5151, 'SQUEEZE_BREAKOUT');
+  const suite = evaluateFiveCombosSuite({ token: 'K3EXP', tf: '1h', candles: c });
+  const early = suite.k3.slice(0, 80).every((o) => o.expansionProb === undefined);
+  const late = suite.k3.slice(-100).filter((o) => o.expansionProb !== undefined);
+  const inRange = late.every((o) => o.expansionProb! >= 0 && o.expansionProb! <= 1);
+  assertTest(
+    'K3 v3 — Ölçülmüş genişleme olasılığı (erken: yok, sonra [0,1])',
+    early && late.length > 0 && inRange,
+    `ilk 80 bar tanımsız=${early}, son 100 barda ölçülen=${late.length}, aralık geçerli=${inRange}`
+  );
+}
+
+// K5 v3: without a fresh structure event K5 never takes a side (old code defaulted to SAT)
+{
+  const c = buildShuffledNullCandles(makeSyntheticCandles(400, 5252, 'RANDOM_WALK'), 5252);
+  const suite = evaluateFiveCombosSuite({ token: 'K5BIAS', tf: '1h', candles: c });
+  const trig = suite.k5.filter((o) => o.state === 'TETIK');
+  const sideOk = trig.every((o) => o.side !== undefined && o.reasons[1].component !== 'Taze yapı olayı yok');
+  const al = trig.filter((o) => o.side === 'AL').length;
+  const sat = trig.filter((o) => o.side === 'SAT').length;
+  assertTest(
+    'K5 v3 — Yapı olayı olmadan yön yok, AL/SAT yanlılığı yok',
+    sideOk,
+    `TETİK AL=${al}, SAT=${sat}, hepsi taze yapı olayına bağlı=${sideOk}`
+  );
+}
+
+// Fusion: opposing triggers ⇒ ÇELİŞKİ; a lone trigger with opposing K4 flow ⇒ not a trade; aligned ⇒ AL
+{
+  const mk = (combo: ComboOutput['combo'], state: ComboOutput['state'], side: 'AL' | 'SAT' | undefined, score: number, stop?: number, tp?: number): ComboOutput => ({
+    combo, token: 'F', tf: '1h', barCloseTs: 1, score, state, side, stopRef: stop, tpRef: tp, reasons: [], regime: 'TREND',
+    dataQuality: { stale: false, latencyMs: 0, missing: [] },
+  });
+  const run = (k1: ComboOutput, k2: ComboOutput, k4: ComboOutput) =>
+    fuseComboSeries({ series: { K1: [k1], K2: [k2], K3: [mk('K3', 'NOTR', undefined, 0)], K4: [k4], K5: [mk('K5', 'NOTR', undefined, 0)] }, closes: [100] })[0];
+  const conflict = run(mk('K1', 'TETIK', 'AL', 0.6, 98, 104), mk('K2', 'TETIK', 'SAT', -0.6, 102, 97), mk('K4', 'NOTR', undefined, 0));
+  const flowAgainst = run(mk('K1', 'TETIK', 'AL', 0.6, 98, 104), mk('K2', 'NOTR', undefined, 0), mk('K4', 'HAZIR', 'SAT', -0.5));
+  const aligned = run(mk('K1', 'TETIK', 'AL', 0.6, 98, 104), mk('K2', 'NOTR', undefined, 0), mk('K4', 'HAZIR', 'AL', 0.4));
+  const badRR = run(mk('K1', 'TETIK', 'AL', 0.6, 98, 101), mk('K2', 'NOTR', undefined, 0), mk('K4', 'HAZIR', 'AL', 0.4));
+  assertTest(
+    'Birleşik sinyal — çelişki NÖTR, ters akış/yetersiz R:R işlem değil, uyumlu ise AL',
+    conflict.state === 'CELISKI' && flowAgainst.state !== 'AL' && aligned.state === 'AL' && badRR.state !== 'AL',
+    `çelişki=${conflict.state}, ters akış=${flowAgainst.state}, uyumlu=${aligned.state}, R:R 0.5=${badRR.state}`
+  );
+}
+
+// Tuner: on pure noise no parameter may be adopted as "OOS-verified" in bulk (false-adoption guard)
+{
+  const noise = buildShuffledNullCandles(makeSyntheticCandles(900, 5353, 'RANDOM_WALK'), 5353);
+  const rep = tuneComboParams({ historyMap: { NOISE: { '1h': noise } as Partial<Record<Timeframe, Candle[]>> }, timeframes: ['1h'], seed: 5353 });
+  const adopted = rep.rows.filter((r) => r.adopted).length;
+  assertTest(
+    'Parametre ızgarası — gürültüde toplu "doğrulandı" yok',
+    rep.rows.length === 4 && adopted <= 1,
+    `${rep.rows.length} parametre, OOS onaylı=${adopted}, deneme=${rep.trialsCount}`
   );
 }
 

@@ -3,6 +3,9 @@ import { Candle, DerivativesData, Timeframe } from '../types/nexus';
 import { ComboId, ComboOutput, ComboState } from '../calibration/types';
 import { evaluateFiveCombosSuite } from '../combos/comboEngine';
 import { COMBO_COMPONENT_INVENTORY } from '../combos/inventory';
+import { fuseComboSeries, FusedSignal } from '../combos/fusionEngine';
+import { liveComboSettings, loadComboProfile } from '../combos/comboProfileStore';
+import { suiteArgsFromParams } from '../combos/paramTuner';
 import { formatPrice, formatShortDateTime } from '../utils/format';
 
 interface ComboPanelsBarProps {
@@ -95,6 +98,9 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
   }, [htfCandles]);
 
   const [suiteError, setSuiteError] = useState<string | null>(null);
+  // Measured profile from the last Kalibrasyon run (weights + OOS-gated params); defaults otherwise
+  const [profile] = useState(() => loadComboProfile());
+  const live = useMemo(() => liveComboSettings(timeframe, profile), [timeframe, profile]);
   const suite = useMemo(() => {
     if (!candles || candles.length < 40) return null;
     try {
@@ -104,6 +110,7 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
         candles,
         htfCandles,
         derivatives,
+        ...suiteArgsFromParams(live.params),
       });
     } catch (err) {
       // A combo failure must never take the chart down with it
@@ -112,7 +119,22 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
       return null;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, timeframe, closedKey, htfKey, derivatives]);
+  }, [symbol, timeframe, closedKey, htfKey, derivatives, live]);
+
+  const fused: FusedSignal | null = useMemo(() => {
+    if (!suite || suite.k1.length === 0) return null;
+    try {
+      const closes = suite.closedCandles.map((c) => c.close);
+      const series = fuseComboSeries({
+        series: { K1: suite.k1, K2: suite.k2, K3: suite.k3, K4: suite.k4, K5: suite.k5 },
+        closes,
+        weights: live.weights,
+      });
+      return series[series.length - 1] ?? null;
+    } catch {
+      return null;
+    }
+  }, [suite, live]);
 
   if (!suite) {
     return suiteError ? (
@@ -169,6 +191,43 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
           {panelsOpen ? 'Kombo Panellerini Gizle' : 'Kombo Panellerini Aç (K1–K5)'}
         </button>
       </div>
+
+      {fused && (
+        <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <span className="font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">Birleşik Sinyal</span>
+            <span
+              className={`font-bold whitespace-nowrap ${
+                fused.state === 'AL' || fused.state === 'AKTIF_AL'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : fused.state === 'SAT' || fused.state === 'AKTIF_SAT'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : fused.state === 'CELISKI'
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-slate-500'
+              }`}
+            >
+              {{ NOTR: 'NÖTR', IZLE: `İZLE${fused.side ? ` (${fused.side})` : ''}`, AL: 'AL', SAT: 'SAT', AKTIF_AL: 'AKTİF AL', AKTIF_SAT: 'AKTİF SAT', CELISKI: 'NÖTR · ÇELİŞKİ' }[fused.state]}
+            </span>
+            <span className="text-slate-500 whitespace-nowrap">
+              Yön skoru {fused.directionScore >= 0 ? '+' : ''}
+              {fused.directionScore.toFixed(2)}
+            </span>
+            {fused.primary && <span className="text-slate-500 whitespace-nowrap">Ana tetik: {fused.primary}</span>}
+            {fused.rr !== undefined && <span className="text-slate-500 whitespace-nowrap">R:R {fused.rr.toFixed(2)}</span>}
+            {fused.stopRef !== undefined && fused.tpRef !== undefined && (fused.state !== 'NOTR' && fused.state !== 'CELISKI') && (
+              <span className="text-slate-500 whitespace-nowrap">
+                Stop {formatPrice(fused.stopRef)} / Hedef {formatPrice(fused.tpRef)}
+              </span>
+            )}
+            {fused.reasons.length > 0 && <span className="text-slate-500 truncate">{fused.reasons.join(' · ')}</span>}
+          </div>
+          <span className={`whitespace-nowrap ${live.weights.calibrated ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+            {live.weights.calibrated ? 'Ağırlıklar ölçüldü (Katkı Matrisi)' : 'Kalibre edilmedi · kanıt öncülü'}
+            {live.paramsMeasured ? ' · ayarlar OOS onaylı' : ' · varsayılan ayarlar'}
+          </span>
+        </div>
+      )}
 
       {/* 5-Column Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">

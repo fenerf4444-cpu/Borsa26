@@ -26,6 +26,9 @@ import { CandidateTrigger, labelTripleBarrierTrades } from '../calibration/label
 import { calcATR, candlesToArrays } from '../engine/indicators';
 import { Candle } from '../types/nexus';
 import { evaluateFiveCombosSuite } from './comboEngine';
+import { fuseComboSeries } from './fusionEngine';
+import { tuneComboParams } from './paramTuner';
+import { FusedSignalTestResult } from '../calibration/types';
 
 /** Splits a chronologically ordered R series into contiguous time blocks for the cluster bootstrap. */
 function toTimeBlocks(values: number[], targetBlocks: number): number[][] {
@@ -154,6 +157,8 @@ export function runKatkiLabEvaluation(params: {
   seed?: number;
   costModel?: CostModelConfig;
   disabledCombos?: Record<string, boolean>;
+  /** Run the OOS-gated parameter grid (costs ~8× one evaluation). Default true. */
+  tune?: boolean;
 }): ComboLabReport {
   const {
     historyMap,
@@ -161,6 +166,7 @@ export function runKatkiLabEvaluation(params: {
     seed = 20261209,
     costModel = DEFAULT_COST_MODEL,
     disabledCombos = {},
+    tune = true,
   } = params;
 
   const tokens = Object.keys(historyMap).sort();
@@ -205,6 +211,7 @@ export function runKatkiLabEvaluation(params: {
   }
 
   const pooledScores: Record<ComboId, number[]> = { K1: [], K2: [], K3: [], K4: [], K5: [] };
+  const fusedTradesByTf = new Map<Timeframe, TradeRecord[]>();
   const playbookTrades: Record<'P1' | 'P2' | 'P3', TradeRecord[]> = {
     P1: [],
     P2: [],
@@ -337,6 +344,26 @@ export function runKatkiLabEvaluation(params: {
           else if (scores[cid] * sideSign < -0.1) bucket.disagreeR.push(rNet);
         }
       }
+
+      // Unified decision (prior weights only: weights learned in THIS run would be in-sample)
+      const fused = fuseComboSeries({
+        series: { K1: suite.k1, K2: suite.k2, K3: suite.k3, K4: suite.k4, K5: suite.k5 },
+        closes: suiteArr.close,
+      });
+      const fusedSpecs: LabelSpec[] = [];
+      fused.forEach((f, idx) => {
+        if (idx >= oosStart && (f.state === 'AL' || f.state === 'SAT') && f.side) {
+          fusedSpecs.push({ barIndex: idx, side: f.side, family: 'FUSED', pRaw: 0.5, regime: suite.regimes[idx], stopRef: f.stopRef });
+        }
+      });
+      const fusedLabeled = labelSpecs(tk, tf, suite.closedCandles, suiteAtr, fusedSpecs, {
+        costModel,
+        modelVersion: 'fused-eval-v1',
+        paramHash,
+        dataHash,
+        seed,
+      });
+      fusedTradesByTf.set(tf, [...(fusedTradesByTf.get(tf) ?? []), ...fusedLabeled]);
 
       // Playbook P1-P3 OOS evaluation
       for (const pb of ['P1', 'P2', 'P3'] as const) {
@@ -623,7 +650,44 @@ export function runKatkiLabEvaluation(params: {
       ? `5 kombo test edilen tüm TF'lerde (${timeframes.join(', ')}) anlamlı OOS katkı sağladı (ort |ρ|=${avgAbsSpearman}).`
       : `${contribByCombo.join(' | ')} (ort |ρ|=${avgAbsSpearman}).`;
 
+  const fusedByTf: FusedSignalTestResult[] = [];
+  for (const tf of timeframes) {
+    const tr = fusedTradesByTf.get(tf) ?? [];
+    const rVals = tr.map((t) => t.rNet ?? 0);
+    const wins = rVals.filter((r) => r > 0).length;
+    const wCi = wilsonInterval(wins, tr.length, 1.96);
+    const exp = rVals.length ? rVals.reduce((a, b) => a + b, 0) / rVals.length : 0;
+    const boot = clusterBootstrapCI(toTimeBlocks(rVals, Math.max(2, Math.min(8, Math.floor(rVals.length / 6)))), seed + 77, 0.1, 300);
+    let gw = 0;
+    let gl = 0;
+    for (const r of rVals) {
+      if (r > 0) gw += r;
+      else gl += Math.abs(r);
+    }
+    fusedByTf.push({
+      tf,
+      n: tr.length,
+      nEff: Number(tr.reduce((s, t) => s + (t.uniquenessWeight ?? 1), 0).toFixed(1)),
+      winRatePct: Number((tr.length ? (wins / tr.length) * 100 : 0).toFixed(1)),
+      wilsonLowPct: Number((wCi.low * 100).toFixed(1)),
+      expectancyR: Number(exp.toFixed(3)),
+      ciLowR: Number(boot.low.toFixed(3)),
+      ciHighR: Number(boot.high.toFixed(3)),
+      profitFactor: gl > 1e-6 ? Number((gw / gl).toFixed(2)) : null,
+      statusText:
+        tr.length < 30
+          ? `Doğrulanamaz (n=${tr.length} < 30)`
+          : boot.low > 0
+          ? 'Pozitif OOS beklenti (CI alt sınırı > 0)'
+          : 'Kanıtlanamadı (CI 0’ı kapsıyor)',
+    });
+  }
+
+  const tuning = tune ? tuneComboParams({ historyMap, timeframes, seed, costModel }) : undefined;
+
   return {
+    fusedByTf,
+    tuning,
     generatedAt: Date.now(),
     seed,
     dataHash,

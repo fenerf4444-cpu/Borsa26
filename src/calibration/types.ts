@@ -312,6 +312,8 @@ export interface ComboOutput {
   tf: Timeframe;
   barCloseTs: number;
   score: number; // [-1, +1]
+  /** K3 only: measured probability that the next bars expand (causal empirical frequency). */
+  expansionProb?: number;
   state: ComboState;
   side?: 'AL' | 'SAT';
   stopRef?: number;
@@ -387,6 +389,23 @@ export interface ComboLabReport {
   avgAbsSpearman: number;
   playbooks: PlaybookTestResult[];
   honestSummary: string;
+  /** Unified K1–K5 decision, labeled OOS per TF (evidence-prior weights, never in-sample weights). */
+  fusedByTf?: FusedSignalTestResult[];
+  /** Coordinate grid search; values adopted only after an untouched OOS gate. */
+  tuning?: import('../combos/paramTuner').ComboTuningReport;
+}
+
+export interface FusedSignalTestResult {
+  tf: Timeframe;
+  n: number;
+  nEff: number;
+  winRatePct: number;
+  wilsonLowPct: number;
+  expectancyR: number;
+  ciLowR: number;
+  ciHighR: number;
+  profitFactor: number | null;
+  statusText: string;
 }
 
 export interface DataCoverageCell {
