@@ -218,13 +218,16 @@ function ensurePool(): PoolWorker[] | null {
       w.onmessage = (ev: MessageEvent<ScalpWorkerResponse>) => {
         const done = pending.get(ev.data.id);
         pending.delete(ev.data.id);
+        inFlightJobs.delete(ev.data.id);
         pw.busy = false;
         done?.(ev.data.results);
         pump();
       };
       w.onerror = () => {
-        // A crashed worker: fall back to main-thread compute for the rest of the session
+        // A crashed worker: fall back to main-thread compute for the rest of the session.
+        // Jobs already handed to any worker are recomputed on the main thread so no scan hangs.
         poolBroken = true;
+        failPool();
       };
       return pw;
     });
@@ -233,6 +236,27 @@ function ensurePool(): PoolWorker[] | null {
     pool = null;
   }
   return pool;
+}
+
+const inFlightJobs = new Map<number, ScalpComputeInput[]>();
+
+function failPool(): void {
+  const stranded = Array.from(pending.entries());
+  pending.clear();
+  for (const [id, resolve] of stranded) {
+    const jobs = inFlightJobs.get(id) ?? [];
+    inFlightJobs.delete(id);
+    jobQueue.unshift({ jobs, resolve });
+  }
+  for (const pw of pool ?? []) {
+    try {
+      pw.w.terminate();
+    } catch {
+      // ignore
+    }
+  }
+  pool = null;
+  pump();
 }
 
 function pump(): void {
@@ -254,6 +278,7 @@ function pump(): void {
     const id = ++reqSeq;
     pw.busy = true;
     pending.set(id, next.resolve);
+    inFlightJobs.set(id, next.jobs);
     pw.w.postMessage({ id, jobs: next.jobs } satisfies ScalpWorkerRequest);
   }
 }
@@ -288,6 +313,9 @@ async function refreshBook(): Promise<void> {
     bookMap = await fetchBookTickers();
     setState({ bookUpdatedAt: Date.now() });
   } catch (err) {
+    // Never keep pricing from an old book: fall back to the 24h ticker price until a refresh succeeds
+    bookMap = new Map();
+    setState({ bookUpdatedAt: null });
     pushError(`Emir defteri (spread) alınamadı: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
