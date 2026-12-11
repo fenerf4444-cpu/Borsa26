@@ -16,6 +16,7 @@ import { runCalibrationInWorker } from '../calibration/workers/workerClient';
 import { exportResearchReportMarkdown } from '../calibration/pipeline/researchEngine';
 import { runBatchVsIncrementalRepaintAudit, SYSTEM_INDICATOR_INVENTORY } from '../calibration/audit/repaintAudit';
 import { COMBO_COMPONENT_INVENTORY, summarizeInventoryCoverage } from '../combos/inventory';
+import { saveComboProfile } from '../combos/comboProfileStore';
 import { formatShortDateTime } from '../utils/format';
 
 interface ResearchCalibrationLabProps {
@@ -56,12 +57,12 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
   const inventorySummary = useMemo(() => summarizeInventoryCoverage(), []);
 
   const handleRunRepaintAudit = () => {
-    const sample = candles.filter((c) => c.isClosed !== false).slice(-140);
-    if (sample.length < 70) {
-      setErrorMsg('Repaint denetimi için en az 70 kapanmış mum gerekli.');
+    const sample = candles.filter((c) => c.isClosed !== false).slice(-320);
+    if (sample.length < 260) {
+      setErrorMsg('Repaint denetimi için en az 260 kapanmış mum gerekli.');
       return;
     }
-    const rows = runBatchVsIncrementalRepaintAudit(sample);
+    const rows = runBatchVsIncrementalRepaintAudit(sample, timeframe);
     setRepaintAuditRows(rows);
   };
 
@@ -80,7 +81,7 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
           ? [symbol]
           : universeMode === 'TOP_6'
           ? Array.from(new Set([symbol, 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'])).slice(0, 6)
-          : await selectActiveTopUniverse(20);
+          : (await selectActiveTopUniverse(20)).symbols;
 
       const fallbackSymbols =
         targetSymbols.length > 0
@@ -104,7 +105,7 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
           } else {
             try {
               const fetched = await fetchPaginatedFuturesCandles(tk, tf, maxBarsPerTf);
-              historyMap[tk][tf] = fetched;
+              historyMap[tk][tf] = fetched.candles;
             } catch {
               // On offline sandbox / fetch block, keep active symbol candles if available
               if (tk === symbol && tf === timeframe) {
@@ -147,6 +148,8 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
       });
 
       setReport(res);
+      // Live chart picks up the MEASURED weights / OOS-gated parameters from this run
+      if (res.comboLab) saveComboProfile(res.comboLab);
       setSelectedCell(null);
       setSelectedCovCell(null);
     } catch (err) {
@@ -438,6 +441,77 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
                 ))}
               </div>
             </div>
+
+            {report.comboLab?.fusedByTf && report.comboLab.fusedByTf.length > 0 && (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-mono space-y-2">
+                <div className="font-bold text-slate-800 dark:text-slate-100">
+                  Birleşik K1–K5 Sinyali — OOS sonuç (maliyet dahil, öncül ağırlıklar)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] tabular-nums">
+                    <thead className="text-slate-500">
+                      <tr>
+                        <th className="text-left px-2 py-1">TF</th>
+                        <th className="text-right px-2 py-1">n</th>
+                        <th className="text-right px-2 py-1">İsabet % (Wilson alt)</th>
+                        <th className="text-right px-2 py-1">Beklenti R [%90 CI]</th>
+                        <th className="text-right px-2 py-1">PF</th>
+                        <th className="text-left px-2 py-1">Durum</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {report.comboLab.fusedByTf.map((f) => (
+                        <tr key={f.tf}>
+                          <td className="px-2 py-1 font-semibold">{f.tf}</td>
+                          <td className="px-2 py-1 text-right">{f.n}</td>
+                          <td className="px-2 py-1 text-right">{f.winRatePct} ({f.wilsonLowPct})</td>
+                          <td className={`px-2 py-1 text-right ${f.ciLowR > 0 ? 'text-emerald-500' : f.expectancyR < 0 ? 'text-rose-500' : ''}`}>
+                            {f.expectancyR} [{f.ciLowR}, {f.ciHighR}]
+                          </td>
+                          <td className="px-2 py-1 text-right">{f.profitFactor ?? '—'}</td>
+                          <td className="px-2 py-1">{f.statusText}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {report.comboLab?.tuning && report.comboLab.tuning.rows.length > 0 && (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-mono space-y-2">
+                <div className="font-bold text-slate-800 dark:text-slate-100">
+                  Parametre Izgarası — eğitim %{Math.round(report.comboLab.tuning.trainFrac * 100)} ile seçim, dokunulmamış OOS ile onay
+                  (deneme sayısı {report.comboLab.tuning.trialsCount})
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] tabular-nums">
+                    <thead className="text-slate-500">
+                      <tr>
+                        <th className="text-left px-2 py-1">TF</th>
+                        <th className="text-left px-2 py-1">Kombo · Parametre</th>
+                        <th className="text-left px-2 py-1">Değerler (eğitim R / OOS R, n)</th>
+                        <th className="text-right px-2 py-1">Kullanılan</th>
+                        <th className="text-left px-2 py-1">Sonuç</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {report.comboLab.tuning.rows.map((r) => (
+                        <tr key={`${r.tf}-${r.param}`}>
+                          <td className="px-2 py-1 font-semibold">{r.tf}</td>
+                          <td className="px-2 py-1">{r.combo} · {r.param}</td>
+                          <td className="px-2 py-1">
+                            {r.results.map((v) => `${v.value}: ${v.trainR}/${v.testR} (${v.trainN}/${v.testN})`).join(' · ')}
+                          </td>
+                          <td className={`px-2 py-1 text-right font-bold ${r.adopted ? 'text-emerald-500' : 'text-slate-500'}`}>{r.chosenValue}</td>
+                          <td className="px-2 py-1">{r.note}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {report.comboLab && (
               <>
@@ -1047,9 +1121,9 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
                     {repaintAuditRows.map((row) => (
                       <tr key={row.id}>
                         <td className="px-3 py-1.5 font-semibold">{row.name}</td>
-                        <td className="px-2 py-1.5 text-right">{row.maxAbsDiff}</td>
-                        <td className={`px-3 py-1.5 text-right font-bold ${row.passed ? 'text-emerald-500' : 'text-rose-500'}`}>
-                          {row.passed ? 'GEÇTİ (0 Repaint)' : 'FARK VAR'}
+                        <td className="px-2 py-1.5 text-right">{row.maxBatchVsBarDiff}</td>
+                        <td className={`px-3 py-1.5 text-right font-bold ${row.repaintStatus === 'REPAINT_TESPİT' ? 'text-rose-500' : 'text-emerald-500'}`}>
+                          {row.repaintStatus === 'TEMİZ' ? 'GEÇTİ (0 Repaint)' : row.repaintStatus === 'CANLI_SINIRLI' ? 'CANLI / SINIRLI' : 'FARK VAR'}
                         </td>
                       </tr>
                     ))}

@@ -285,12 +285,35 @@ export interface ComboReasonItem {
   contributes: number;
 }
 
+/** Backtestability class of a feature: A = full history, B = partial history, C = live only. */
+export type FeatureClass = 'A' | 'B' | 'C';
+
+export interface IndicatorAuditRow {
+  id: string;
+  name: string;
+  file: string;
+  family: string;
+  featureClass: FeatureClass;
+  repaintStatus: 'TEMİZ' | 'REPAINT_TESPİT' | 'CANLI_SINIRLI';
+  maxBatchVsBarDiff: number;
+  noteTr: string;
+}
+
+/** K0 — regime & risk gate output (a regulator, never a direction). */
+export interface ComboRiskGate {
+  allowed: boolean;
+  sizeMult: number;
+  reasons: string[];
+}
+
 export interface ComboOutput {
   combo: ComboId;
   token: string;
   tf: Timeframe;
   barCloseTs: number;
   score: number; // [-1, +1]
+  /** K3 only: measured probability that the next bars expand (causal empirical frequency). */
+  expansionProb?: number;
   state: ComboState;
   side?: 'AL' | 'SAT';
   stopRef?: number;
@@ -298,6 +321,9 @@ export interface ComboOutput {
   invalidationRef?: number;
   reasons: ComboReasonItem[];
   regime: MarketRegime;
+  /** Rolling causal market character (variance ratio + lag-1 autocorrelation). */
+  character?: MarketCharacterCode;
+  riskGate?: ComboRiskGate;
   dataQuality: {
     stale: boolean;
     latencyMs: number;
@@ -363,6 +389,23 @@ export interface ComboLabReport {
   avgAbsSpearman: number;
   playbooks: PlaybookTestResult[];
   honestSummary: string;
+  /** Unified K1–K5 decision, labeled OOS per TF (evidence-prior weights, never in-sample weights). */
+  fusedByTf?: FusedSignalTestResult[];
+  /** Coordinate grid search; values adopted only after an untouched OOS gate. */
+  tuning?: import('../combos/paramTuner').ComboTuningReport;
+}
+
+export interface FusedSignalTestResult {
+  tf: Timeframe;
+  n: number;
+  nEff: number;
+  winRatePct: number;
+  wilsonLowPct: number;
+  expectancyR: number;
+  ciLowR: number;
+  ciHighR: number;
+  profitFactor: number | null;
+  statusText: string;
 }
 
 export interface DataCoverageCell {

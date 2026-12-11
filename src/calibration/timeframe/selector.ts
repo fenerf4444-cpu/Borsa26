@@ -12,6 +12,7 @@ import {
 import {
   benjaminiHochbergFdr,
   clusterBootstrapCI,
+  blockBootstrapCI,
   deflatedSharpeRatio,
   empiricalBayesShrink,
   fnv1aHash,
@@ -19,6 +20,7 @@ import {
   oneSidedMeanPValue,
   quantileVal,
   requiredYearsForPrecision,
+  requiredSamplesForPrecision,
   twoSampleDiffPValue,
   wilsonInterval,
 } from '../stats/coreStats';
@@ -28,6 +30,7 @@ import {
   timeframeHours,
 } from '../labeling/costs';
 import {
+  CandidateTrigger,
   computeUniquenessAndNEff,
   labelTripleBarrierTrades,
 } from '../labeling/tripleBarrier';
@@ -226,26 +229,23 @@ export function evaluateTimeframeFeasibility(
 
   const arr = candlesToArrays(candles);
   const atr = calcATR(arr.high, arr.low, arr.close, 14);
-  const stopPcts: number[] = [];
-  for (let i = 20; i < n; i++) {
-    const c = arr.close[i];
-    if (c > 0 && Number.isFinite(atr[i])) {
-      const stopDist = computeSafeStopDistance(c, undefined, atr[i], 2.0);
-      stopPcts.push(stopDist / c);
-    }
-  }
-  const medianStopPct = medianVal(stopPcts, 0.015);
-  const costWall = computeTimeframeCostWall(medianStopPct, tf, 10, costModel);
+  const costWall = computeTimeframeCostWall(arr.close, atr, 2.0, tf, costModel);
+  // computeTimeframeCostWall reports the stop in percent; keep a fraction locally
+  const medianStopPct = costWall.medianStopPct / 100;
 
   const estSignalsInSample = Math.max(8, Math.round(n * 0.035));
   const estAnnual = availableYears > 0.01 ? Math.round(estSignalsInSample / availableYears) : 12;
-  const reqYears = requiredYearsForPrecision(estAnnual, targetPrecisionPoints);
+  const reqYears = requiredYearsForPrecision(
+    requiredSamplesForPrecision(targetPrecisionPoints, 0.55),
+    1,
+    estAnnual
+  );
 
   let rejectionReason: string | null = null;
   if (gapPct > 3.5) {
     rejectionReason = `Veri boşluğu yüksek (%${gapPct} > %3.5)`;
-  } else if (!costWall.feasible) {
-    rejectionReason = costWall.reason;
+  } else if (!costWall.passesWall) {
+    rejectionReason = `Maliyet duvarı: işlem maliyeti ${costWall.costR.toFixed(2)}R > 0.15R (medyan stop %${costWall.medianStopPct})`;
   }
 
   return {
@@ -418,16 +418,14 @@ export function selectOptimalTimeframeForToken(
       for (const gp of gridParams) {
         const sigs = fam.generate(candles, arr, atr, gp);
         const paramHash = fnv1aHash(JSON.stringify({ fam: fam.id, gp }));
-        const trades = labelTripleBarrierTrades({
-          token,
-          tf,
-          family: fam.id,
-          candles,
-          signals: sigs,
-          atr,
-          regimes,
+        const triggers: CandidateTrigger[] = [];
+        for (let i = 0; i < sigs.length; i++) {
+          const side = sigs[i];
+          if (side) triggers.push({ signalBarIdx: i, side, family: fam.id, pRaw: 0.5, regime: regimes[i] });
+        }
+        const batch = labelTripleBarrierTrades(token, tf, candles, atr, triggers, {
           stopAtrMult: gp.atrMult,
-          tpRMultiple: 2.0,
+          tpR: 2.0,
           horizonBars,
           costModel,
           modelVersion: codeVersion,
@@ -436,7 +434,7 @@ export function selectOptimalTimeframeForToken(
           seed: opts.seed,
         });
 
-        const closedTrades = trades.filter((t) => t.outcome !== 'OPEN');
+        const closedTrades: TradeRecord[] = batch.trades.filter((t) => t.outcome !== 'OPEN');
         const oosTrades = closedTrades.filter((t) => {
           const idxTs = candles[splitIdx]?.time ?? 0;
           return t.signalBarCloseTs >= idxTs;
@@ -444,9 +442,14 @@ export function selectOptimalTimeframeForToken(
 
         const evalPool = oosTrades.length >= 8 ? oosTrades : closedTrades;
         const rList = evalPool.map((t) => t.rNet ?? 0);
-        const { nEff, avgUniqueness } = computeUniquenessAndNEff(
-          evalPool,
-          timeframeHours(tf) * 3600
+        const barIdxByTs = new Map<number, number>();
+        candles.forEach((cd, idx) => barIdxByTs.set(cd.time, idx));
+        const { nEff, averageUniqueness: avgUniqueness } = computeUniquenessAndNEff(
+          evalPool.map((t) => ({
+            startIdx: barIdxByTs.get(t.entryTs) ?? 0,
+            endIdx: barIdxByTs.get(t.exitTs ?? t.entryTs) ?? 0,
+          })),
+          candles.length
         );
         const expR =
           rList.length > 0 ? rList.reduce((a, b) => a + b, 0) / rList.length : 0;
@@ -489,7 +492,7 @@ export function selectOptimalTimeframeForToken(
         neighborExpectancies.push(expR);
 
         if (gp.isCenter) {
-          const boot = clusterBootstrapCI(
+          const boot = blockBootstrapCI(
             rList,
             Math.max(2, Math.round(1 / Math.max(0.25, avgUniqueness))),
             400,
@@ -594,7 +597,7 @@ export function selectOptimalTimeframeForToken(
     0.1
   );
   rawCells.forEach((cell, idx) => {
-    cell.fdrQValue = Number(fdr.qValues[idx].toFixed(4));
+    cell.fdrQValue = Number(fdr.adjustedQ[idx].toFixed(4));
     cell.significantFdr = fdr.rejected[idx];
     if (cell.n < 15) {
       cell.status = 'DOĞRULANAMAZ';
@@ -673,7 +676,7 @@ export function selectOptimalTimeframeForToken(
     for (const [sess, vals] of sessGroups.entries()) {
       if (vals.length >= 5) {
         const meanR = vals.reduce((a, b) => a + b, 0) / vals.length;
-        const boot = clusterBootstrapCI(vals, 1, 300, opts.seed + 5);
+        const boot = blockBootstrapCI(vals, 1, 300, opts.seed + 5);
         if (meanR < -0.05 && boot.high < 0) {
           avoidSessions.push(sess);
         }
@@ -684,10 +687,9 @@ export function selectOptimalTimeframeForToken(
   // Per-Regime Expectancy Breakdown
   const regimeMap: Record<MarketRegime, { n: number; shrunkR: number }> = {
     TREND: { n: 0, shrunkR: 0 },
-    YATAY: { n: 0, shrunkR: 0 },
-    SIKIŞMA: { n: 0, shrunkR: 0 },
-    YÜKSEK_VOL: { n: 0, shrunkR: 0 },
-    KAPİTÜLASYON: { n: 0, shrunkR: 0 },
+    RANGE: { n: 0, shrunkR: 0 },
+    CHOP: { n: 0, shrunkR: 0 },
+    EXPANSION: { n: 0, shrunkR: 0 },
   };
   if (selectedCell) {
     const regBuckets = new Map<MarketRegime, number[]>();

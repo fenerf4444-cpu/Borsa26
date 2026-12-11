@@ -112,7 +112,7 @@ export function evaluateSection4PromotionGates(params: {
   return {
     phase,
     allPassed,
-    shadowMode: phase !== 'DOĞRULANDI' && phase !== 'ŞAMPİYON',
+    shadowMode: phase !== 'DOĞRULANDI',
     gates,
   };
 }

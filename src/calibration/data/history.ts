@@ -135,10 +135,8 @@ export function validateAndComputeIntegrity(
         c.takerBuyBaseVolume !== undefined && Number.isFinite(c.takerBuyBaseVolume)
           ? Math.max(0, c.takerBuyBaseVolume)
           : undefined,
-      takerBuyQuoteVolume:
-        c.takerBuyQuoteVolume !== undefined && Number.isFinite(c.takerBuyQuoteVolume)
-          ? Math.max(0, c.takerBuyQuoteVolume)
-          : undefined,
+      hasRealTakerFlow:
+        c.takerBuyBaseVolume !== undefined && Number.isFinite(c.takerBuyBaseVolume) && c.hasRealTakerFlow !== false,
       isClosed: c.isClosed !== false,
     };
     if (dedupMap.has(clean.time)) duplicateCount++;
@@ -152,8 +150,8 @@ export function validateAndComputeIntegrity(
 
   for (let i = 0; i < sorted.length; i++) {
     if (
-      sorted[i].takerBuyQuoteVolume !== undefined &&
-      sorted[i].takerBuyQuoteVolume! >= 0
+      sorted[i].takerBuyBaseVolume !== undefined &&
+      sorted[i].takerBuyBaseVolume! >= 0
     ) {
       takerFlowCount++;
     }
@@ -271,7 +269,7 @@ export async function fetchPaginatedFuturesCandles(
           volume: Number(r[5]),
           quoteVolume: Number(r[7]),
           takerBuyBaseVolume: Number(r[9]),
-          takerBuyQuoteVolume: Number(r[10]),
+          hasRealTakerFlow: Number.isFinite(Number(r[9])),
           isClosed: closeTimeMs <= Date.now(),
         });
       }
