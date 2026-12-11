@@ -59,9 +59,9 @@ export function fusionWeightsFor(tf: Timeframe, lab?: ComboLabReport | null): Co
   for (const cid of ALL) {
     const cell = cells.find((m) => m.combo === cid);
     if (!cell) continue;
-    // KATKISIZ ⇒ 0 (R5). DOĞRULANAMAZ ⇒ keep the prior but it cannot be the only reason for a trade.
-    if (cell.status === 'KATKI_VAR') weights[cid] = Math.max(0.05, cell.weightAssigned);
-    else if (cell.status === 'KATKISIZ') weights[cid] = 0;
+    // Once a TF is calibrated only measured contributors may vote: KATKISIZ ⇒ 0 (R5) and
+    // DOĞRULANAMAZ ⇒ 0 too, so a low-sample unverified combo can never be the sole reason for a trade.
+    weights[cid] = cell.status === 'KATKI_VAR' ? Math.max(0.05, cell.weightAssigned) : 0;
   }
   return {
     weights,
@@ -128,7 +128,8 @@ export function fuseComboSeries(params: {
       const p = outs[active.primary];
       const stillOn = p && (p.state === 'AKTIF' || p.state === 'TETIK') && p.side === active.side;
       const stopHit = active.side === 'AL' ? px < active.stop : px > active.stop;
-      if (stillOn && !stopHit) {
+      const targetHit = active.side === 'AL' ? px >= active.tp : px <= active.tp;
+      if (stillOn && !stopHit && !targetHit) {
         out.push({
           barCloseTs: ts,
           state: active.side === 'AL' ? 'AKTIF_AL' : 'AKTIF_SAT',
