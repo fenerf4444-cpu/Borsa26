@@ -97,6 +97,7 @@ import { SignalPanel } from './components/SignalPanel';
 import { NotificationModal } from './components/NotificationModal';
 const DashboardView = lazyView(() => import('./components/DashboardView'), 'DashboardView');
 const ScannerView = lazyView(() => import('./components/ScannerView'), 'ScannerView');
+const ScalpScannerView = lazyView(() => import('./components/ScalpScannerView'), 'ScalpScannerView');
 const CalibrationView = lazyView(() => import('./components/CalibrationView'), 'CalibrationView');
 const MacroView = lazyView(() => import('./components/MacroView'), 'MacroView');
 const AnalysisView = lazyView(() => import('./components/AnalysisView'), 'AnalysisView');
@@ -2890,6 +2891,12 @@ export default function App() {
               onOpenCoin={handleOpenCoin}
               macro={enrichedMacro}
             />
+          </ModuleErrorBoundary>
+        )}
+
+        {activeTab === 'SCALP' && (
+          <ModuleErrorBoundary name="Scalp Tarayıcı">
+            <ScalpScannerView onOpenCoin={handleOpenCoin} />
           </ModuleErrorBoundary>
         )}
 

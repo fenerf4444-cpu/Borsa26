@@ -1491,6 +1491,7 @@ export type TabKey =
   | 'DASHBOARD'
   | 'GRAFİK'
   | 'TARAYICI'
+  | 'SCALP'
   | 'KALİBRASYON'
   | 'MAKRO'
   | 'ANALİZ'
