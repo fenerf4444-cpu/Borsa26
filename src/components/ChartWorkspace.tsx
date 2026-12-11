@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ColorType,
   CrosshairMode,
@@ -719,6 +719,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = React.memo(({
   const [forecastExpanded, setForecastExpanded] = useState(false);
   const [formationsExpanded, setFormationsExpanded] = useState(false);
   const [botOpen, setBotOpen] = useState(false);
+  // K1–K5 toolbar shortcut: opens the combo panels and scrolls to them
+  const [comboOpenReq, setComboOpenReq] = useState(0);
+  const openComboPanels = useCallback(() => {
+    setComboOpenReq((n) => n + 1);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() =>
+        document.getElementById('kombo-k1-k5')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      )
+    );
+  }, []);
   const [botMessages, setBotMessages] = useState<AiBotChatMessage[]>([]);
   const [botInput, setBotInput] = useState('');
   const [botLoading, setBotLoading] = useState(false);
@@ -7925,6 +7935,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = React.memo(({
             </button>
             <button
               type="button"
+              onClick={openComboPanels}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/50 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[10px] font-bold whitespace-nowrap hover:bg-amber-500/20 cursor-pointer transition-colors"
+              title="K1–K5 kombo panellerini ve Birleşik Sinyali aç (grafiğin altında)"
+            >
+              <span>K1–K5</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setBotOpen((v) => !v)}
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap cursor-pointer transition-colors ${
                 botOpen
@@ -8688,8 +8706,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = React.memo(({
       )}
 
       {/* K1–K5 Kombo Özeti Şeridi ve Paralel Alt Panelleri (Gölge Modu) */}
-      {!captureMode && !isFullscreenLayout && (
+      {!captureMode && (!isFullscreenLayout || comboOpenReq > 0) && (
         <ComboPanelsBar
+          openRequest={comboOpenReq}
           symbol={symbol}
           timeframe={timeframe}
           candles={safeCandles}

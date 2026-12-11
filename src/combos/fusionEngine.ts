@@ -43,6 +43,15 @@ export interface ComboFusionWeights {
 const ALL: ComboId[] = ['K1', 'K2', 'K3', 'K4', 'K5'];
 
 /**
+ * Combos whose prior evidence for DIRECTION is "very low" (spec v3 §7.0: K3 direction, K5).
+ * Until the Katkı Matrisi has measured the timeframe (weights.calibrated), they may support or
+ * oppose a fused idea but cannot open one on their own. Audit 2026-12 on Binance spot 1h,
+ * Jan 2025 – Nov 2026, 6 coins, next-open entry, 0.10 % round-trip cost: K5-led entries
+ * -0.11R (n = 3037, negative in both years), K3-led -0.14R (n = 143); K1-led +0.02R.
+ */
+export const PRIMARY_NEEDS_MEASUREMENT: ComboId[] = ['K3', 'K5'];
+
+/**
  * Evidence-level PRIOR (spec v3 §7.0) used until the Katkı Matrisi has measured the TF:
  * K1 low-mid, K2 low, K3 direction very low, K4 low-mid, K5 very low. Relative, not probabilities.
  */
@@ -152,6 +161,7 @@ export function fuseComboSeries(params: {
     // ---- primary trigger candidates (TETİK on this bar, weight > 0, risk gate open)
     const primaries = ALL.filter((cid) => {
       const o = outs[cid];
+      if (!fw.calibrated && PRIMARY_NEEDS_MEASUREMENT.includes(cid)) return false;
       return o && o.state === 'TETIK' && o.side && (fw.weights[cid] ?? 0) > 0 && o.riskGate?.allowed !== false;
     });
     const trigBull = primaries.filter((cid) => outs[cid]!.side === 'AL');

@@ -102,6 +102,10 @@ interface InternalSimulationStats {
   inCount: number;
   outWins: number;
   outCount: number;
+  /** Sum of net R over in-sample trades (exit before the purge window) — the ONLY data a parameter search may select on. */
+  inSumR: number;
+  /** Sum of net R over out-of-sample trades (entry after the split). */
+  outSumR: number;
 }
 
 function simulateTradesInternal(
@@ -161,12 +165,14 @@ function simulateTradesInternal(
         // Conservative check: stop checked before target on the same candle
         if (arr.low[j] <= activeSl) {
           exitIdx = j;
+          // A bar that opens through the stop fills at its open, not at the stop price
+          const slFill = j > i + 1 && arr.open[j] < activeSl ? arr.open[j] : activeSl;
           if (tp1Hit) {
             outcome = 'TP1';
-            weightedExitPrice = tp1 * tp1CloseFrac + activeSl * (1 - tp1CloseFrac);
+            weightedExitPrice = tp1 * tp1CloseFrac + slFill * (1 - tp1CloseFrac);
           } else {
             outcome = 'SL';
-            weightedExitPrice = activeSl;
+            weightedExitPrice = slFill;
           }
           break;
         }
@@ -190,12 +196,13 @@ function simulateTradesInternal(
       } else {
         if (arr.high[j] >= activeSl) {
           exitIdx = j;
+          const slFill = j > i + 1 && arr.open[j] > activeSl ? arr.open[j] : activeSl;
           if (tp1Hit) {
             outcome = 'TP1';
-            weightedExitPrice = tp1 * tp1CloseFrac + activeSl * (1 - tp1CloseFrac);
+            weightedExitPrice = tp1 * tp1CloseFrac + slFill * (1 - tp1CloseFrac);
           } else {
             outcome = 'SL';
-            weightedExitPrice = activeSl;
+            weightedExitPrice = slFill;
           }
           break;
         }
@@ -299,6 +306,8 @@ function simulateTradesInternal(
   const outTrades = trades.filter((t) => t.entryTime > splitTime);
   const inWins = inTrades.filter((t) => t.rMultiple > 0).length;
   const outWins = outTrades.filter((t) => t.rMultiple > 0).length;
+  const inSumR = inTrades.reduce((acc, t) => acc + t.rMultiple, 0);
+  const outSumR = outTrades.reduce((acc, t) => acc + t.rMultiple, 0);
   const inSampleWinRate = inTrades.length > 0 ? (inWins / inTrades.length) * 100 : 0;
   const outOfSampleWinRate = outTrades.length > 0 ? (outWins / outTrades.length) * 100 : 0;
 
@@ -339,6 +348,7 @@ function simulateTradesInternal(
     netReturnPct: Number((equity - 100).toFixed(2)),
     inSampleWinRate: roundedIsWr,
     inSampleTrades: inTrades.length,
+    inSampleExpectancyR: inTrades.length > 0 ? Number((inSumR / inTrades.length).toFixed(3)) : 0,
     outOfSampleWinRate: roundedOosWr,
     outOfSampleTrades: outTrades.length,
     isInsufficientSample: gateEval.isInsufficientSample,
@@ -364,6 +374,8 @@ function simulateTradesInternal(
     inCount: inTrades.length,
     outWins,
     outCount: outTrades.length,
+    inSumR,
+    outSumR,
   };
 }
 
@@ -375,6 +387,19 @@ function simulateTradesFromConfluence(
   params: IndicatorParams
 ): BacktestResult {
   return simulateTradesInternal(symbol, timeframe, candles, confluence, params).result;
+}
+
+/**
+ * Parameter-search objective. It sees ONLY in-sample trades (those that closed before the purge
+ * window), uses net expectancy in R after costs (not win rate), and shrinks it toward 0 for small
+ * samples. Out-of-sample results are never used to pick a candidate, so the reported OOS numbers of
+ * the winner stay an honest test. Fewer than `minTrades` in-sample trades = not selectable.
+ */
+export const MIN_IS_TRADES_FOR_SELECTION = 10;
+export function inSampleSelectionScore(inSumR: number, inCount: number, minTrades = MIN_IS_TRADES_FOR_SELECTION): number {
+  if (inCount < minTrades) return Number.NEGATIVE_INFINITY;
+  const meanR = inSumR / inCount;
+  return meanR * (inCount / (inCount + 20));
 }
 
 export function runWalkForwardBacktest(
@@ -459,25 +484,9 @@ export function optimizeWeightsWalkForward(
   const atrMultipliers = [1.9, 2.0, 2.1, 2.2];
   const thresholdCandidates = [66, 68, 70, 72, 74, 76, 78];
 
-  const scoreResult = (res: BacktestResult): number => {
-    if (res.totalTrades < 2) return -999;
-    const sampleBonus = res.totalTrades >= 7 ? 14 : res.totalTrades * 1.5;
-    const win70Bonus = res.winRate >= 70 ? 15 : (res.winRate - 70) * 0.65;
-    const oosBonus = res.outOfSampleWinRate >= 70 ? 12 : (res.outOfSampleWinRate - 70) * 0.45;
-    const overfitPenalty = Math.max(0, res.inSampleWinRate - res.outOfSampleWinRate) * 0.32;
-    const ddPenalty = res.maxDrawdownPct * 0.65;
-    return (
-      res.outOfSampleWinRate * 0.44 +
-      res.winRate * 0.34 +
-      res.expectancyR * 38 +
-      Math.min(res.profitFactor ?? (res.wins > 0 ? 4.5 : 0), 4.5) * 9 +
-      sampleBonus +
-      win70Bonus +
-      oosBonus -
-      overfitPenalty -
-      ddPenalty
-    );
-  };
+  // Selection uses in-sample net expectancy only (see inSampleSelectionScore). Earlier versions
+  // scored on win rate and on the OOS win rate itself, which leaked the test set into the choice.
+  const scoreStats = (st: InternalSimulationStats): number => inSampleSelectionScore(st.inSumR, st.inCount);
 
   // Precompute invariant base indicators once so grid search runs in milliseconds
   const baseConfluence = computeCalibratedConfluence(
@@ -520,8 +529,9 @@ export function optimizeWeightsWalkForward(
   let bestWeights = { ...baseWeights };
   let bestParams = { ...baseParams };
   let bestThreshold = baseConfidenceThreshold;
-  let bestResult = simulateTradesFromConfluence(symbol, timeframe, candles, baseConfluence, baseParams);
-  let bestScore = scoreResult(bestResult);
+  const baseStats = simulateTradesInternal(symbol, timeframe, candles, baseConfluence, baseParams);
+  let bestResult = baseStats.result;
+  let bestScore = scoreStats(baseStats);
 
   const invariantPre = {
     arr,
@@ -575,8 +585,9 @@ export function optimizeWeightsWalkForward(
             ...nwProbeParams,
             atrMultiplier: atrMult,
           };
-          const res = simulateTradesFromConfluence(symbol, timeframe, candles, confOut, p);
-          const sc = scoreResult(res);
+          const st = simulateTradesInternal(symbol, timeframe, candles, confOut, p);
+          const res = st.result;
+          const sc = scoreStats(st);
           if (sc > bestScore) {
             bestScore = sc;
             bestWeights = w;
@@ -682,6 +693,7 @@ export function optimizeGlobalAcrossTokens(
     let oosTradeSum = 0;
     let isWinsSum = 0;
     let isTradeSum = 0;
+    let isSumR = 0;
     let expWeightedSum = 0;
     let netReturnSum = 0;
     let maxDdMax = 0;
@@ -691,7 +703,8 @@ export function optimizeGlobalAcrossTokens(
     let lossRAbsTotal = 0;
     const tokenResults: TokenCalibrationSummary[] = [];
 
-    const allPooledSamples: CalibrationSample[] = [];
+    // Pooled across tokens, then put in time order so the calibration holdout is the most recent period
+    const pooledTimed: Array<{ t: number; s: CalibrationSample }> = [];
     for (const item of precomputed) {
       const confOut = computeCalibratedConfluence(
         item.candles,
@@ -704,7 +717,7 @@ export function optimizeGlobalAcrossTokens(
       const stats = simulateTradesInternal(item.symbol, timeframe, item.candles, confOut, p);
       const res = stats.result;
       for (const t of stats.allTrades) {
-        allPooledSamples.push({ strengthScore: t.confidence, won: t.rMultiple > 0 });
+        pooledTimed.push({ t: t.entryTime, s: { strengthScore: t.confidence, won: t.rMultiple > 0 } });
       }
       pooledTrades += res.totalTrades;
       pooledWins += res.wins;
@@ -719,6 +732,7 @@ export function optimizeGlobalAcrossTokens(
         oosTradeSum += stats.outCount;
         isWinsSum += stats.inWins;
         isTradeSum += stats.inCount;
+        isSumR += stats.inSumR;
         winRTotal += stats.grossWinR;
         lossRAbsTotal += stats.grossLossAbsR;
       }
@@ -748,29 +762,11 @@ export function optimizeGlobalAcrossTokens(
     const avgNetReturnPct =
       precomputed.length > 0 ? Number((netReturnSum / precomputed.length).toFixed(2)) : 0;
 
-    let score = -9999;
-    if (pooledTrades >= Math.max(4, Math.floor(precomputed.length * 0.5))) {
-      const sampleBonus = Math.min(20, pooledTrades * 0.45);
-      const consistencyPct = activeTokens > 0 ? (tokensAbove70 / activeTokens) * 100 : 0;
-      const win70Bonus = pooledWinRate >= 70 ? 22 : (pooledWinRate - 70) * 1.1;
-      const oos70Bonus = pooledOosWinRate >= 70 ? 16 : (pooledOosWinRate - 70) * 0.8;
-      const overfitPenalty = Math.max(0, pooledIsWinRate - pooledOosWinRate) * 0.35;
-      const ddPenalty = maxDdMax * 0.45;
+    // In-sample net expectancy only — no win-rate bonus and no peeking at the OOS segment.
+    const score = inSampleSelectionScore(isSumR, isTradeSum, Math.max(MIN_IS_TRADES_FOR_SELECTION, precomputed.length));
 
-      score =
-        pooledOosWinRate * 0.44 +
-        pooledWinRate * 0.36 +
-        pooledExpectancyR * 40 +
-        Math.min(pooledProfitFactor ?? (pooledWins > 0 ? 4.5 : 0), 4.5) * 9 +
-        consistencyPct * 0.18 +
-        sampleBonus +
-        win70Bonus +
-        oos70Bonus -
-        overfitPenalty -
-        ddPenalty;
-    }
-
-    const pooledCalibration = fitProbabilityCalibration(allPooledSamples, timeframe);
+    pooledTimed.sort((a, b) => a.t - b.t);
+    const pooledCalibration = fitProbabilityCalibration(pooledTimed.map((x) => x.s), timeframe);
     const gateEval = evaluateVerificationGates({
       totalTrades: pooledTrades,
       wins: pooledWins,
@@ -850,9 +846,11 @@ export function buildCalibrationModelFromTradesAndLedger(
   ledger: TrackedSignalRecord[],
   timeframe: Timeframe
 ): ProbabilityCalibrationModel {
-  const samples: CalibrationSample[] = trades.map((t) => ({
-    strengthScore: t.confidence,
-    won: t.rMultiple > 0,
+  // Chronological order (oldest first) is required: the fit is scored on the newest 30 % as a holdout.
+  // BacktestResult.trades is stored newest-first, so it is re-sorted here.
+  const timed: Array<{ t: number; s: CalibrationSample }> = trades.map((t) => ({
+    t: t.entryTime,
+    s: { strengthScore: t.confidence, won: t.rMultiple > 0 },
   }));
 
   for (const sig of ledger) {
@@ -864,10 +862,12 @@ export function buildCalibrationModelFromTradesAndLedger(
       sig.status === 'TP1 VURDU' ||
       sig.status === 'TP2 VURDU' ||
       verdict === 'DOĞRU';
-    // Give real historical signals 2x empirical weight in calibration fit
-    samples.push({ strengthScore: sig.confidence, won });
-    samples.push({ strengthScore: sig.confidence, won });
+    // Each real signal counts once: duplicating rows would fake a larger sample and narrower CIs.
+    const tSec = sig.time > 1e12 ? sig.time / 1000 : sig.time;
+    timed.push({ t: tSec, s: { strengthScore: sig.confidence, won } });
   }
+  timed.sort((a, b) => a.t - b.t);
+  const samples = timed.map((x) => x.s);
 
   return fitProbabilityCalibration(samples, timeframe);
 }
@@ -1230,12 +1230,14 @@ export async function optimizeIterativeMultiTfAcrossTokens(options: {
     let oosTradeSum = 0;
     let isWinsSum = 0;
     let isTradeSum = 0;
+    let isSumR = 0;
     let expWeightedSum = 0;
     let netReturnSum = 0;
     let maxDdMax = 0;
     let winRTotal = 0;
     let lossRAbsTotal = 0;
-    const allPooledSamples: CalibrationSample[] = [];
+    // Pooled across tokens, then put in time order so the calibration holdout is the most recent period
+    const pooledTimed: Array<{ t: number; s: CalibrationSample }> = [];
 
     const perTokenAcc = new Map<
       string,
@@ -1264,7 +1266,7 @@ export async function optimizeIterativeMultiTfAcrossTokens(options: {
       const stats = simulateTradesInternal(item.symbol, item.timeframe, item.candles, confOut, cleanP);
       const res = stats.result;
       for (const t of stats.allTrades) {
-        allPooledSamples.push({ strengthScore: t.confidence, won: t.rMultiple > 0 });
+        pooledTimed.push({ t: t.entryTime, s: { strengthScore: t.confidence, won: t.rMultiple > 0 } });
       }
       pooledTrades += res.totalTrades;
       pooledWins += res.wins;
@@ -1277,6 +1279,7 @@ export async function optimizeIterativeMultiTfAcrossTokens(options: {
         oosTradeSum += stats.outCount;
         isWinsSum += stats.inWins;
         isTradeSum += stats.inCount;
+        isSumR += stats.inSumR;
         winRTotal += stats.grossWinR;
         lossRAbsTotal += stats.grossLossAbsR;
       }
@@ -1343,31 +1346,15 @@ export async function optimizeIterativeMultiTfAcrossTokens(options: {
     const avgNetReturnPct =
       precomputed.length > 0 ? Number((netReturnSum / precomputed.length).toFixed(2)) : 0;
 
-    let score = -9999;
-    if (pooledTrades >= Math.max(8, Math.floor(minTradesRequired * 0.5))) {
-      const sampleCoverage = Math.min(1, pooledTrades / Math.max(24, minTradesRequired));
-      const samplePenalty = pooledTrades < minTradesRequired ? (minTradesRequired - pooledTrades) * 1.4 : 0;
-      const consistencyPct = activeTokens > 0 ? (tokensAbove70 / activeTokens) * 100 : 0;
-      const win70Bonus = pooledWinRate >= targetWinRate ? 28 + (pooledWinRate - targetWinRate) * 0.6 : (pooledWinRate - targetWinRate) * 1.5;
-      const oos70Bonus = pooledOosWinRate >= targetWinRate ? 22 + (pooledOosWinRate - targetWinRate) * 0.5 : (pooledOosWinRate - targetWinRate) * 1.25;
-      const overfitPenalty = Math.max(0, pooledIsWinRate - pooledOosWinRate) * 0.45;
-      const ddPenalty = maxDdMax * 0.4;
+    // In-sample net expectancy only (no win-rate target bonus, no OOS peeking); see inSampleSelectionScore.
+    const score = inSampleSelectionScore(
+      isSumR,
+      isTradeSum,
+      Math.max(MIN_IS_TRADES_FOR_SELECTION, Math.floor(minTradesRequired * 0.5))
+    );
 
-      score =
-        pooledOosWinRate * 0.45 +
-        pooledWinRate * 0.4 +
-        pooledExpectancyR * 36 +
-        Math.min(pooledProfitFactor ?? (pooledWins > 0 ? 4.2 : 0), 4.2) * 8 +
-        consistencyPct * 0.2 +
-        sampleCoverage * 18 +
-        win70Bonus +
-        oos70Bonus -
-        samplePenalty -
-        overfitPenalty -
-        ddPenalty;
-    }
-
-    const pooledCalibration = fitProbabilityCalibration(allPooledSamples, primaryTimeframe);
+    pooledTimed.sort((a, b) => a.t - b.t);
+    const pooledCalibration = fitProbabilityCalibration(pooledTimed.map((x) => x.s), primaryTimeframe);
     const gateEval = evaluateVerificationGates({
       totalTrades: pooledTrades,
       wins: pooledWins,

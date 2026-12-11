@@ -136,6 +136,14 @@ export interface ProbabilityCalibrationModel {
   plattA: number;
   plattB: number;
   bins: CalibrationReliabilityBin[];
+  /**
+   * How brierScore / brierSkillScore / beatsBaseline were measured. 'HOLDOUT' = on the last 30 %
+   * of chronologically ordered samples, never seen by the fit. 'YETERSIZ' = too few samples to
+   * measure skill, so the model is never trusted. Absent on models saved before this field existed
+   * (those were scored in-sample and should be refitted).
+   */
+  skillEvaluation?: 'HOLDOUT' | 'YETERSIZ';
+  holdoutSampleCount?: number;
 }
 
 export interface SignalAuditRecord {
@@ -1240,6 +1248,8 @@ export interface BacktestResult {
   netReturnPct: number;
   inSampleWinRate: number;
   inSampleTrades?: number;
+  /** Mean net R of in-sample trades only (closed before the purge window); the only figure a selection may use. */
+  inSampleExpectancyR?: number;
   outOfSampleWinRate: number;
   outOfSampleTrades?: number;
   isInsufficientSample?: boolean;
