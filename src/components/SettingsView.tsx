@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { BookOpen, Cloud, Database, Download, Layers, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Sliders, Upload } from 'lucide-react';
+import { BookOpen, Cloud, Database, Download, Layers, LogIn, LogOut, RefreshCw, RotateCcw, Search, ShieldCheck, Sliders, Upload, HeartPulse } from 'lucide-react';
 import {
   AggressivenessProfile,
   AppSettings,
@@ -10,6 +10,7 @@ import {
   Timeframe,
 } from '../types/nexus';
 import { DataHubView } from './DataHubView';
+import { SystemHealthPanel } from './SystemHealthPanel';
 import {
   DEFAULT_SETTINGS,
   exportAllLocalData,
@@ -285,7 +286,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onGoogleSignOut,
   onManualCloudSync,
 }) => {
-  const [subTab, setSubTab] = useState<'GENERAL' | 'DATA_HUB'>('GENERAL');
+  const [subTab, setSubTab] = useState<'GENERAL' | 'DATA_HUB' | 'SYSTEM'>('GENERAL');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [guideCat, setGuideCat] = useState<GuideCategory>('TÜMÜ');
   const [guideQuery, setGuideQuery] = useState('');
@@ -400,7 +401,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="w-full space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1626] px-3.5 py-2.5">
-        <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-[#090d16] p-1 rounded-lg">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full bg-slate-100 dark:bg-[#090d16] p-1 rounded-lg">
           <button
             type="button"
             onClick={() => setSubTab('GENERAL')}
@@ -425,15 +426,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Database className="w-3.5 h-3.5" />
             <span>Veri Merkezi &amp; Bağlantı</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('SYSTEM')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              subTab === 'SYSTEM'
+                ? 'bg-white dark:bg-[#0f1626] text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <HeartPulse className="w-3.5 h-3.5" />
+            <span>Sistem Durumu</span>
+          </button>
         </div>
         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
           {subTab === 'DATA_HUB'
             ? 'Sağlayıcı sağlığı, çapraz borsa & dataset laboratuvarı'
+            : subTab === 'SYSTEM'
+            ? 'Sunucu sağlığı, bellek kullanımı & hata günlüğü'
             : 'Sinyal profili, bulut senkronizasyonu & grafik katmanları'}
         </span>
       </div>
 
-      {subTab === 'DATA_HUB' ? (
+      {subTab === 'SYSTEM' ? (
+        <SystemHealthPanel />
+      ) : subTab === 'DATA_HUB' ? (
         dataHubProps ? (
           <DataHubView {...dataHubProps} />
         ) : (

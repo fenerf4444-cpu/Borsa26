@@ -756,7 +756,7 @@ export class SignalManager {
     candles: Candle[],
     currentMarkPrice?: number
   ): { updated: TrackedSignalRecord; changed: boolean } {
-    const slRisk = computeSafeStopDistance(sig.entryPrice, sig.stopLoss, undefined);
+    const slRisk = computeSafeStopDistance(sig.entryPrice, sig.stopLoss, undefined).stopDist;
     const futureBars = candles.filter((c) => c.time > sig.time);
 
     let status = sig.status;
