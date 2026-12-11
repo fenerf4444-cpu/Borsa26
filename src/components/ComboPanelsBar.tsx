@@ -77,18 +77,50 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
     K5: true,
   });
 
+  // Combos only read CLOSED bars, so recompute only when a new bar closes (not on every live tick).
+  const closedKey = useMemo(() => {
+    let count = 0;
+    let lastTs = 0;
+    for (const c of candles ?? []) {
+      if (c.isClosed !== false) {
+        count++;
+        lastTs = c.time;
+      }
+    }
+    return `${count}:${lastTs}`;
+  }, [candles]);
+  const htfKey = useMemo(() => {
+    const list = (htfCandles ?? []).filter((c) => c.isClosed !== false);
+    return `${list.length}:${list[list.length - 1]?.time ?? 0}`;
+  }, [htfCandles]);
+
+  const [suiteError, setSuiteError] = useState<string | null>(null);
   const suite = useMemo(() => {
     if (!candles || candles.length < 40) return null;
-    return evaluateFiveCombosSuite({
-      token: symbol,
-      tf: timeframe,
-      candles,
-      htfCandles,
-      derivatives,
-    });
-  }, [symbol, timeframe, candles, htfCandles, derivatives]);
+    try {
+      return evaluateFiveCombosSuite({
+        token: symbol,
+        tf: timeframe,
+        candles,
+        htfCandles,
+        derivatives,
+      });
+    } catch (err) {
+      // A combo failure must never take the chart down with it
+      console.error('[K1-K5] kombo motoru hatası', err);
+      queueMicrotask(() => setSuiteError(err instanceof Error ? err.message : String(err)));
+      return null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, timeframe, closedKey, htfKey, derivatives]);
 
-  if (!suite) return null;
+  if (!suite) {
+    return suiteError ? (
+      <section className="rounded-xl border border-rose-300/60 dark:border-rose-900 px-3 py-2 text-[11px] font-mono text-rose-600 dark:text-rose-400">
+        K1–K5 kombo motoru bu veride hesaplanamadı: {suiteError}
+      </section>
+    ) : null;
+  }
 
   const comboSeriesMap: Record<ComboId, ComboOutput[]> = {
     K1: suite.k1,
@@ -286,6 +318,19 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
                       ))}
                     </div>
 
+                    {(last?.character || last?.riskGate) && (
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-1">
+                        <span>
+                          Karakter: <strong className="text-slate-700 dark:text-slate-200">{last?.character ?? '—'}</strong>
+                        </span>
+                        {last?.riskGate && (
+                          <span className={last.riskGate.allowed ? '' : 'text-rose-500 font-semibold'}>
+                            K0 {last.riskGate.allowed ? 'izinli' : 'kapalı'} · boyut ×{last.riskGate.sizeMult.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500 dark:text-slate-400">
                       <span>
                         Son Tetik:{' '}
@@ -302,6 +347,10 @@ export const ComboPanelsBar: React.FC<ComboPanelsBarProps> = ({
                   </div>
                 );
               })}
+          </div>
+          <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+            Kombolar gölge modda çalışır; katkıları Kalibrasyon › Katkı Matrisi ile ölçülmeden işlem sinyali sayılmaz.
+            Yatırım tavsiyesi değildir. Geçmiş performans gelecek sonucu garanti etmez.
           </div>
         </div>
       )}

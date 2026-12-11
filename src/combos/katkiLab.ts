@@ -22,8 +22,58 @@ import {
   wilsonInterval,
 } from '../calibration/stats/coreStats';
 import { DEFAULT_COST_MODEL } from '../calibration/labeling/costs';
-import { labelTripleBarrierTrades } from '../calibration/labeling/tripleBarrier';
+import { CandidateTrigger, labelTripleBarrierTrades } from '../calibration/labeling/tripleBarrier';
+import { calcATR, candlesToArrays } from '../engine/indicators';
+import { Candle } from '../types/nexus';
 import { evaluateFiveCombosSuite } from './comboEngine';
+
+/** Splits a chronologically ordered R series into contiguous time blocks for the cluster bootstrap. */
+function toTimeBlocks(values: number[], targetBlocks: number): number[][] {
+  if (values.length === 0) return [];
+  const k = Math.max(1, Math.min(targetBlocks, values.length));
+  const size = Math.ceil(values.length / k);
+  const out: number[][] = [];
+  for (let i = 0; i < values.length; i += size) out.push(values.slice(i, i + size));
+  return out;
+}
+
+interface LabelSpec {
+  barIndex: number;
+  side: 'AL' | 'SAT';
+  family: string;
+  pRaw: number;
+  regime: ComboOutput['regime'];
+  stopRef?: number;
+}
+
+function labelSpecs(
+  token: string,
+  tf: Timeframe,
+  candles: Candle[],
+  atr: ArrayLike<number>,
+  specs: LabelSpec[],
+  meta: { costModel: CostModelConfig; modelVersion: string; paramHash: string; dataHash: string; seed: number }
+): TradeRecord[] {
+  const triggers: CandidateTrigger[] = specs.map((s) => ({
+    signalBarIdx: s.barIndex,
+    side: s.side,
+    family: s.family,
+    pRaw: s.pRaw,
+    regime: s.regime,
+    customStopPrice: s.stopRef && Number.isFinite(s.stopRef) && s.stopRef > 0 ? s.stopRef : undefined,
+  }));
+  const batch = labelTripleBarrierTrades(token, tf, candles, atr, triggers, {
+    stopAtrMult: 1.5,
+    tpR: 2.0,
+    horizonBars: 24,
+    costModel: meta.costModel,
+    modelVersion: meta.modelVersion,
+    paramHash: meta.paramHash,
+    dataHash: meta.dataHash,
+    seed: meta.seed,
+  });
+  return batch.trades.filter((t) => t.outcome !== 'OPEN');
+}
 
 const ALL_COMBOS: ComboId[] = ['K1', 'K2', 'K3', 'K4', 'K5'];
 const ALL_TFS: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
@@ -178,6 +228,8 @@ export function runKatkiLabEvaluation(params: {
       if (suite.closedCandles.length < 60) continue;
 
       const len = suite.closedCandles.length;
+      const suiteArr = candlesToArrays(suite.closedCandles);
+      const suiteAtr = calcATR(suiteArr.high, suiteArr.low, suiteArr.close, 14);
       for (let i = 35; i < len; i++) {
         pooledScores.K1.push(suite.k1[i]?.score ?? 0);
         pooledScores.K2.push(suite.k2[i]?.score ?? 0);
@@ -202,6 +254,7 @@ export function runKatkiLabEvaluation(params: {
         side: 'AL' | 'SAT';
         pRaw: number;
         regime: ComboOutput['regime'];
+        stopRef?: number;
       }> = [];
 
       for (const cid of ALL_COMBOS) {
@@ -212,6 +265,7 @@ export function runKatkiLabEvaluation(params: {
           family: string;
           pRaw: number;
           regime: ComboOutput['regime'];
+          stopRef?: number;
         }> = [];
         for (let i = oosStart; i < len - 2; i++) {
           const pt = list[i];
@@ -223,63 +277,46 @@ export function runKatkiLabEvaluation(params: {
               family: cid,
               pRaw: 0.5 + Math.abs(pt.score) * 0.25,
               regime: pt.regime,
+              stopRef: pt.stopRef,
             };
             perComboSpecs.push(spec);
             allTriggerSpecs.push({ combo: cid, ...spec });
           }
         }
 
-        const labeled = labelTripleBarrierTrades({
-          token: tk,
-          tf,
-          candles: suite.closedCandles,
-          signals: perComboSpecs,
-          stopAtrMult: 1.5,
-          tpRMultiple: 2.0,
-          horizonBars: 24,
+        const labeled = labelSpecs(tk, tf, suite.closedCandles, suiteAtr, perComboSpecs, {
           costModel,
-          modelVersion: 'katki-lab-v1',
+          modelVersion: 'katki-lab-v2',
           paramHash,
           dataHash,
           seed,
-          minGapBars: 4,
         });
 
         const bucket = cellBuckets.get(`${cid}|${tf}`)!;
-        for (const tr of labeled) {
-          if (tr.outcome === 'OPEN') continue;
-          bucket.trades.push(tr);
-        }
+        for (const tr of labeled) bucket.trades.push(tr);
       }
 
       // Label pooled triggers to measure conditional lift and marginal ablation across K1..K5
-      const pooledLabeled = labelTripleBarrierTrades({
-        token: tk,
+      const pooledLabeled = labelSpecs(
+        tk,
         tf,
-        candles: suite.closedCandles,
-        signals: allTriggerSpecs.map((s) => ({
+        suite.closedCandles,
+        suiteAtr,
+        allTriggerSpecs.map((s) => ({
           barIndex: s.barIndex,
           side: s.side,
           family: s.combo,
           pRaw: s.pRaw,
           regime: s.regime,
+          stopRef: s.stopRef,
         })),
-        stopAtrMult: 1.5,
-        tpRMultiple: 2.0,
-        horizonBars: 24,
-        costModel,
-        modelVersion: 'katki-lab-ablation',
-        paramHash,
-        dataHash,
-        seed,
-        minGapBars: 4,
-      });
+        { costModel, modelVersion: 'katki-lab-ablation', paramHash, dataHash, seed }
+      );
 
       const barByTs = new Map<number, number>();
       suite.closedCandles.forEach((c, idx) => barByTs.set(c.time, idx));
 
       for (const tr of pooledLabeled) {
-        if (tr.outcome === 'OPEN') continue;
         const barIdx = barByTs.get(tr.signalBarCloseTs);
         if (barIdx === undefined) continue;
         const scores: Record<ComboId, number> = {
@@ -313,22 +350,14 @@ export function runKatkiLabEvaluation(params: {
             pRaw: 0.58,
             regime: s.regime,
           }));
-        const labeledPb = labelTripleBarrierTrades({
-          token: tk,
-          tf,
-          candles: suite.closedCandles,
-          signals: pbSigs,
-          stopAtrMult: 1.5,
-          tpRMultiple: 2.0,
-          horizonBars: 24,
+        const labeledPb = labelSpecs(tk, tf, suite.closedCandles, suiteAtr, pbSigs, {
           costModel,
-          modelVersion: 'playbook-eval-v1',
+          modelVersion: 'playbook-eval-v2',
           paramHash,
           dataHash,
           seed,
-          minGapBars: 6,
         });
-        playbookTrades[pb].push(...labeledPb.filter((t) => t.outcome !== 'OPEN'));
+        playbookTrades[pb].push(...labeledPb);
       }
     }
   }
@@ -355,11 +384,10 @@ export function runKatkiLabEvaluation(params: {
       const isolatedExp = n > 0 ? rVals.reduce((a, b) => a + b, 0) / n : 0;
       const shrunkExp = empiricalBayesShrink(isolatedExp, n, 0, 30);
       const boot = clusterBootstrapCI(
-        rVals,
-        Math.max(2, Math.min(8, Math.floor(n / 6))),
-        300,
-        0.9,
-        seed + cid.charCodeAt(1) * 31
+        toTimeBlocks(rVals, Math.max(2, Math.min(8, Math.floor(n / 6)))),
+        seed + cid.charCodeAt(1) * 31,
+        0.1,
+        300
       );
 
       let grossWin = 0;
@@ -407,11 +435,13 @@ export function runKatkiLabEvaluation(params: {
         n >= 2
           ? Math.max(
               7,
-              (trades[trades.length - 1].signalBarCloseTs - trades[0].signalBarCloseTs) / 86400
+              (Math.max(...trades.map((t) => t.signalBarCloseTs)) -
+                Math.min(...trades.map((t) => t.signalBarCloseTs))) /
+                86400
             )
           : 30;
       const annualRate = Math.max(4, (n / spanDays) * 365);
-      const reqYears = requiredYearsForPrecision(wr / 100 || 0.5, 5, annualRate);
+      const reqYears = requiredYearsForPrecision(30, 1, annualRate);
       const reqNote =
         n >= 30
           ? 'Yeterli örneklem'
@@ -451,7 +481,7 @@ export function runKatkiLabEvaluation(params: {
   );
 
   const matrix: ComboMatrixCell[] = rawCells.map((item, idx) => {
-    const fdr = qValues[idx];
+    const fdr = { significant: qValues.rejected[idx], qValue: qValues.adjustedQ[idx] };
     const { n, ciLowR, marginalDeltaBss, conditionalLiftR, shrunkExpectancyR } = item.cell;
     let status: ComboMatrixCell['status'];
     let weightAssigned = 0;
@@ -524,11 +554,10 @@ export function runKatkiLabEvaluation(params: {
     const wCi = wilsonInterval(wins, tr.length, 1.96);
     const exp = rVals.length > 0 ? rVals.reduce((a, b) => a + b, 0) / rVals.length : 0;
     const boot = clusterBootstrapCI(
-      rVals,
-      Math.max(2, Math.min(8, Math.floor(rVals.length / 6))),
-      300,
-      0.9,
-      seed + id.charCodeAt(1) * 19
+      toTimeBlocks(rVals, Math.max(2, Math.min(8, Math.floor(rVals.length / 6)))),
+      seed + id.charCodeAt(1) * 19,
+      0.1,
+      300
     );
     let gw = 0;
     let gl = 0;
@@ -550,7 +579,7 @@ export function runKatkiLabEvaluation(params: {
       p.nEff >= 15 &&
       p.ciLow > 0 &&
       p.wLow >= 45 &&
-      pbFdr[idx].significant;
+      pbFdr.rejected[idx];
     return {
       id: p.id,
       name: pbMeta[p.id].name,
@@ -562,7 +591,7 @@ export function runKatkiLabEvaluation(params: {
       expectancyR: Number(p.exp.toFixed(3)),
       ciLowR: Number(p.ciLow.toFixed(3)),
       profitFactor: p.pf,
-      fdrQValue: pbFdr[idx].qValue,
+      fdrQValue: pbFdr.adjustedQ[idx],
       promoted,
       statusText: promoted ? 'TERFİ ETTİ (Doğrulandı)' : 'Doğrulanamadı (Gölge Mod)',
     };

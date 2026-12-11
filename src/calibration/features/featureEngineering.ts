@@ -8,8 +8,10 @@ import {
 import {
   benjaminiHochbergFdr,
   clusterBootstrapCI,
+  blockBootstrapCI,
   empiricalBayesShrink,
   rollingPercentileRank,
+  rollingPercentileSeries,
   twoSampleDiffPValue,
 } from '../stats/coreStats';
 import {
@@ -74,9 +76,9 @@ export function extractCausalBarFeatureMatrix(candles: Candle[]): BarFeatureMatr
   const cmf = calcCMF(arr.high, arr.low, arr.close, arr.volume, 20);
   const bb = calcBollinger(arr.close, 20, 2.0);
 
-  const rsiRoll = rollingPercentileRank(rsi, 90);
-  const wtRoll = rollingPercentileRank(wt.wt1, 90);
-  const rvolRoll = rollingPercentileRank(rvol, 90);
+  const rsiRoll = rollingPercentileSeries(rsi, 90);
+  const wtRoll = rollingPercentileSeries(wt.wt1, 90);
+  const rvolRoll = rollingPercentileSeries(rvol, 90);
 
   for (let i = 30; i < n; i++) {
     const a = Math.max(atr[i] || 0, arr.close[i] * 0.002, 1e-9);
@@ -229,7 +231,7 @@ export function computeConditionalLiftMatrix(
       nTrig > 0 ? empiricalBayesShrink(wins, nTrig, baseWinRate, 25) * 100 : baseWinRate * 100;
     const actMean = nTrig > 0 ? activeRs.reduce((a, b) => a + b, 0) / nTrig : 0;
     const liftR = nTrig > 0 ? actMean - baseMean : 0;
-    const ci = clusterBootstrapCI(activeRs, 2, 300, seed + fIdx * 13);
+    const ci = blockBootstrapCI(activeRs, 2, 300, seed + fIdx * 13);
     const pVal = nTrig >= 8 ? twoSampleDiffPValue(activeRs, baselineRs) : 1;
 
     rows.push({
@@ -255,7 +257,7 @@ export function computeConditionalLiftMatrix(
     0.1
   );
   rows.forEach((r, idx) => {
-    r.fdrQValue = Number(fdr.qValues[idx].toFixed(4));
+    r.fdrQValue = Number(fdr.adjustedQ[idx].toFixed(4));
     r.significant = !r.insufficientSample && r.liftR > 0 && fdr.rejected[idx];
   });
 

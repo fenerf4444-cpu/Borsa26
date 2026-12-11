@@ -1,5 +1,5 @@
 import { CalibrationPhase, DriftStatusReport, TradeRecord } from '../types';
-import { clusterBootstrapCI } from '../stats/coreStats';
+import { blockBootstrapCI, clusterBootstrapCI } from '../stats/coreStats';
 
 /**
  * Population Stability Index (PSI) between reference probability distribution and current slice.
@@ -74,7 +74,7 @@ export function evaluateDriftAndKillSwitch(
 
   // Rolling 30 R CI & negative R-CUSUM tracker
   const rCur = curSlice.map((t) => t.rNet ?? 0);
-  const boot = clusterBootstrapCI(rCur, 2, 300, seed + 51);
+  const boot = blockBootstrapCI(rCur, 2, 300, seed + 51);
   const rMeanCur = rCur.reduce((a, b) => a + b, 0) / rCur.length;
 
   let cusum = 0;

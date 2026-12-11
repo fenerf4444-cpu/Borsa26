@@ -285,6 +285,27 @@ export interface ComboReasonItem {
   contributes: number;
 }
 
+/** Backtestability class of a feature: A = full history, B = partial history, C = live only. */
+export type FeatureClass = 'A' | 'B' | 'C';
+
+export interface IndicatorAuditRow {
+  id: string;
+  name: string;
+  file: string;
+  family: string;
+  featureClass: FeatureClass;
+  repaintStatus: 'TEMİZ' | 'REPAINT_TESPİT' | 'CANLI_SINIRLI';
+  maxBatchVsBarDiff: number;
+  noteTr: string;
+}
+
+/** K0 — regime & risk gate output (a regulator, never a direction). */
+export interface ComboRiskGate {
+  allowed: boolean;
+  sizeMult: number;
+  reasons: string[];
+}
+
 export interface ComboOutput {
   combo: ComboId;
   token: string;
@@ -298,6 +319,9 @@ export interface ComboOutput {
   invalidationRef?: number;
   reasons: ComboReasonItem[];
   regime: MarketRegime;
+  /** Rolling causal market character (variance ratio + lag-1 autocorrelation). */
+  character?: MarketCharacterCode;
+  riskGate?: ComboRiskGate;
   dataQuality: {
     stale: boolean;
     latencyMs: number;

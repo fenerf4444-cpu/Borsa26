@@ -155,6 +155,23 @@ export function clusterBootstrapCI(
   };
 }
 
+/**
+ * Block bootstrap on a chronologically ordered flat series: contiguous blocks of `blockSize`
+ * observations are resampled together (preserves short-range serial correlation).
+ */
+export function blockBootstrapCI(
+  values: number[],
+  blockSize: number,
+  iterations: number,
+  seed: number,
+  alpha = 0.1
+): { mean: number; low: number; high: number; pValueGtZero: number } {
+  const size = Math.max(1, Math.floor(blockSize));
+  const clusters: number[][] = [];
+  for (let i = 0; i < values.length; i += size) clusters.push(values.slice(i, i + size));
+  return clusterBootstrapCI(clusters, seed, alpha, iterations);
+}
+
 export function oneSidedMeanPValue(values: number[]): number {
   const n = values.length;
   if (n < 3) return 1;
@@ -317,16 +334,23 @@ export function rollingPercentileRank(
   return Math.max(0, Math.min(1, (belowOrEqual - 1) / (count - 1)));
 }
 
-export function medianVal(values: number[]): number {
+/** Full causal series of rolling percentile ranks (value at i uses only bars <= i). */
+export function rollingPercentileSeries(series: ArrayLike<number>, window: number): Float64Array {
+  const out = new Float64Array(series.length);
+  for (let i = 0; i < series.length; i++) out[i] = rollingPercentileRank(series, i, window);
+  return out;
+}
+
+export function medianVal(values: number[], fallback = 0): number {
   const valid = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  if (valid.length === 0) return 0;
+  if (valid.length === 0) return fallback;
   const mid = Math.floor(valid.length / 2);
   return valid.length % 2 === 1 ? valid[mid] : (valid[mid - 1] + valid[mid]) * 0.5;
 }
 
-export function quantileVal(values: number[], q: number): number {
+export function quantileVal(values: number[], q: number, fallback = 0): number {
   const valid = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  if (valid.length === 0) return 0;
+  if (valid.length === 0) return fallback;
   const p = Math.max(0, Math.min(1, q)) * (valid.length - 1);
   const lo = Math.floor(p);
   const hi = Math.ceil(p);

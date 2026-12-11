@@ -4,7 +4,7 @@ import {
   BarFeatureMatrix,
   RESEARCH_FEATURE_SPECS,
 } from '../features/featureEngineering';
-import { clusterBootstrapCI } from '../stats/coreStats';
+import { blockBootstrapCI, clusterBootstrapCI } from '../stats/coreStats';
 
 export interface StackingFitResult {
   learnedWeights: LearnedWeightRow[];
@@ -135,7 +135,7 @@ export function fitConstrainedLogisticStacker(params: {
   const nextMap: LayerWeights = { ...params.baseWeights };
 
   const tradeR = closed.map((t) => t.rNet ?? 0);
-  const bootGlobal = clusterBootstrapCI(tradeR, 2, 200, params.seed + 31);
+  const bootGlobal = blockBootstrapCI(tradeR, 2, 200, params.seed + 31);
 
   for (const fg of familyGroups) {
     if (fg.dataClass !== 'A_TAM_GEÇMİŞ') {

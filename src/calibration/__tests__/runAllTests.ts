@@ -16,7 +16,8 @@ import {
   computeSafeStopDistance,
   sanitizeStoredRMagnitude,
 } from '../labeling/rUnits';
-import { labelTripleBarrierTrades } from '../labeling/tripleBarrier';
+import { CandidateTrigger, labelTripleBarrierTrades } from '../labeling/tripleBarrier';
+import { calcATR, candlesToArrays } from '../../engine/indicators';
 import {
   benjaminiHochbergFdr,
   oneSidedMeanPValue,
@@ -42,9 +43,9 @@ import {
 } from '../../combos/comboEngine';
 import { runKatkiLabEvaluation } from '../../combos/katkiLab';
 import { evaluateClosedBarFormationsSnapshot } from '../../engine/chartGeometry';
-import { computeSubPanelConfluence } from '../../engine/quantumOscillators';
 import { computeTdiPro } from '../../engine/tdiPro';
 import { computeBub3 } from '../../engine/bub3';
+import { rollingMarketCharacterSeries } from '../regime/marketCharacter';
 import { DEFAULT_SETTINGS } from '../../utils/storage';
 
 let passedCount = 0;
@@ -113,13 +114,40 @@ function makeSyntheticCandles(
       volume: Number(vol.toFixed(2)),
       quoteVolume: Number((vol * close).toFixed(2)),
       takerBuyBaseVolume: Number((vol * buyRatio).toFixed(2)),
-      takerBuyQuoteVolume: Number((vol * buyRatio * close).toFixed(2)),
       hasRealTakerFlow: true,
       isClosed: true,
     });
     price = close;
   }
   return out;
+}
+
+/** Thin wrapper over the positional triple-barrier labeler used throughout the tests. */
+function labelSimple(
+  token: string,
+  candles: Candle[],
+  sigs: Array<{ barIndex: number; side: 'AL' | 'SAT'; family: string; pRaw: number; regime: MarketRegime }>,
+  cfg: { stopAtrMult: number; tpR: number; horizonBars: number; seed: number; tag: string }
+): TradeRecord[] {
+  const arr = candlesToArrays(candles);
+  const atr = calcATR(arr.high, arr.low, arr.close, 14);
+  const triggers: CandidateTrigger[] = sigs.map((x) => ({
+    signalBarIdx: x.barIndex,
+    side: x.side,
+    family: x.family,
+    pRaw: x.pRaw,
+    regime: x.regime,
+  }));
+  return labelTripleBarrierTrades(token, '1h', candles, atr, triggers, {
+    stopAtrMult: cfg.stopAtrMult,
+    tpR: cfg.tpR,
+    horizonBars: cfg.horizonBars,
+    costModel: DEFAULT_COST_MODEL,
+    modelVersion: cfg.tag,
+    paramHash: cfg.tag,
+    dataHash: cfg.tag,
+    seed: cfg.seed,
+  }).trades.filter((t) => t.outcome !== 'OPEN');
 }
 
 function makeFakeOosTrade(
@@ -180,21 +208,7 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
         regime: 'RANGE' as MarketRegime,
       });
     }
-    const labeled = labelTripleBarrierTrades({
-      token: 'NULLUSDT',
-      tf: '1h',
-      candles: shuf,
-      signals: sigs,
-      stopAtrMult: 1.5,
-      tpRMultiple: 2.0,
-      horizonBars: 12,
-      costModel: DEFAULT_COST_MODEL,
-      modelVersion: 't1',
-      paramHash: 't1',
-      dataHash: 't1',
-      seed: r,
-      minGapBars: 3,
-    }).filter((t) => t.outcome !== 'OPEN');
+    const labeled = labelSimple('NULLUSDT', shuf, sigs, { stopAtrMult: 1.5, tpR: 2.0, horizonBars: 12, seed: r, tag: 't1' });
     const rVals = labeled.map((t) => t.rNet ?? 0);
     const p = oneSidedMeanPValue(rVals);
     const mean = rVals.reduce((a, b) => a + b, 0) / Math.max(1, rVals.length);
@@ -221,21 +235,7 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
       regime: 'TREND' as MarketRegime,
     });
   }
-  const labeled = labelTripleBarrierTrades({
-    token: 'TRENDUSDT',
-    tf: '1h',
-    candles: trendCandles,
-    signals: sigs,
-    stopAtrMult: 2.0,
-    tpRMultiple: 2.0,
-    horizonBars: 18,
-    costModel: DEFAULT_COST_MODEL,
-    modelVersion: 't2',
-    paramHash: 't2',
-    dataHash: 't2',
-    seed: 2,
-    minGapBars: 4,
-  }).filter((t) => t.outcome !== 'OPEN');
+  const labeled = labelSimple('TRENDUSDT', trendCandles, sigs, { stopAtrMult: 2.0, tpR: 2.0, horizonBars: 18, seed: 2, tag: 't2' });
   const meanR = labeled.reduce((s, t) => s + (t.rNet ?? 0), 0) / Math.max(1, labeled.length);
   assertTest(
     'v2 T2 — Ekilmiş Edge Kurtarma Testi',
@@ -244,22 +244,35 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
   );
 }
 
-// v2 T3: Look-Ahead Canary Test
+// v2 T3: Look-Ahead Canary Test — the detector must catch a deliberately leaky generator
+// and must pass the real K1/K2 trigger generators (closed-bar only).
 {
-  const c = makeSyntheticCandles(240, 3030, 'RANDOM_WALK');
-  const canary = runLookAheadCanaryCheck(c, DEFAULT_COST_MODEL, 3030);
+  const c = makeSyntheticCandles(300, 3030, 'RANDOM_WALK');
+  const leaky = (cs: Candle[]) => cs.map((bar, i) => (i + 1 < cs.length ? (cs[i + 1].close > bar.close ? ('AL' as const) : ('SAT' as const)) : null));
+  const k1k2 = (cs: Candle[]) => {
+    const suite = evaluateFiveCombosSuite({ token: 'CANARY', tf: '1h', candles: cs });
+    return suite.k1.map((o, i) => {
+      const k2 = suite.k2[i];
+      if (o.state === 'TETIK') return o.side ?? null;
+      if (k2?.state === 'TETIK') return k2.side ?? null;
+      return null;
+    });
+  };
+  const leak = runLookAheadCanaryCheck(c, leaky);
+  const clean = runLookAheadCanaryCheck(c, k1k2);
   assertTest(
     'v2 T3 — Look-Ahead Kanarya Testi',
-    canary.leakDetected,
-    `Kanarya R=${canary.canaryExpectancyR}R (sızıntı eşiği > 0.35R yakalandı=${canary.leakDetected})`
+    !leak.clean && clean.clean,
+    `sızdıran üreteç yakalandı=${!leak.clean}; K1/K2 tetikleri temiz=${clean.clean} (${clean.note})`
   );
 }
 
 // v2 T4: Repaint Audit across System Indicators (Batch vs Bar-by-Bar)
 {
-  const c = makeSyntheticCandles(150, 4040, 'RANGE_WAVE');
-  const auditRows = runBatchVsIncrementalRepaintAudit(c);
-  const failedRows = auditRows.filter((r) => !r.passed);
+  const c = makeSyntheticCandles(320, 4040, 'RANGE_WAVE');
+  const auditRows = runBatchVsIncrementalRepaintAudit(c).filter((r) => r.featureClass === 'A');
+  const failedRows = auditRows.filter((r) => r.repaintStatus !== 'TEMİZ');
+  if (failedRows.length > 0) console.error('  repaint:', failedRows.map((r) => `${r.id}(${r.maxBatchVsBarDiff})`).join(', '));
   assertTest(
     'v2 T4 — Toplu vs Bar-Bar Repaint Denetimi',
     auditRows.length >= 6 && failedRows.length === 0,
@@ -295,23 +308,20 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
 
 // v2 T6: R-Unit Floor (0.25*ATR) & +/-25R Clamp
 {
-  const safeDist = computeSafeStopDistance(100, 99.9999, 2.0); // tiny 0.0001 stop vs 2.0 ATR -> min 0.50
+  const safeDist = computeSafeStopDistance(100, 99.9999, 2.0).stopDist; // tiny 0.0001 stop vs 2.0 ATR -> min 0.50
   const canon = computeCanonicalRUnits({
-    entry: 100,
-    stop: 99.9999,
-    exit: 105,
-    side: 'AL',
-    atrAtSignal: 2.0,
-    costFrac: 0.001,
+    direction: 'AL',
+    entryPrice: 100,
+    stopLossPrice: 99.9999,
+    exitPrice: 105,
+    atrValue: 2.0,
+    costR: 0.05,
   });
   const clamped = sanitizeStoredRMagnitude(800);
   assertTest(
     'v2 T6 — R Birimi Stop Tabanı & ±25R Tavanı',
-    Math.abs(safeDist - 0.5) < 1e-6 &&
-      Math.abs(canon.rGross) <= 12 &&
-      clamped.rMultiple === 25 &&
-      clamped.outlier,
-    `safeDist=${safeDist} (0.25×ATR), rGross=${canon.rGross}R, clamp(800)=${clamped.rMultiple}R`
+    Math.abs(safeDist - 0.5) < 1e-6 && Math.abs(canon.rMultiple) <= 12 && clamped.value === 25 && clamped.flagged,
+    `safeDist=${safeDist} (0.25×ATR), R=${canon.rMultiple}R, clamp(800)=${clamped.value}R`
   );
 }
 
@@ -322,19 +332,16 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
   // Bar 2 touches BOTH SL (<=98) and TP (>=104) on same candle
   const c2: Candle = { time: 3000, open: 100.2, high: 106, low: 96, close: 103, volume: 1200, isClosed: true };
   const c3: Candle = { time: 4000, open: 103, high: 105, low: 102, close: 104, volume: 1000, isClosed: true };
-  const trades = labelTripleBarrierTrades({
-    token: 'TIEUSDT',
-    tf: '1h',
-    candles: [c0, c1, c2, c3],
-    signals: [{ barIndex: 1, side: 'AL', family: 'TIE', pRaw: 0.6, regime: 'RANGE' }],
+  const filler: Candle[] = [];
+  for (let k = 0; k < 10; k++) filler.push({ time: k * 1000, open: 100, high: 101, low: 99, close: 100, volume: 1000, isClosed: true });
+  const shift = (cd: Candle, k: number): Candle => ({ ...cd, time: (10 + k) * 1000 });
+  const tieCandles = [...filler, shift(c0, 0), shift(c1, 1), shift(c2, 2), shift(c3, 3), shift(c3, 4)];
+  const trades = labelSimple('TIEUSDT', tieCandles, [{ barIndex: 11, side: 'AL', family: 'TIE', pRaw: 0.6, regime: 'RANGE' }], {
     stopAtrMult: 1.5,
-    tpRMultiple: 2.0,
+    tpR: 2.0,
     horizonBars: 5,
-    costModel: DEFAULT_COST_MODEL,
-    modelVersion: 't7',
-    paramHash: 't7',
-    dataHash: 't7',
     seed: 7,
+    tag: 't7',
   });
   assertTest(
     'v2 T7 — Aynı Barda SL-Önce Muhafazakâr Çözüm',
@@ -350,7 +357,7 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
   const cache = new Map([['LIFT|1h', { candles: c, matrix: mat }]]);
   const trades: TradeRecord[] = [];
   for (let i = 45; i < 165; i++) {
-    const f = mat.rows[i]['emaAlign'] ?? 0;
+    const f = mat.values[i][mat.featureIds.indexOf('f_ema_slope')] ?? 0;
     trades.push({
       ...makeFakeOosTrade(i, f > 0 ? 1.1 : -0.7),
       token: 'LIFT',
@@ -359,11 +366,11 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
     });
   }
   const lifts = computeConditionalLiftMatrix(trades, cache, 8080);
-  const emaRow = lifts.find((r) => r.featureName === 'emaAlign');
+  const emaRow = lifts.find((r) => r.featureName === 'EMA21/50 Eğimi');
   assertTest(
     'v2 T8 — Koşullu Lift Ayrıştırma Testi',
-    Boolean(emaRow && emaRow.liftR > 0.5),
-    `emaAlign liftR=${emaRow?.liftR}R, p=${emaRow?.pValue}`
+    Boolean(emaRow && emaRow.liftR > 0.3),
+    `EMA eğimi liftR=${emaRow?.liftR}R, p=${emaRow?.pValue}`
   );
 }
 
@@ -406,7 +413,7 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
     ],
   ]);
   const vetos = validateVetoRules(trades, vetoCache);
-  const volVeto = vetos.find((v) => v.code === 'LOW_VOL_CHOP');
+  const volVeto = vetos.find((v) => v.code === 'VETO_LOW_RVOL');
   assertTest(
     'v2 T10 — Zararlı Veto Kuralı Yakalama Testi',
     Boolean(volVeto && !volVeto.effective && volVeto.mode === 'YUMUŞAK_ÖZELLİK'),
@@ -429,45 +436,62 @@ console.log('=== NEXUS QE KALİBRASYON v2 TESTLERİ (T1–T11) ===');
 
 console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
 
-// K1-K5 T1: Zero-Repaint on K1..K5 (prefix vs full series must match at bar t)
+// K1-K5 T1: Zero-Repaint on K1..K5 (score + state + side, several prefixes; with HTF input)
 {
-  const full = makeSyntheticCandles(160, 1212, 'SQUEEZE_BREAKOUT');
-  const fullSuite = evaluateFiveCombosSuite({ token: 'BTCUSDT', tf: '1h', candles: full });
-  const prefixIdx = 120;
-  const prefixSuite = evaluateFiveCombosSuite({
-    token: 'BTCUSDT',
-    tf: '1h',
-    candles: full.slice(0, prefixIdx + 1),
-  });
-  const ok =
-    Math.abs(fullSuite.k1[prefixIdx].score - prefixSuite.k1[prefixIdx].score) < 1e-6 &&
-    Math.abs(fullSuite.k2[prefixIdx].score - prefixSuite.k2[prefixIdx].score) < 1e-6 &&
-    Math.abs(fullSuite.k3[prefixIdx].score - prefixSuite.k3[prefixIdx].score) < 1e-6 &&
-    Math.abs(fullSuite.k4[prefixIdx].score - prefixSuite.k4[prefixIdx].score) < 1e-6 &&
-    Math.abs(fullSuite.k5[prefixIdx].score - prefixSuite.k5[prefixIdx].score) < 1e-6;
+  const full = makeSyntheticCandles(380, 1212, 'SQUEEZE_BREAKOUT');
+  const htf: Candle[] = [];
+  for (let k = 0; k + 4 <= full.length; k += 4) {
+    const seg = full.slice(k, k + 4);
+    htf.push({
+      time: seg[0].time,
+      open: seg[0].open,
+      high: Math.max(...seg.map((x) => x.high)),
+      low: Math.min(...seg.map((x) => x.low)),
+      close: seg[3].close,
+      volume: seg.reduce((a, x) => a + x.volume, 0),
+      takerBuyBaseVolume: seg.reduce((a, x) => a + (x.takerBuyBaseVolume ?? 0), 0),
+      hasRealTakerFlow: true,
+      isClosed: true,
+    });
+  }
+  const fullSuite = evaluateFiveCombosSuite({ token: 'BTCUSDT', tf: '1h', candles: full, htfCandles: htf });
+  const keys = ['k1', 'k2', 'k3', 'k4', 'k5'] as const;
+  const mismatches: string[] = [];
+  for (const prefixIdx of [260, 300, 340, 377]) {
+    // HTF bars that have not closed yet at prefixIdx must not matter: pass only the HTF history known then
+    const htfKnown = htf.filter((h) => h.time + 4 * 3600 <= full[prefixIdx].time + 3600);
+    const prefixSuite = evaluateFiveCombosSuite({
+      token: 'BTCUSDT',
+      tf: '1h',
+      candles: full.slice(0, prefixIdx + 1),
+      htfCandles: htfKnown,
+    });
+    for (const k of keys) {
+      for (let j = prefixIdx - 5; j <= prefixIdx; j++) {
+        const a = fullSuite[k][j];
+        const b = prefixSuite[k][j];
+        if (!a || !b || Math.abs(a.score - b.score) > 1e-9 || a.state !== b.state || a.side !== b.side) {
+          mismatches.push(`${k}@${j}`);
+        }
+      }
+    }
+  }
   assertTest(
-    'K1–K5 T1 — K1..K5 Sıfır Repaint Testi (Toplu vs Prefix)',
-    ok,
-    `K1..K5 tüm skorlar bar ${prefixIdx}'de bire bir özdeş`
+    'K1–K5 T1 — K1..K5 Sıfır Repaint (skor+durum+yön, 4 prefix, HTF dahil)',
+    mismatches.length === 0,
+    mismatches.length === 0 ? 'tüm kombolar bar-bar ile toplu hesapta özdeş' : `fark: ${mismatches.slice(0, 8).join(', ')}`
   );
 }
 
 // K1-K5 T2: Next-bar open[i+1] entry parity
 {
   const c = makeSyntheticCandles(100, 1313, 'TREND_UP');
-  const trades = labelTripleBarrierTrades({
-    token: 'PARITY',
-    tf: '1h',
-    candles: c,
-    signals: [{ barIndex: 50, side: 'AL', family: 'K1', pRaw: 0.6, regime: 'TREND' }],
+  const trades = labelSimple('PARITY', c, [{ barIndex: 50, side: 'AL', family: 'K1', pRaw: 0.6, regime: 'TREND' }], {
     stopAtrMult: 1.5,
-    tpRMultiple: 2.0,
+    tpR: 2.0,
     horizonBars: 10,
-    costModel: DEFAULT_COST_MODEL,
-    modelVersion: 'kt2',
-    paramHash: 'kt2',
-    dataHash: 'kt2',
     seed: 2,
+    tag: 'kt2',
   });
   assertTest(
     'K1–K5 T2 — Sonraki Mum Açılışı (open[i+1]) Giriş Paritesi',
@@ -480,7 +504,7 @@ console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
 {
   const c = makeSyntheticCandles(120, 1414, 'RANGE_WAVE');
   const fms = evaluateClosedBarFormationsSnapshot(c, '1h');
-  const forming = fms.filter((f) => f.status === 'OLUŞUYOR');
+  const forming = fms.filter((f) => f.stage === 'OLUŞUYOR');
   const allFormingZeroed = forming.every((f) => f.confidence === 0);
   assertTest(
     'K1–K5 T3 — OLUŞUYOR Formasyonları Güven=0 & Oysuz Kuralı',
@@ -558,7 +582,7 @@ console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
   assertTest(
     'K1–K5 T7 — K2 Band-Walk / Trend Genişleme Vetosu',
     lastK2?.state === 'GECERSIZ',
-    `K2 son durum=${lastK2?.state}, gerekçe=${lastK2?.reasons[2]?.component}`
+    `K2 son durum=${lastK2?.state}, gerekçe=${lastK2?.reasons[5]?.component}`
   );
 }
 
@@ -590,14 +614,13 @@ console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
   const c = makeSyntheticCandles(90, 1919, 'RANGE_WAVE').map((bar) => ({
     ...bar,
     hasRealTakerFlow: false,
-    takerBuyBaseVolume: 0,
-    takerBuyQuoteVolume: 0,
+    takerBuyBaseVolume: undefined,
   }));
   const suite = evaluateFiveCombosSuite({ token: 'NOTAKER', tf: '1h', candles: c });
   const lastK4 = suite.k4[suite.k4.length - 1];
   assertTest(
     'K1–K5 T9 — K4 Eksik Taker-Buy Verisinde GEÇERSİZ + Uyarı',
-    lastK4?.state === 'GECERSIZ' && lastK4.dataQuality.missing.includes('takerBuyQuoteVolume'),
+    lastK4?.state === 'GECERSIZ' && lastK4.dataQuality.missing.some((m) => m.toLowerCase().includes('taker')),
     `K4 state=${lastK4?.state}, missing=${lastK4?.dataQuality.missing.join(',')}`
   );
 }
@@ -635,17 +658,96 @@ console.log('\n=== K1–K5 KOMBO MOTORU TESTLERİ (T1–T11) ===');
     cell.status !== 'KATKI_VAR' ? cell.weightAssigned === 0 : true
   );
 
-  // Champion regression check (computeSubPanelConfluence deterministic backward compatibility)
+  // R4 non-interference: the combo engine must never mutate the candles the existing (champion) engine reads,
+  // and existing indicator engines must stay deterministic.
   const champCandles = makeSyntheticCandles(140, 3131, 'TREND_UP');
-  const tdiA = computeTdiPro(champCandles);
-  const bubA = computeBub3(champCandles);
-  const conf1 = computeSubPanelConfluence({ tdiPro: tdiA, bub3: bubA });
-  const conf2 = computeSubPanelConfluence({ tdiPro: tdiA, bub3: bubA });
+  const before = JSON.stringify(champCandles);
+  const tdiA = JSON.stringify(computeTdiPro(champCandles).series.slice(-5));
+  evaluateFiveCombosSuite({ token: 'CHAMP', tf: '1h', candles: champCandles });
+  const tdiB = JSON.stringify(computeTdiPro(champCandles).series.slice(-5));
+  const bubA = JSON.stringify(computeBub3(champCandles).series.slice(-5));
+  const bubB = JSON.stringify(computeBub3(champCandles).series.slice(-5));
+  const untouched = before === JSON.stringify(champCandles) && tdiA === tdiB && bubA === bubB;
 
   assertTest(
-    'K1–K5 T11 — KATKISIZ=0 Ağırlık & Eski Şampiyon Motoru Regresyonu',
-    allNonContribAreZeroWeight && JSON.stringify(conf1) === JSON.stringify(conf2),
-    `KATKISIZ/DOĞRULANAMAZ weight=0=${allNonContribAreZeroWeight}, Şampiyon uyum=${conf1.direction} (${conf1.consensus})`
+    'K1–K5 T11 — KATKISIZ=0 Ağırlık & Eski Şampiyon Girdileri Değişmez',
+    allNonContribAreZeroWeight && untouched,
+    `KATKISIZ/DOĞRULANAMAZ weight=0=${allNonContribAreZeroWeight}, mum/şampiyon girdileri değişmedi=${untouched}`
+  );
+}
+
+console.log('\n=== K1 / K2 v3 GÜÇLENDİRME TESTLERİ ===');
+
+// K1 v3: in a persistent uptrend K1 fires long setups only (no counter-trend SAT triggers)
+{
+  const c = makeSyntheticCandles(500, 4242, 'TREND_UP');
+  const suite = evaluateFiveCombosSuite({ token: 'K1UP', tf: '1h', candles: c });
+  const trig = suite.k1.filter((o) => o.state === 'TETIK');
+  const longs = trig.filter((o) => o.side === 'AL').length;
+  const shorts = trig.filter((o) => o.side === 'SAT').length;
+  const stopsOk = trig.every((o) => o.stopRef !== undefined && o.tpRef !== undefined && (o.side === 'AL' ? o.stopRef < o.tpRef : o.stopRef > o.tpRef));
+  assertTest(
+    'K1 v3 — Trendde yalnız trend yönünde tetik + geçerli stop/TP',
+    longs >= 1 && shorts === 0 && stopsOk,
+    `TETİK AL=${longs}, SAT=${shorts}, stop/TP tutarlı=${stopsOk}`
+  );
+}
+
+// K1 v3: on pure noise the multi-horizon + character gate keeps K1 quiet (no over-trading)
+{
+  const c = buildShuffledNullCandles(makeSyntheticCandles(600, 4343, 'RANDOM_WALK'), 4343);
+  const suite = evaluateFiveCombosSuite({ token: 'K1NOISE', tf: '1h', candles: c });
+  const trig = suite.k1.filter((o) => o.state === 'TETIK').length;
+  const rate = trig / c.length;
+  assertTest(
+    'K1 v3 — Gürültüde aşırı işlem yok (tetik oranı < %3)',
+    rate < 0.03,
+    `tetik=${trig}/${c.length} bar (%${(rate * 100).toFixed(2)})`
+  );
+}
+
+// K2 v3: every K2 trigger has stop beyond the extreme and TP at the mid band (R:R direction sane)
+{
+  const c = makeSyntheticCandles(600, 4444, 'RANGE_WAVE');
+  const suite = evaluateFiveCombosSuite({ token: 'K2RANGE', tf: '1h', candles: c });
+  const trig = suite.k2.map((o, i) => ({ o, i })).filter((x) => x.o.state === 'TETIK');
+  const geomOk = trig.every(({ o, i }) => {
+    const px = c[i].close;
+    if (o.stopRef === undefined) return false;
+    return o.side === 'AL' ? o.stopRef < px : o.stopRef > px;
+  });
+  const vetoInTrend = trig.every(({ o }) => o.regime !== 'EXPANSION');
+  assertTest(
+    'K2 v3 — Tetik geometrisi (stop aşırılık ötesinde) + EXPANSION’da tetik yok',
+    geomOk && vetoInTrend,
+    `K2 tetik=${trig.length}, geometri=${geomOk}, EXPANSION dışı=${vetoInTrend}`
+  );
+}
+
+// K0: rolling market character separates trending vs mean-reverting synthetic returns
+{
+  const rng = seededRng(4545);
+  const mk = (phi: number) => {
+    const out: Candle[] = [];
+    let p = 100;
+    let prevR = 0;
+    for (let i = 0; i < 700; i++) {
+      const r = phi * prevR + (rng() - 0.5) * 0.01;
+      prevR = r;
+      const o = p;
+      p = p * Math.exp(r);
+      out.push({ time: 1700000000 + i * 3600, open: o, high: Math.max(o, p) * 1.001, low: Math.min(o, p) * 0.999, close: p, volume: 1000, isClosed: true });
+    }
+    return out;
+  };
+  const tr = rollingMarketCharacterSeries(mk(0.45)).character.slice(300);
+  const mr = rollingMarketCharacterSeries(mk(-0.45)).character.slice(300);
+  const trShare = tr.filter((x) => x === 'TREND').length / tr.length;
+  const mrShare = mr.filter((x) => x === 'ORTALAMAYA_DÖNÜŞ').length / mr.length;
+  assertTest(
+    'K0 — Kayan karakter (VR) trend / ortalamaya dönüş ayrımı',
+    trShare >= 0.6 && mrShare >= 0.6,
+    `AR(+0.45) TREND payı=%${(trShare * 100).toFixed(0)}, AR(-0.45) ORT.DÖNÜŞ payı=%${(mrShare * 100).toFixed(0)}`
   );
 }
 

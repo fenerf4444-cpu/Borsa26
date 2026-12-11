@@ -19,7 +19,8 @@ import {
 } from '../calibration/types';
 import { rollingPercentileRank } from '../calibration/stats/coreStats';
 import { classifyUtcSession } from '../calibration/labeling/costs';
-import { classifyCausalRegimeSeries } from '../calibration/regime/marketCharacter';
+import { classifyCausalRegimeSeries, rollingMarketCharacterSeries } from '../calibration/regime/marketCharacter';
+import { timeframeHours } from '../calibration/labeling/costs';
 import {
   SeriesArrays,
   calcADX,
@@ -45,7 +46,6 @@ import {
   calcWaveTrend,
   candlesToArrays,
   detectBarAbsorption,
-  detectCandlePatterns,
 } from '../engine/indicators';
 import {
   computeNqCompressionCorridor,
@@ -106,6 +106,118 @@ export function computeFamilyTanhScore(
   if (totalW <= 1e-12) return 0;
   // Scale modestly before tanh so full agreement maps crisply to ~±0.85..±0.95
   return Number(Math.tanh((weightedSum / totalW) * 1.65).toFixed(4));
+}
+
+function rollingMax(series: ArrayLike<number>, idx: number, len: number): number {
+  let m = -Infinity;
+  for (let j = Math.max(0, idx - len + 1); j <= idx; j++) if (series[j] > m) m = series[j];
+  return m;
+}
+
+function rollingMin(series: ArrayLike<number>, idx: number, len: number): number {
+  let m = Infinity;
+  for (let j = Math.max(0, idx - len + 1); j <= idx; j++) if (series[j] < m) m = series[j];
+  return m;
+}
+
+/**
+ * Causal reversal-candle detector, evaluated identically on every closed bar (no last-bar special case,
+ * so batch and bar-by-bar results match). Uses bars <= idx only.
+ * Pin bar / hammer / shooting star, engulfing, tweezer bottom/top, morning/evening star.
+ */
+export function detectReversalCandle(
+  candles: Candle[],
+  idx: number,
+  atrVal: number
+): { sign: 1 | -1 | 0; name: string } {
+  const c = candles[idx];
+  if (!c || idx < 2) return { sign: 0, name: '' };
+  const p = candles[idx - 1];
+  const pp = candles[idx - 2];
+  const range = Math.max(c.high - c.low, 1e-9);
+  const body = Math.abs(c.close - c.open);
+  const lowerWick = Math.min(c.open, c.close) - c.low;
+  const upperWick = c.high - Math.max(c.open, c.close);
+  const tol = Math.max(0.1 * atrVal, c.close * 0.0005);
+
+  // Pin bar / hammer / shooting star (needs a meaningful bar, not a doji speck)
+  if (range >= 0.6 * atrVal) {
+    if (lowerWick / range >= 0.55 && (c.close - c.low) / range >= 0.6 && lowerWick >= 2 * body) return { sign: 1, name: 'Pin Bar / Çekiç' };
+    if (upperWick / range >= 0.55 && (c.high - c.close) / range >= 0.6 && upperWick >= 2 * body) return { sign: -1, name: 'Pin Bar / Kayan Yıldız' };
+  }
+  // Engulfing
+  if (p.close < p.open && c.close > c.open && c.close >= p.open && c.open <= p.close && body > Math.abs(p.close - p.open)) {
+    return { sign: 1, name: 'Boğa Yutan' };
+  }
+  if (p.close > p.open && c.close < c.open && c.close <= p.open && c.open >= p.close && body > Math.abs(p.close - p.open)) {
+    return { sign: -1, name: 'Ayı Yutan' };
+  }
+  // Tweezer bottom / top
+  if (Math.abs(c.low - p.low) <= tol && p.close < p.open && c.close > c.open) return { sign: 1, name: 'Cımbız Dip' };
+  if (Math.abs(c.high - p.high) <= tol && p.close > p.open && c.close < c.open) return { sign: -1, name: 'Cımbız Tepe' };
+  // Morning / evening star (3 bars: strong bar, small body, strong opposite bar closing past the midpoint)
+  const ppBody = Math.abs(pp.close - pp.open);
+  const pBody = Math.abs(p.close - p.open);
+  if (pp.close < pp.open && ppBody >= 0.6 * atrVal && pBody <= 0.35 * ppBody && c.close > c.open && c.close >= (pp.open + pp.close) / 2) {
+    return { sign: 1, name: 'Sabah Yıldızı' };
+  }
+  if (pp.close > pp.open && ppBody >= 0.6 * atrVal && pBody <= 0.35 * ppBody && c.close < c.open && c.close <= (pp.open + pp.close) / 2) {
+    return { sign: -1, name: 'Akşam Yıldızı' };
+  }
+  return { sign: 0, name: '' };
+}
+
+/**
+ * Causal empirical-MAE stop estimator (spec: "stop = ampirik MAE tabanlı").
+ * Every trigger is followed for `horizon` bars; only once that window has fully CLOSED are its
+ * MAE/MFE (in ATR) recorded. The stop is the q-quantile of MAE among triggers that went on to
+ * move >= `successMfeAtr` ATR in their favour. Returns null until `minSamples` are available.
+ */
+export class CausalMaeTracker {
+  private pending: Array<{ idx: number; side: 'AL' | 'SAT' }> = [];
+  private maes: number[] = [];
+  constructor(
+    private horizon = 24,
+    private successMfeAtr = 1.5,
+    private q = 0.8,
+    private minSamples = 15
+  ) {}
+
+  open(idx: number, side: 'AL' | 'SAT'): void {
+    this.pending.push({ idx, side });
+  }
+
+  update(i: number, high: ArrayLike<number>, low: ArrayLike<number>, close: ArrayLike<number>, atr: ArrayLike<number>): void {
+    const keep: Array<{ idx: number; side: 'AL' | 'SAT' }> = [];
+    for (const p of this.pending) {
+      if (i - p.idx < this.horizon) {
+        keep.push(p);
+        continue;
+      }
+      const entry = close[p.idx];
+      const a = Math.max(atr[p.idx] || 0, entry * 0.002);
+      let mae = 0;
+      let mfe = 0;
+      for (let j = p.idx + 1; j <= p.idx + this.horizon; j++) {
+        const adverse = p.side === 'AL' ? entry - low[j] : high[j] - entry;
+        const favour = p.side === 'AL' ? high[j] - entry : entry - low[j];
+        if (adverse > mae) mae = adverse;
+        if (favour > mfe) mfe = favour;
+      }
+      if (mfe / a >= this.successMfeAtr) this.maes.push(mae / a);
+    }
+    this.pending = keep;
+  }
+
+  stopAtr(): number | null {
+    if (this.maes.length < this.minSamples) return null;
+    const sorted = [...this.maes].sort((x, y) => x - y);
+    const pos = this.q * (sorted.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    const v = sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+    return Math.max(0.8, Math.min(3.5, v));
+  }
 }
 
 export interface StructureLevelCandidate {
@@ -179,6 +291,11 @@ export function evaluateFiveCombosSuite(params: {
   squeezeMinBars?: number;
   fibAtrMult?: number;
   familyWeightsByCombo?: Partial<Record<ComboId, Record<string, number>>>;
+  /** K1 trend-composite horizons in bars (single MA type, spec v3 §9 K1). */
+  trendHorizons?: number[];
+  /** Time barrier (bars) for an open K1 / K2 idea. */
+  k1TimeBarrier?: number;
+  k2TimeBarrier?: number;
 }): ComboSuiteEvaluation {
   const {
     token,
@@ -190,6 +307,9 @@ export function evaluateFiveCombosSuite(params: {
     squeezeMinBars = 6,
     fibAtrMult = 0.35,
     familyWeightsByCombo = {},
+    trendHorizons = [10, 20, 50, 100],
+    k1TimeBarrier = 24,
+    k2TimeBarrier = 16,
   } = params;
 
   const closedCandles = candles.filter((c) => c.isClosed !== false);
@@ -316,6 +436,9 @@ export function evaluateFiveCombosSuite(params: {
   const htfArr = htfClosed.length >= 25 ? candlesToArrays(htfClosed) : null;
   const htfSt = htfArr ? calcSupertrend(htfArr.high, htfArr.low, htfArr.close, 10, 3) : null;
   let htfPtr = 0;
+  const tfBarSec = Math.round(timeframeHours(tf) * 3600);
+  const htfBarSec =
+    htfClosed.length >= 2 ? Math.max(tfBarSec, htfClosed[htfClosed.length - 1].time - htfClosed[htfClosed.length - 2].time) : tfBarSec;
 
   // Causal session-matched RVOL baseline indices
   const rvolArr = new Float64Array(n);
@@ -392,6 +515,38 @@ export function evaluateFiveCombosSuite(params: {
     pivotByConfirmIdx.set(pv.confirmedIndex, list);
   }
 
+  // ---- K0 / K1 / K2 v3 precomputation -------------------------------------------------
+  const charSeries = rollingMarketCharacterSeries(closedCandles, 200, 4);
+  // Multi-horizon trend composite inputs: ln(close / EMA_h) / ATR%  (single MA type: EMA)
+  const tcHorizons = trendHorizons;
+  const tcRaw: Float64Array[] = tcHorizons.map((h) => {
+    const ma = calcEMA(arr.close, h);
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const atrPctI = arr.close[i] > 0 ? Math.max(atr14[i], arr.close[i] * 0.001) / arr.close[i] : 0;
+      out[i] = ma[i] > 0 && atrPctI > 0 ? Math.log(arr.close[i] / ma[i]) / atrPctI : 0;
+    }
+    return out;
+  });
+  const zAbs = new Float64Array(n);
+  for (let i = 0; i < n; i++) zAbs[i] = Math.abs(kernelFusion.series[i]?.z ?? 0);
+  // HTF bias/strength (closed HTF bars only)
+  const htfEma21 = htfArr ? calcEMA(htfArr.close, 21) : null;
+  const htfEma50 = htfArr ? calcEMA(htfArr.close, 50) : null;
+  const htfAdx = htfArr ? calcADX(htfArr.high, htfArr.low, htfArr.close, 14) : null;
+
+  const k1MaeTracker = new CausalMaeTracker(k1TimeBarrier);
+  let k1Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } | null = null;
+  let k1LastPullbackIdx = -1000;
+  let k1LastPullbackDir: 1 | -1 = 1;
+  const k2MemoryBars = 6;
+  let k2Armed: { side: 'AL' | 'SAT'; armedIdx: number; extreme: number } | null = null;
+  let k2Trade: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } | null = null;
+  let k2LastDivIdx = -1000;
+  let k2LastDivSign: 1 | -1 | 0 = 0;
+  let k2LastClimaxIdx = -1000;
+  let k2LastClimaxSign: 1 | -1 | 0 = 0;
+
   const k1Out: ComboOutput[] = [];
   const k2Out: ComboOutput[] = [];
   const k3Out: ComboOutput[] = [];
@@ -420,12 +575,22 @@ export function evaluateFiveCombosSuite(params: {
     // Update HTF pointer causally
     let htfDir: 1 | -1 | 0 = 0;
     if (htfArr && htfSt) {
-      while (htfPtr + 1 < htfClosed.length && htfClosed[htfPtr + 1].time <= c.time) {
+      // An HTF bar is usable only once it has CLOSED (open + duration <= this bar's close): no look-ahead
+      while (htfPtr + 1 < htfClosed.length && htfClosed[htfPtr + 1].time + htfBarSec <= c.time + tfBarSec) {
         htfPtr++;
       }
-      if (htfClosed[htfPtr] && htfClosed[htfPtr].time <= c.time) {
+      if (htfClosed[htfPtr] && htfClosed[htfPtr].time + htfBarSec <= c.time + tfBarSec) {
         htfDir = htfSt.direction[htfPtr] >= 0 ? 1 : -1;
       }
+    }
+    let htfBias: 1 | -1 | 0 = 0;
+    let htfStrong = false;
+    if (htfDir !== 0 && htfArr && htfEma21 && htfEma50 && htfAdx) {
+      const hc = htfArr.close[htfPtr];
+      const votes = [htfDir, hc > htfEma50[htfPtr] ? 1 : -1, htfEma21[htfPtr] > htfEma50[htfPtr] ? 1 : -1];
+      const sum = votes.reduce((x, y) => x + y, 0);
+      htfBias = sum > 0 ? 1 : -1;
+      htfStrong = Math.abs(sum) === 3 && htfAdx.adx[htfPtr] >= 25;
     }
 
     // Reveal newly confirmed zones & pivots ONLY at confirmation bar i
@@ -465,7 +630,25 @@ export function evaluateFiveCombosSuite(params: {
       sessionTotal >= 12 ? sessionBelow / sessionTotal : rollingPercentileRank(rvolArr, i, win);
 
     // =========================================================================
-    // K1 — NQ TREND OMURGASI
+    // K0 — REJİM & RİSK KAPISI (yön vermez; K1/K2 için düzenleyici)
+    // =========================================================================
+    const character = charSeries.character[i];
+    const atrRankNow = atrPctRank;
+    const barBody = c.close - c.open;
+    // Vol shock: ATR in its top 5% AND a single bar moving >= 1.5 ATR (momentum-crash proxy, E10)
+    const volShockUp = atrRankNow >= 0.95 && barBody >= 1.5 * atrVal;
+    const volShockDown = atrRankNow >= 0.95 && -barBody >= 1.5 * atrVal;
+    const realizedVolRank = atrRankNow;
+    const sizeMult = Number(
+      Math.max(0.25, Math.min(1.5, realizedVolRank > 0 ? 0.5 / Math.max(0.15, realizedVolRank) : 1)).toFixed(2)
+    );
+    const riskReasons: string[] = [];
+    if (volShockUp || volShockDown) riskReasons.push(`Vol şoku (ATR %${Math.round(atrRankNow * 100)} yüzdelik, ${(Math.abs(barBody) / atrVal).toFixed(1)}×ATR bar)`);
+    if (character === 'RASTGELE') riskReasons.push('Karakter RASTGELE (VR≈1): yön komboları yüksek kanıt eşiğinde');
+    const riskGate = { allowed: !(volShockUp || volShockDown), sizeMult, reasons: riskReasons };
+
+    // =========================================================================
+    // K1 — NQ TREND OMURGASI v3 (Çok-ufuklu Trend Bileşiği + Yapısal Yön)
     // =========================================================================
     const stDir = st.direction[i] >= 0 ? 1 : -1;
     const haDir = haSt.direction[i] >= 0 ? 1 : -1;
@@ -479,95 +662,162 @@ export function evaluateFiveCombosSuite(params: {
         : ema21[i] > ema50[i]
         ? 0.5
         : -0.5;
-    const k1YönSign =
-      Math.sign(stDir + haDir + Math.sign(vecDirScore) + Math.sign(emaStackDir)) || 1;
+
+    // TrendComposite: ln(close/EMA_h)/ATR% for every horizon, percentile-normalized, then averaged
+    const tcParts: number[] = [];
+    for (let h = 0; h < tcHorizons.length; h++) {
+      tcParts.push(2 * rollingPercentileRank(tcRaw[h], i, win) - 1);
+    }
+    const trendComposite = meanArr(tcParts);
+    // Raw sign agreement across horizons (percentiles can be high even below the MA in a long bear)
+    let tcSignSum = 0;
+    for (let h = 0; h < tcHorizons.length; h++) tcSignSum += Math.sign(tcRaw[h][i]);
+    const tcSignAgree = tcSignSum / tcHorizons.length; // -1..+1
+
+    const structMean = meanArr([stDir, haDir, Math.sign(vecDirScore), Math.sign(emaStackDir)]);
+    const k1Dir: 1 | -1 = trendComposite + tcSignAgree * 0.5 + structMean >= 0 ? 1 : -1;
     const k1YonAgree = [
-      stDir === k1YönSign,
-      haDir === k1YönSign,
-      vecDirScore * k1YönSign > 0.15,
-      emaStackDir * k1YönSign > 0,
+      stDir === k1Dir,
+      haDir === k1Dir,
+      vecDirScore * k1Dir > 0.15,
+      emaStackDir * k1Dir > 0,
     ].filter(Boolean).length;
+    const tcAgrees = trendComposite * k1Dir >= 0.2 && tcSignAgree * k1Dir >= 0.5;
 
     const diSign = adxRes.diPlus[i] >= adxRes.diMinus[i] ? 1 : -1;
     const k1StrengthSigned = diSign * (2 * adxPct - 1);
     const utPt = utFusionX.series[i];
     const hullDir = hull.mhull[i] >= hull.shull[i] ? 1 : -1;
-    const pullbackBonus =
-      vecPt?.inPullbackZone || Math.abs(c.close - ema21[i]) <= 0.6 * atrVal
-        ? k1YönSign * 0.85
-        : 0;
+
+    // Pullback memory: a real retracement must have happened during the last few bars
+    const touchedPullback =
+      Boolean(vecPt?.inPullbackZone) ||
+      (k1Dir === 1 ? arr.low[i] <= ema21[i] + 0.25 * atrVal : arr.high[i] >= ema21[i] - 0.25 * atrVal) ||
+      (k1Dir === 1
+        ? rollingMax(arr.high, i, 10) - arr.low[i] >= 1.2 * atrVal
+        : arr.high[i] - rollingMin(arr.low, i, 10) >= 1.2 * atrVal);
+    if (touchedPullback) {
+      k1LastPullbackIdx = i;
+      k1LastPullbackDir = k1Dir;
+    }
+    const recentPullback = k1LastPullbackDir === k1Dir && i - k1LastPullbackIdx <= 5;
+    const timingVal = recentPullback ? k1Dir * 0.85 : 0;
 
     const k1Score = computeFamilyTanhScore(
       {
+        trendBilesigi: tcParts,
         yon: [stDir, haDir, vecDirScore, emaStackDir],
         guc: [k1StrengthSigned, diSign * Math.max(0, erNorm), diSign * (1 - 2 * chopPct)],
-        geriCekilme: [
-          pullbackBonus,
-          utPt ? utPt.fastDir : stDir,
-          hullDir,
-        ],
+        geriCekilme: [timingVal, utPt ? utPt.fastDir : stDir, hullDir],
       },
       familyWeightsByCombo.K1
     );
 
-    const k1HtfConflict =
-      (k1YönSign === 1 && htfDir === -1 && Math.abs(k1Score) < 0.72) ||
-      (k1YönSign === -1 && htfDir === 1 && Math.abs(k1Score) < 0.72);
     const adxFalling = i >= 3 && adxRes.adx[i] < adxRes.adx[i - 3];
+    const adxRising = i >= 3 && adxRes.adx[i] > adxRes.adx[i - 3];
+    const k1RegimeOk = regime === 'TREND' || regime === 'EXPANSION';
+    // Evidence gate from market character: mean-reverting => no trend setups;
+    // random walk not rejected => demand a stronger multi-horizon composite.
+    const k1CharOk =
+      character === 'TREND' ||
+      (character === 'RASTGELE' && Math.abs(trendComposite) >= 0.5);
+    const htfStrongAgainst = htfBias !== 0 && htfBias === -k1Dir && htfStrong;
+    const k1VolShockAgainst = k1Dir === 1 ? volShockDown : volShockUp;
     const k1InvalidByChop = chopPct > 0.7;
     const k1InvalidByDecay = vecPt?.phase === 'ZAYIFLAMA' && adxFalling;
-    const k1InvalidByStop =
-      (utPt &&
-        ((k1YönSign === 1 && c.close < utPt.chandelierLong) ||
-          (k1YönSign === -1 && c.close > utPt.chandelierShort))) ||
-      (k1YönSign === 1 && c.close < st.line[i] && stDir === -1 && k1State === 'AKTIF');
+    const k1StopLong = utPt?.chandelierLong ?? st.line[i];
+    const k1StopShort = utPt?.chandelierShort ?? st.line[i];
+    const k1InvalidByStop = k1Dir === 1 ? c.close < k1StopLong : c.close > k1StopShort;
 
     let nextK1State: ComboState = 'NOTR';
-    let nextK1Side: 'AL' | 'SAT' | undefined = k1YönSign > 0 ? 'AL' : 'SAT';
-    if (k1InvalidByChop || k1InvalidByDecay || k1HtfConflict || k1InvalidByStop) {
+    let nextK1Side: 'AL' | 'SAT' | undefined = k1Dir > 0 ? 'AL' : 'SAT';
+    const k1InTrade = (k1State === 'TETIK' || k1State === 'AKTIF') && k1Trade !== null;
+    let k1Reason = '';
+
+    if (k1InTrade && k1Trade) {
+      // Manage the open K1 idea: trailing stop + momentum crash + time barrier
+      const t: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } = k1Trade;
+      const trail = t.side === 'AL' ? Math.max(t.stop, k1StopLong) : Math.min(t.stop, k1StopShort);
+      t.stop = trail;
+      const stopHit = t.side === 'AL' ? c.close < trail : c.close > trail;
+      const crash = t.side === 'AL' ? volShockDown : volShockUp;
+      const timeUp = i - t.entryIdx >= k1TimeBarrier;
+      if (stopHit || crash || timeUp) {
+        nextK1State = 'CIKIS';
+        nextK1Side = t.side;
+        k1Reason = stopHit ? 'İz süren stop kapanışla kırıldı' : crash ? 'Momentum çöküşü (vol şoku)' : 'Zaman bariyeri';
+        k1Trade = null;
+      } else {
+        nextK1State = 'AKTIF';
+        nextK1Side = t.side;
+      }
+    } else if (k1InvalidByChop || k1InvalidByDecay || htfStrongAgainst || k1InvalidByStop || k1VolShockAgainst) {
       nextK1State = 'GECERSIZ';
       nextK1Side = undefined;
-    } else if (i >= 35) {
-      const k1RegimeOk = regime === 'TREND' || regime === 'EXPANSION';
+      k1Reason = k1InvalidByChop
+        ? `Choppiness %${Math.round(chopPct * 100)} > 70`
+        : k1InvalidByDecay
+        ? 'Faz ZAYIFLAMA + ADX düşüyor'
+        : htfStrongAgainst
+        ? 'Üst TF belirgin ters trend'
+        : k1VolShockAgainst
+        ? 'K0 vol şoku (ters yönde)'
+        : 'Chandelier/UT ters tarafına kapanış';
+    } else if (i >= 60) {
+      const baseOk = k1RegimeOk && k1CharOk && tcAgrees && k1YonAgree >= 3;
       const hazirOk =
-        k1RegimeOk &&
-        k1YonAgree >= 3 &&
+        baseOk &&
         adxPct >= 0.5 &&
         chopPct <= 0.4 &&
         (vecPt?.phase === 'BAŞLANGIÇ' || vecPt?.phase === 'OLGUN');
-      const pullbackTriggerBull =
-        k1YönSign === 1 &&
-        (vecPt?.inPullbackZone || arr.low[i] <= ema21[i] + 0.25 * atrVal) &&
-        c.close > c.open &&
-        c.close > ema21[i] &&
-        utPt?.fastDir === 1;
-      const pullbackTriggerBear =
-        k1YönSign === -1 &&
-        (vecPt?.inPullbackZone || arr.high[i] >= ema21[i] - 0.25 * atrVal) &&
-        c.close < c.open &&
-        c.close < ema21[i] &&
-        utPt?.fastDir === -1;
-      const trendStartFlip =
-        i > 0 && st.direction[i] !== st.direction[i - 1] && !adxFalling && k1RegimeOk;
+      // (a) pullback entry: retracement in the last 5 bars, now a closed bar resumes the trend
+      const prev = closedCandles[i - 1];
+      const resumes =
+        k1Dir === 1
+          ? c.close > c.open && c.close > prev.high && c.close > ema21[i]
+          : c.close < c.open && c.close < prev.low && c.close < ema21[i];
+      const pullbackTrigger = baseOk && recentPullback && resumes && (utPt ? utPt.fastDir === k1Dir : stDir === k1Dir);
+      // (b) trend start: Supertrend flips INTO the composite direction with rising ADX
+      const stFlipInto = st.direction[i] !== st.direction[i - 1] && stDir === k1Dir;
+      const trendStart = k1RegimeOk && k1CharOk && stFlipInto && adxRising && tcAgrees;
 
-      if (k1RegimeOk && (pullbackTriggerBull || pullbackTriggerBear || trendStartFlip)) {
+      if (pullbackTrigger || trendStart) {
         nextK1State = 'TETIK';
-        nextK1Side = stDir > 0 ? 'AL' : 'SAT';
-      } else if (
-        (k1State === 'TETIK' || k1State === 'AKTIF') &&
-        k1Side === nextK1Side &&
-        k1YonAgree >= 3 &&
-        Math.abs(k1Score) >= 0.3
-      ) {
-        nextK1State = 'AKTIF';
+        nextK1Side = k1Dir === 1 ? 'AL' : 'SAT';
+        k1Reason = pullbackTrigger ? 'Geri çekilme sonrası trend yönünde kapanış + UT teyidi' : 'Supertrend dönüşü + ADX yükseliyor';
       } else if (hazirOk) {
         nextK1State = 'HAZIR';
-      } else if (k1State === 'AKTIF') {
-        nextK1State = 'CIKIS';
+        k1Reason = 'Trend bileşiği + yapısal yön hizalı, geri çekilme bekleniyor';
       }
     }
+
+    // Stop: empirical MAE quantile of past K1 triggers (causal) when enough history, else structural
+    const k1Mae = k1MaeTracker.stopAtr();
+    const k1StructStop = nextK1Side === 'AL' ? k1StopLong : k1StopShort;
+    let k1StopRef: number | undefined;
+    let k1TpRef: number | undefined;
+    if (nextK1Side) {
+      const structDist = Math.abs(c.close - k1StructStop);
+      const dist = Math.max(0.8 * atrVal, k1Mae !== null ? k1Mae * atrVal : structDist);
+      k1StopRef = nextK1Side === 'AL' ? c.close - dist : c.close + dist;
+      k1TpRef = nextK1Side === 'AL' ? c.close + 2 * dist : c.close - 2 * dist;
+    }
+    if (nextK1State === 'TETIK' && nextK1Side && k1StopRef !== undefined) {
+      k1Trade = { side: nextK1Side, entryIdx: i, stop: k1StopRef };
+      k1MaeTracker.open(i, nextK1Side);
+    }
+    if (k1Trade && (nextK1State === 'AKTIF')) {
+      k1StopRef = k1Trade.stop;
+    }
+    k1MaeTracker.update(i, arr.high, arr.low, arr.close, atr14);
+
     k1State = nextK1State;
     k1Side = nextK1Side;
+    const k1RiskGate = {
+      allowed: riskGate.allowed && !htfStrongAgainst,
+      sizeMult: riskGate.sizeMult,
+      reasons: htfStrongAgainst ? [...riskGate.reasons, 'Üst TF ters trend'] : riskGate.reasons,
+    };
     k1Out.push({
       combo: 'K1',
       token,
@@ -576,30 +826,24 @@ export function evaluateFiveCombosSuite(params: {
       score: k1Score,
       state: k1State,
       side: k1Side,
-      stopRef:
-        k1Side === 'AL'
-          ? Math.min(utPt?.chandelierLong ?? st.line[i], c.close - 1.5 * atrVal)
-          : k1Side === 'SAT'
-          ? Math.max(utPt?.chandelierShort ?? st.line[i], c.close + 1.5 * atrVal)
-          : undefined,
-      tpRef:
-        k1Side === 'AL'
-          ? c.close + 2.5 * atrVal
-          : k1Side === 'SAT'
-          ? c.close - 2.5 * atrVal
-          : undefined,
-      invalidationRef: st.line[i],
+      stopRef: k1StopRef,
+      tpRef: k1TpRef,
+      invalidationRef: k1StructStop,
       reasons: [
-        { component: 'Supertrend+HA+Vektör', family: 'Yön', value: Number(k1YonAgree), contributes: Number((k1YonAgree / 4).toFixed(2)) },
-        { component: `ADX %${Math.round(adxPct * 100)} / Chop %${Math.round(chopPct * 100)}`, family: 'Güç', value: Number(adxRes.adx[i].toFixed(1)), contributes: Number(k1StrengthSigned.toFixed(2)) },
-        { component: vecPt?.inPullbackZone ? 'Geri Çekilme Bölgesinde' : 'Trend İçi', family: 'Zamanlama', value: Number(pullbackBonus.toFixed(2)), contributes: Number(pullbackBonus.toFixed(2)) },
+        { component: `Trend Bileşiği (${tcHorizons.join('/')} bar)`, family: 'Trend Bileşiği', value: Number(trendComposite.toFixed(2)), contributes: Number(trendComposite.toFixed(2)) },
+        { component: `Yapısal yön ${k1YonAgree}/4 (ST, HA-ST, Vektör, EMA)`, family: 'Yön', value: k1YonAgree, contributes: Number(((k1YonAgree / 4) * k1Dir).toFixed(2)) },
+        { component: `ADX %${Math.round(adxPct * 100)} · Chop %${Math.round(chopPct * 100)} · ER`, family: 'Güç', value: Number(adxRes.adx[i].toFixed(1)), contributes: Number(k1StrengthSigned.toFixed(2)) },
+        { component: recentPullback ? 'Geri çekilme görüldü (≤5 bar)' : 'Geri çekilme yok', family: 'Zamanlama', value: Number(timingVal.toFixed(2)), contributes: Number(timingVal.toFixed(2)) },
+        { component: `Karakter ${character} · ${k1Mae !== null ? `MAE stop ${k1Mae.toFixed(2)}×ATR` : 'yapısal stop'}${k1Reason ? ` · ${k1Reason}` : ''}`, family: 'K0/Risk', value: Number(charSeries.vrZ[i].toFixed(2)), contributes: 0 },
       ],
       regime,
+      character,
+      riskGate: k1RiskGate,
       dataQuality: { stale: false, latencyMs: 0, missing: [] },
     });
 
     // =========================================================================
-    // K2 — NQ DÖNÜŞ KONFLUANSI (Band-Walk Vetolu + Repaint Korumalı)
+    // K2 — NQ DÖNÜŞ KONFLUANSI v3 (Kernel-Zarf Dönüşü, Band-Walk Vetolu, Repaint Korumalı)
     // =========================================================================
     const kPt = kernelFusion.series[i];
     const zStretch = kPt?.z ?? 0;
@@ -609,52 +853,67 @@ export function evaluateFiveCombosSuite(params: {
     const bbDist = bb.upper[i] > bb.lower[i]
       ? (c.close - bb.mid[i]) / Math.max(0.5 * (bb.upper[i] - bb.lower[i]), 1e-9)
       : 0;
-    // Reversal location sign: extended above band (+z) -> negative (SAT bias); below band (-z) -> positive (AL bias)
+    // Reversal location sign: stretched above (+) => SAT bias (−); stretched below (−) => AL bias (+)
     const locNw = clampUnit(-nwDist * 0.75);
     const locKernel = clampUnit(-zStretch / 2.6);
     const locBb = clampUnit(-bbDist * 0.75);
+    const zAbsPct = rollingPercentileRank(zAbs, i, win);
 
     const tdiPt = tdiPro.series[i];
+    const tdiPrev = i > 0 ? tdiPro.series[i - 1] : undefined;
     const tdiRev = tdiPt
       ? clampUnit((50 - tdiPt.rsiPl) / 25 + (tdiPt.rsiPl > tdiPt.tsl && tdiPt.rsiPl < 42 ? 0.35 : tdiPt.rsiPl < tdiPt.tsl && tdiPt.rsiPl > 58 ? -0.35 : 0))
       : 0;
     const bubPt = bub3.series[i];
-    const bubRev = bubPt ? clampUnit(-(bubPt.value ?? 0) / 70) : 0;
+    const bubRev = bubPt ? clampUnit(-(bubPt.bub3 ?? 0) / 70) : 0;
     const wtRev = clampUnit(-wt.wt1[i] / 58);
     const stochRev = clampUnit((50 - stochRsi.k[i]) / 38);
     const compRevPt = compRev.series[i];
     const compRevScore = compRevPt ? clampUnit(-compRevPt.composite / 75) : 0;
+    const exhaustVals = [tdiRev, bubRev, wtRev, stochRev, compRevScore];
+    const exhaustBullCount = exhaustVals.filter((v) => v > 0.35).length;
+    const exhaustBearCount = exhaustVals.filter((v) => v < -0.35).length;
 
-    // Confirmed-pivot divergence + VixFix/absorption + closed candle pattern
+    // Confirmed-pivot divergence (stamped on the CONFIRMATION bar), kept alive for a few bars
     const divKind = divEventByBar.get(i);
-    const divBull = divKind === 'REG_BULL' || divKind === 'HID_BULL' || divKind === 'CVD_BULL';
-    const divBear = divKind === 'REG_BEAR' || divKind === 'HID_BEAR' || divKind === 'CVD_BEAR';
-    const divScore = divBull ? 0.9 : divBear ? -0.9 : 0;
+    if (divKind === 'REG_BULL' || divKind === 'HID_BULL' || divKind === 'CVD_BULL') {
+      k2LastDivIdx = i;
+      k2LastDivSign = 1;
+    } else if (divKind === 'REG_BEAR' || divKind === 'HID_BEAR' || divKind === 'CVD_BEAR') {
+      k2LastDivIdx = i;
+      k2LastDivSign = -1;
+    }
+    const divAge = i - k2LastDivIdx;
+    const divActive = k2LastDivSign !== 0 && divAge <= k2MemoryBars;
+    const divScore = divActive ? k2LastDivSign * 0.9 * (1 - divAge / (k2MemoryBars + 1)) : 0;
 
-    const absTag = detectBarAbsorption(arr.open, arr.high, arr.low, arr.close, rvol, i);
-    const vixBottom = rollingPercentileRank(vixFix, i, win) >= 0.85 ? 0.75 : 0;
-    const emilimScore =
-      absTag === 'BULL_ABSORB' ? 0.85 : absTag === 'BEAR_ABSORB' ? -0.85 : vixBottom;
-
-    // Closed candle pattern only for final closed bar check or single-bar pin/engulfing
+    // Climax / absorption (session-normalized RVOL climax needs a long wick in the reversal direction)
     const barRange = Math.max(c.high - c.low, 1e-9);
     const lowerWickRatio = (Math.min(c.open, c.close) - c.low) / barRange;
     const upperWickRatio = (c.high - Math.max(c.open, c.close)) / barRange;
-    const bullEngulf = i > 0 && closedCandles[i - 1].close < closedCandles[i - 1].open && c.close > c.open && c.close >= closedCandles[i - 1].open && c.open <= closedCandles[i - 1].close;
-    const bearEngulf = i > 0 && closedCandles[i - 1].close > closedCandles[i - 1].open && c.close < c.open && c.close <= closedCandles[i - 1].open && c.open >= closedCandles[i - 1].close;
-    const bullPin = lowerWickRatio >= 0.55 && (c.close - c.low) / barRange >= 0.6;
-    const bearPin = upperWickRatio >= 0.55 && (c.high - c.close) / barRange >= 0.6;
-    let candleScore = bullPin || bullEngulf ? 0.85 : bearPin || bearEngulf ? -0.85 : 0;
-    if (i === n - 1) {
-      const pat = detectCandlePatterns(closedCandles, tf);
-      if (pat?.bias === 'AL') candleScore = Math.max(candleScore, 0.85);
-      else if (pat?.bias === 'SAT') candleScore = Math.min(candleScore, -0.85);
+    const absTag = detectBarAbsorption(arr.open, arr.high, arr.low, arr.close, rvol, i);
+    const vixBottom = rollingPercentileRank(vixFix, i, win) >= 0.9;
+    const climaxBull = sessionRvolPct >= 0.9 && lowerWickRatio >= 0.45;
+    const climaxBear = sessionRvolPct >= 0.9 && upperWickRatio >= 0.45;
+    if (absTag === 'BULL_ABSORB' || vixBottom || climaxBull) {
+      k2LastClimaxIdx = i;
+      k2LastClimaxSign = 1;
+    } else if (absTag === 'BEAR_ABSORB' || climaxBear) {
+      k2LastClimaxIdx = i;
+      k2LastClimaxSign = -1;
     }
+    const climaxAge = i - k2LastClimaxIdx;
+    const climaxActive = k2LastClimaxSign !== 0 && climaxAge <= k2MemoryBars;
+    const emilimScore = climaxActive ? k2LastClimaxSign * 0.85 * (1 - climaxAge / (k2MemoryBars + 1)) : 0;
 
-    const k2Score = computeFamilyTanhScore(
+    // Causal multi-bar candle confirmation, evaluated identically on every closed bar (no last-bar special case)
+    const candleSig = detectReversalCandle(closedCandles, i, atrVal);
+    const candleScore = candleSig.sign * 0.85;
+
+    const k2ScoreRaw = computeFamilyTanhScore(
       {
         konum: [locNw, locKernel, locBb],
-        momentumTukenme: [tdiRev, bubRev, wtRev, stochRev, compRevScore],
+        momentumTukenme: exhaustVals,
         uyumsuzluk: [divScore],
         emilim: [emilimScore],
         mumTeyidi: [candleScore],
@@ -662,9 +921,8 @@ export function evaluateFiveCombosSuite(params: {
       familyWeightsByCombo.K2
     );
 
-    // Critical T7 Band-Walk & Expansion Veto:
-    // If ADX high/rising and consecutive bars close outside BB or Kernel 90% in trend direction -> NO counter-trend fade!
-    const adxRisingNow = i >= 2 && adxRes.adx[i] >= 24 && adxRes.adx[i] >= adxRes.adx[i - 2];
+    // T7 band-walk veto: ADX high & rising + consecutive closes outside the band in the trend direction
+    const adxRisingNow = i >= 2 && adxPct >= 0.6 && adxRes.adx[i] >= adxRes.adx[i - 2];
     const walkingUpper =
       i >= 1 &&
       ((c.close > bb.upper[i] && closedCandles[i - 1].close > bb.upper[i - 1]) ||
@@ -673,63 +931,108 @@ export function evaluateFiveCombosSuite(params: {
       i >= 1 &&
       ((c.close < bb.lower[i] && closedCandles[i - 1].close < bb.lower[i - 1]) ||
         (kPt && kernelFusion.series[i - 1] && c.close < kPt.lower90 && closedCandles[i - 1].close < kernelFusion.series[i - 1].lower90));
-    const bandWalkVeto = regime === 'EXPANSION' || (adxRisingNow && (walkingUpper || walkingLower));
+    const bandWalk = adxRisingNow && (walkingUpper || walkingLower);
+    const k2VolShock = volShockUp || volShockDown;
+    const bandWalkVeto = regime === 'EXPANSION' || bandWalk || k2VolShock;
+    // HTF knife-catching guard: never fade a strong higher-timeframe trend; halve the score instead
+    const k2Side0: 1 | -1 = k2ScoreRaw >= 0 ? 1 : -1;
+    const k2HtfAgainst = htfBias !== 0 && htfBias === -k2Side0 && htfStrong;
+    const k2Score = Number((k2HtfAgainst ? k2ScoreRaw * 0.5 : k2ScoreRaw).toFixed(4));
+
+    // Character gate: mean-reverting character OR range/chop regime OR a trend that is visibly ending
+    const trendEnding = vecPt?.phase === 'ZAYIFLAMA' || (adxFalling && adxPct >= 0.7);
+    const k2CharOk =
+      character === 'ORTALAMAYA_DÖNÜŞ' ||
+      regime === 'RANGE' ||
+      regime === 'CHOP' ||
+      (regime === 'TREND' && trendEnding && character !== 'TREND');
+
+    const extremeBullLoc = zAbsPct >= 0.95 && zStretch < 0 || (kPt ? c.low <= kPt.lower97 : false) || c.close <= nw.lower[i];
+    const extremeBearLoc = zAbsPct >= 0.95 && zStretch > 0 || (kPt ? c.high >= kPt.upper97 : false) || c.close >= nw.upper[i];
 
     let nextK2State: ComboState = 'NOTR';
     let nextK2Side: 'AL' | 'SAT' | undefined = k2Score > 0 ? 'AL' : k2Score < 0 ? 'SAT' : undefined;
-    if (bandWalkVeto) {
+    let k2Reason = '';
+    const k2InTrade = (k2State === 'TETIK' || k2State === 'AKTIF') && k2Trade !== null;
+
+    if (k2InTrade && k2Trade) {
+      const t: { side: 'AL' | 'SAT'; entryIdx: number; stop: number } = k2Trade;
+      const stopHit = t.side === 'AL' ? c.close < t.stop : c.close > t.stop;
+      const reachedMid = t.side === 'AL' ? c.high >= nw.mid[i] : c.low <= nw.mid[i];
+      const timeUp = i - t.entryIdx >= k2TimeBarrier;
+      if (stopHit || reachedMid || timeUp) {
+        nextK2State = 'CIKIS';
+        nextK2Side = t.side;
+        k2Reason = stopHit ? 'Stop (aşırılık ucu) kapanışla kırıldı' : reachedMid ? 'Orta banda ulaşıldı (TP1)' : 'Zaman bariyeri';
+        k2Trade = null;
+      } else {
+        nextK2State = 'AKTIF';
+        nextK2Side = t.side;
+      }
+    } else if (bandWalkVeto) {
       nextK2State = 'GECERSIZ';
       nextK2Side = undefined;
-    } else if (i >= 35) {
-      const k2RegimeOk = regime === 'RANGE' || regime === 'CHOP' || Math.abs(zStretch) >= 2.2;
-      const momExhaustBull = [tdiRev > 0.35, bubRev > 0.35, wtRev > 0.35, stochRev > 0.35, compRevScore > 0.35].filter(Boolean).length >= 2;
-      const momExhaustBear = [tdiRev < -0.35, bubRev < -0.35, wtRev < -0.35, stochRev < -0.35, compRevScore < -0.35].filter(Boolean).length >= 2;
+      k2Armed = null;
+      k2Reason = regime === 'EXPANSION' ? 'EXPANSION rejimi' : k2VolShock ? 'K0 vol şoku' : 'Bandı sürme (band walk)';
+    } else if (i >= 60) {
+      // 1) Arm a setup: extreme location + >= 2 distinct exhaustion components on the same side
+      const armBull = k2CharOk && !(htfBias === -1 && htfStrong) && extremeBullLoc && exhaustBullCount >= 2;
+      const armBear = k2CharOk && !(htfBias === 1 && htfStrong) && extremeBearLoc && exhaustBearCount >= 2;
+      if (armBull || armBear) {
+        const side: 'AL' | 'SAT' = armBull ? 'AL' : 'SAT';
+        if (!k2Armed || k2Armed.side !== side) {
+          k2Armed = { side, armedIdx: i, extreme: side === 'AL' ? c.low : c.high };
+        } else {
+          k2Armed.armedIdx = i;
+        }
+      }
+      if (k2Armed) {
+        k2Armed.extreme = k2Armed.side === 'AL' ? Math.min(k2Armed.extreme, c.low) : Math.max(k2Armed.extreme, c.high);
+        if (i - k2Armed.armedIdx > k2MemoryBars) k2Armed = null;
+      }
 
-      const reenteredBull =
-        i > 0 &&
-        ((closedCandles[i - 1].close < nw.lower[i - 1] && c.close >= nw.lower[i]) ||
-          (kPt?.reentry === 'BULL') ||
-          (closedCandles[i - 1].close < bb.lower[i - 1] && c.close >= bb.lower[i]));
-      const reenteredBear =
-        i > 0 &&
-        ((closedCandles[i - 1].close > nw.upper[i - 1] && c.close <= nw.upper[i]) ||
-          (kPt?.reentry === 'BEAR') ||
-          (closedCandles[i - 1].close > bb.upper[i - 1] && c.close <= bb.upper[i]));
-
-      const bullTetik =
-        k2RegimeOk &&
-        reenteredBull &&
-        (candleScore > 0 || (tdiPt ? tdiPt.rsiPl > tdiPt.tsl : false)) &&
-        (divBull || absTag === 'BULL_ABSORB' || vixBottom > 0);
-      const bearTetik =
-        k2RegimeOk &&
-        reenteredBear &&
-        (candleScore < 0 || (tdiPt ? tdiPt.rsiPl < tdiPt.tsl : false)) &&
-        (divBear || absTag === 'BEAR_ABSORB');
-
-      const extremeBullLoc = zStretch <= -1.65 || c.close <= nw.lower[i] || c.close <= bb.lower[i];
-      const extremeBearLoc = zStretch >= 1.65 || c.close >= nw.upper[i] || c.close >= bb.upper[i];
-
-      if (bullTetik) {
-        nextK2State = 'TETIK';
-        nextK2Side = 'AL';
-      } else if (bearTetik) {
-        nextK2State = 'TETIK';
-        nextK2Side = 'SAT';
-      } else if (
-        (k2State === 'TETIK' || k2State === 'AKTIF') &&
-        ((k2Side === 'AL' && c.close < nw.mid[i]) || (k2Side === 'SAT' && c.close > nw.mid[i]))
-      ) {
-        nextK2State = 'AKTIF';
-        nextK2Side = k2Side;
-      } else if (k2RegimeOk && ((extremeBullLoc && momExhaustBull) || (extremeBearLoc && momExhaustBear))) {
-        nextK2State = 'HAZIR';
-        nextK2Side = extremeBullLoc ? 'AL' : 'SAT';
-      } else if (k2State === 'AKTIF') {
-        nextK2State = 'CIKIS';
-        nextK2Side = k2Side;
+      if (k2Armed) {
+        const sgn = k2Armed.side === 'AL' ? 1 : -1;
+        const prevC = closedCandles[i - 1];
+        // 2) Trigger: close back INSIDE the band + candle confirmation or TDI TSL cross + (divergence OR climax/absorption)
+        const reentered =
+          sgn === 1
+            ? c.close > c.open && c.close > nw.lower[i] && c.close > bb.lower[i] && (prevC.close <= nw.lower[i - 1] || prevC.close <= bb.lower[i - 1] || (kPt?.reentry === 'BULL'))
+            : c.close < c.open && c.close < nw.upper[i] && c.close < bb.upper[i] && (prevC.close >= nw.upper[i - 1] || prevC.close >= bb.upper[i - 1] || (kPt?.reentry === 'BEAR'));
+        const tdiCross =
+          tdiPt && tdiPrev
+            ? sgn === 1
+              ? tdiPrev.rsiPl <= tdiPrev.tsl && tdiPt.rsiPl > tdiPt.tsl
+              : tdiPrev.rsiPl >= tdiPrev.tsl && tdiPt.rsiPl < tdiPt.tsl
+            : false;
+        const confirm = candleSig.sign === sgn || tdiCross;
+        const evidence = (divActive && k2LastDivSign === sgn) || (climaxActive && k2LastClimaxSign === sgn);
+        if (reentered && confirm && evidence) {
+          nextK2State = 'TETIK';
+          nextK2Side = k2Armed.side;
+          k2Reason = `Banda dönüş + ${candleSig.sign === sgn ? candleSig.name : 'TDI TSL kesişimi'} + ${divActive && k2LastDivSign === sgn ? 'onaylı uyumsuzluk' : 'klimaks/emilim'}`;
+        } else {
+          nextK2State = 'HAZIR';
+          nextK2Side = k2Armed.side;
+          k2Reason = `Aşırılık + ${sgn === 1 ? exhaustBullCount : exhaustBearCount} tükenme bileşeni; banda dönüş bekleniyor`;
+        }
       }
     }
+
+    let k2StopRef: number | undefined;
+    if (nextK2State === 'TETIK' && nextK2Side && k2Armed) {
+      const pad = 0.25 * atrVal;
+      const rawStop = nextK2Side === 'AL' ? k2Armed.extreme - pad : k2Armed.extreme + pad;
+      const minDist = 0.5 * atrVal;
+      k2StopRef = nextK2Side === 'AL' ? Math.min(rawStop, c.close - minDist) : Math.max(rawStop, c.close + minDist);
+      k2Trade = { side: nextK2Side, entryIdx: i, stop: k2StopRef };
+      k2Armed = null;
+    } else if (k2Trade && nextK2State === 'AKTIF') {
+      k2StopRef = k2Trade.stop;
+    } else if (k2Armed && nextK2State === 'HAZIR') {
+      k2StopRef = k2Armed.side === 'AL' ? k2Armed.extreme - 0.25 * atrVal : k2Armed.extreme + 0.25 * atrVal;
+    }
+
     k2State = nextK2State;
     k2Side = nextK2Side;
     k2Out.push({
@@ -740,17 +1043,24 @@ export function evaluateFiveCombosSuite(params: {
       score: k2Score,
       state: k2State,
       side: k2Side,
-      stopRef:
-        k2Side === 'AL' ? c.low - 0.8 * atrVal : k2Side === 'SAT' ? c.high + 0.8 * atrVal : undefined,
-      tpRef: nw.mid[i],
-      invalidationRef:
-        k2Side === 'AL' ? c.low - 0.8 * atrVal : k2Side === 'SAT' ? c.high + 0.8 * atrVal : undefined,
+      stopRef: k2StopRef,
+      tpRef: k2Side ? nw.mid[i] : undefined,
+      invalidationRef: k2StopRef,
       reasons: [
-        { component: `Kernel Z=${zStretch.toFixed(2)} / NW`, family: 'Konum', value: Number(locKernel.toFixed(2)), contributes: Number(locKernel.toFixed(2)) },
-        { component: `TDI/BUB3/WT Tükenme`, family: 'Momentum', value: Number(tdiRev.toFixed(2)), contributes: Number(meanArr([tdiRev, bubRev, wtRev]).toFixed(2)) },
-        { component: bandWalkVeto ? 'Band-Walk Vetosu (Trend Genişlemesi)' : divKind ?? 'Mum/Emilim', family: 'Veto/Teyit', value: Number(candleScore.toFixed(2)), contributes: Number(emilimScore.toFixed(2)) },
+        { component: `Kernel Z=${zStretch.toFixed(2)} (|Z| %${Math.round(zAbsPct * 100)}) · NW/BB`, family: 'Konum', value: Number(locKernel.toFixed(2)), contributes: Number(meanArr([locNw, locKernel, locBb]).toFixed(2)) },
+        { component: `Tükenme AL ${exhaustBullCount}/5 · SAT ${exhaustBearCount}/5 (TDI/BUB3/WT/StochRSI/Bileşik)`, family: 'Momentum Tükenmesi', value: Number(meanArr(exhaustVals).toFixed(2)), contributes: Number(meanArr(exhaustVals).toFixed(2)) },
+        { component: divActive ? `Onaylı uyumsuzluk (${divAge} bar önce)` : 'Uyumsuzluk yok', family: 'Uyumsuzluk', value: Number(divScore.toFixed(2)), contributes: Number(divScore.toFixed(2)) },
+        { component: climaxActive ? `Klimaks/emilim (${climaxAge} bar önce)` : 'Klimaks yok', family: 'Emilim', value: Number(emilimScore.toFixed(2)), contributes: Number(emilimScore.toFixed(2)) },
+        { component: candleSig.sign !== 0 ? candleSig.name : 'Mum teyidi yok', family: 'Mum Teyidi', value: candleSig.sign, contributes: Number(candleScore.toFixed(2)) },
+        { component: `Karakter ${character}${k2HtfAgainst ? ' · Üst TF ters (skor ½)' : ''}${k2Reason ? ` · ${k2Reason}` : ''}`, family: 'K0/Veto', value: Number(charSeries.vrZ[i].toFixed(2)), contributes: 0 },
       ],
       regime,
+      character,
+      riskGate: {
+        allowed: riskGate.allowed && !bandWalkVeto,
+        sizeMult: riskGate.sizeMult,
+        reasons: bandWalk ? [...riskGate.reasons, 'Band walk'] : riskGate.reasons,
+      },
       dataQuality: { stale: false, latencyMs: 0, missing: [] },
     });
 

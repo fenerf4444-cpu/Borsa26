@@ -56,12 +56,12 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
   const inventorySummary = useMemo(() => summarizeInventoryCoverage(), []);
 
   const handleRunRepaintAudit = () => {
-    const sample = candles.filter((c) => c.isClosed !== false).slice(-140);
-    if (sample.length < 70) {
-      setErrorMsg('Repaint denetimi için en az 70 kapanmış mum gerekli.');
+    const sample = candles.filter((c) => c.isClosed !== false).slice(-320);
+    if (sample.length < 260) {
+      setErrorMsg('Repaint denetimi için en az 260 kapanmış mum gerekli.');
       return;
     }
-    const rows = runBatchVsIncrementalRepaintAudit(sample);
+    const rows = runBatchVsIncrementalRepaintAudit(sample, timeframe);
     setRepaintAuditRows(rows);
   };
 
@@ -80,7 +80,7 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
           ? [symbol]
           : universeMode === 'TOP_6'
           ? Array.from(new Set([symbol, 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'])).slice(0, 6)
-          : await selectActiveTopUniverse(20);
+          : (await selectActiveTopUniverse(20)).symbols;
 
       const fallbackSymbols =
         targetSymbols.length > 0
@@ -104,7 +104,7 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
           } else {
             try {
               const fetched = await fetchPaginatedFuturesCandles(tk, tf, maxBarsPerTf);
-              historyMap[tk][tf] = fetched;
+              historyMap[tk][tf] = fetched.candles;
             } catch {
               // On offline sandbox / fetch block, keep active symbol candles if available
               if (tk === symbol && tf === timeframe) {
@@ -1047,9 +1047,9 @@ export const ResearchCalibrationLab: React.FC<ResearchCalibrationLabProps> = ({
                     {repaintAuditRows.map((row) => (
                       <tr key={row.id}>
                         <td className="px-3 py-1.5 font-semibold">{row.name}</td>
-                        <td className="px-2 py-1.5 text-right">{row.maxAbsDiff}</td>
-                        <td className={`px-3 py-1.5 text-right font-bold ${row.passed ? 'text-emerald-500' : 'text-rose-500'}`}>
-                          {row.passed ? 'GEÇTİ (0 Repaint)' : 'FARK VAR'}
+                        <td className="px-2 py-1.5 text-right">{row.maxBatchVsBarDiff}</td>
+                        <td className={`px-3 py-1.5 text-right font-bold ${row.repaintStatus === 'REPAINT_TESPİT' ? 'text-rose-500' : 'text-emerald-500'}`}>
+                          {row.repaintStatus === 'TEMİZ' ? 'GEÇTİ (0 Repaint)' : row.repaintStatus === 'CANLI_SINIRLI' ? 'CANLI / SINIRLI' : 'FARK VAR'}
                         </td>
                       </tr>
                     ))}
