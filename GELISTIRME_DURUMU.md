@@ -18,3 +18,10 @@
 ## Bilinen Kısıtlar (Render Free)
 - Render Free disk geçicidir; sunucu yeniden başladığında yerel `positions.json` sıfırlanabilir. Uyumayan ve kalıcı diskli kurulum için bkz. `docs/BARINDIRMA.md` (Oracle Always Free + Docker).
 - Başlangıç şifresi kısa olduğu için giriş sonrası **Sağlayıcılar & Güvenlik** sekmesinden güçlü şifreye geçilmesi önerilir.
+
+### Scalp Tarayıcı (K1–K5, 100 coin, tüm zaman dilimleri)
+- Yeni **SCALP** sekmesi (`src/components/ScalpScannerView.tsx`, `src/scalp/*`): Binance Futures'ta 24s hacme göre ilk 50/100 coin × 1dk/5dk/15dk/30dk/1s/4s, K1–K5 birleşik sinyali (`fuseComboSeries`) ile taranır. Yalnız kapanmış mum; canlı giriş emir defterinden (AL=ask, SAT=bid).
+- Her kurulumda: giriş, stop, hedef, brüt/net R:R, maliyet (R ve %), spread, sinyal yaşı, tetikleyen/destekleyen kombo, üst TF durumu, çoklu TF uyumu, 0,5R/1R/kombo hedef merdiveni (net R), zaman-stop geri sayımı. Kriter yoksa dürüst "kurulum yok" ve eleme sayıları.
+- Kota: tarayıcıdan doğrudan Binance (CORS engelinde sunucu proxy'si), dakikada 900 ağırlık bütçesi, 4 eşzamanlı istek, 429/418'de Retry-After kadar durma, artımlı yenileme (yeni mum kapanmadıysa istek yok, kapandıysa ağırlık 1'lik küçük istek). Hesaplar Web Worker havuzunda; sunucuya CPU yükü yok.
+- Dürüstlük: kazanma oranı/olasılık yok. "Geçmiş tetik yeniden oynatma" tablosu (sonraki açılıştan giriş, stop önce, maliyet dahil, ayar yok) ve cihazda tutulan canlı **Scalp defteri** ölçülmüş net R gösterir; 30 işlemden azı "yetersiz örneklem".
+- Test: `npm run test:scalp`.
