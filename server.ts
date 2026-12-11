@@ -12,8 +12,10 @@ import {
   DeterministicAction,
   validateCommanderLlmResponse,
   enforceDeepAnalysisVerdict,
+  collectDeepAnalysisPriceRefs,
+  hasDirectionalAdvice,
 } from './server/intelligence/commanderValidator';
-import { checkNumericGrounding, collectReferenceNumbers } from './server/intelligence/numericGrounding';
+import { checkNumericGrounding } from './server/intelligence/numericGrounding';
 import { registerAiCommanderRoutes } from './server/ai/routes';
 import { resolveCommanderQuery } from './server/intelligence/intent';
 import { runOpportunityScan, ScanCandidate } from './server/intelligence/scanner';
@@ -800,10 +802,19 @@ export async function startServer() {
         const guard = enforceDeepAnalysisVerdict(parsed?.overallVerdict, finalClass, Boolean(quantDesk.skepticVeto));
         parsed.overallVerdict = guard.verdict;
         parsed.confidenceScore = Math.max(0, Math.min(100, Math.round(confidence)));
-        const refs = collectReferenceNumbers(promptText);
+        // Only real price levels from the request count as references (scores like "/100" must not ground "$100")
+        const refs = collectDeepAnalysisPriceRefs(body);
+        const temporal = parsed?.temporalAnalysis && typeof parsed.temporalAnalysis === 'object' ? parsed.temporalAnalysis : {};
+        const temporalText = ['shortTerm', 'mediumTerm', 'longTerm']
+          .map((k) => {
+            const t = temporal[k];
+            return t && typeof t === 'object' ? `${String(t.title ?? '')} ${String(t.summary ?? '')}` : '';
+          })
+          .join(' \n ');
         const textFields = ['headline', 'executiveSummary', 'indicatorSynthesis', 'fibonacciAndStructure', 'macroAndWhaleImpact', 'actionPlan']
           .map((k) => (typeof parsed?.[k] === 'string' ? parsed[k] : ''))
           .concat(Array.isArray(parsed?.riskWarnings) ? parsed.riskWarnings.map(String) : [])
+          .concat([temporalText])
           .join(' \n ');
         const grounding = checkNumericGrounding(textFields, refs);
         const warnings: string[] = Array.isArray(parsed.riskWarnings) ? parsed.riskWarnings.map(String) : [];
@@ -812,6 +823,19 @@ export async function startServer() {
           warnings.unshift(`Doğrulanamayan sayı: AI metnindeki ${grounding.ungrounded.join(', ')} motor verisinde yok — bu seviyeleri kullanmayın.`);
         }
         parsed.riskWarnings = warnings.slice(0, 5);
+        // When the shown verdict is BEKLE, the headline / summary / plan may not carry an AL/SAT call either
+        if (guard.verdict === 'BEKLE') {
+          const actionText = ['headline', 'executiveSummary', 'actionPlan']
+            .map((k) => (typeof parsed?.[k] === 'string' ? parsed[k] : ''))
+            .join(' \n ');
+          if (guard.verdictAdjusted || hasDirectionalAdvice(actionText)) {
+            parsed.headline = `${symbol} ${timeframe}: BEKLE — motor kararı ${finalClass}`;
+            parsed.executiveSummary = `Şu an işlem yok. Motor kararı ${finalClass}${
+              quantDesk.skepticVeto ? ' ve skeptic veto aktif' : ''
+            }; AI yorumu bu kararı aşamaz.`;
+            parsed.actionPlan = 'Yeni pozisyon açma. Motor AL veya SAT verene kadar bekle; seviyeler için motorun işlem planına bak.';
+          }
+        }
         return res.json({
           ok: true,
           analysis: parsed,

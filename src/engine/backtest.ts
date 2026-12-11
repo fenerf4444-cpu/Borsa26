@@ -348,6 +348,7 @@ function simulateTradesInternal(
     netReturnPct: Number((equity - 100).toFixed(2)),
     inSampleWinRate: roundedIsWr,
     inSampleTrades: inTrades.length,
+    inSampleExpectancyR: inTrades.length > 0 ? Number((inSumR / inTrades.length).toFixed(3)) : 0,
     outOfSampleWinRate: roundedOosWr,
     outOfSampleTrades: outTrades.length,
     isInsufficientSample: gateEval.isInsufficientSample,

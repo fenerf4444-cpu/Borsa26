@@ -1248,6 +1248,8 @@ export interface BacktestResult {
   netReturnPct: number;
   inSampleWinRate: number;
   inSampleTrades?: number;
+  /** Mean net R of in-sample trades only (closed before the purge window); the only figure a selection may use. */
+  inSampleExpectancyR?: number;
   outOfSampleWinRate: number;
   outOfSampleTrades?: number;
   isInsufficientSample?: boolean;

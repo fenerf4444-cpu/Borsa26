@@ -139,7 +139,7 @@ açıyordu.
    ölçmeden K3 ve K5 birleşik sinyalde destek/karşı oy verebilir ama tek başına AL/SAT açamaz.
    Katkı ölçümü "KATKI_VAR" derse yeniden açabilir.
 
-Testler: `npm run test:calibration` → 36/36 (6 yeni test).
+Testler: `npm run test:calibration` → 37/37 (7 yeni test).
 
 ## Değiştirilmeyenler ve açık kalanlar
 

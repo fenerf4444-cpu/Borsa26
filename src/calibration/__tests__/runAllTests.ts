@@ -56,7 +56,11 @@ import {
   predictCalibratedProbability,
 } from '../../engine/adaptiveV3/probabilityModel';
 import { inSampleSelectionScore } from '../../engine/backtest';
-import { enforceDeepAnalysisVerdict } from '../../../server/intelligence/commanderValidator';
+import {
+  collectDeepAnalysisPriceRefs,
+  enforceDeepAnalysisVerdict,
+  hasDirectionalAdvice,
+} from '../../../server/intelligence/commanderValidator';
 import { checkNumericGrounding, collectReferenceNumbers } from '../../../server/intelligence/numericGrounding';
 import { hasProbabilityClaim } from '../../../server/intelligence/commander';
 
@@ -915,6 +919,20 @@ console.log('\n=== SİNYAL GÜVENİLİRLİĞİ DENETİMİ TESTLERİ ===');
     'Birleşik sinyal — ölçülmemiş K5 tek başına AL/SAT açamaz, Katkı ölçümüyle açabilir',
     prior.state !== 'AL' && measured.state === 'AL',
     `öncül ağırlık=${prior.state}, ölçülmüş K5=${measured.state}`
+  );
+}
+
+// Deep analysis: only real price fields ground a quoted level; BEKLE text may not carry an AL/SAT call
+{
+  const refs = collectDeepAnalysisPriceRefs({ price: 83509, unifiedScore: 100, tradePlan: { entry: 83509, stopLoss: 82100, tp1: 84450 } });
+  const scoreNotPrice = checkNumericGrounding('Hedef $100', refs);
+  const planOk = checkNumericGrounding('Stop $82,100, TP1 $84,450', refs);
+  const advice = hasDirectionalAdvice('Şimdi AL, stop 82100') && hasDirectionalAdvice('GÜÇLÜ SAT bölgesi');
+  const prose = !hasDirectionalAdvice('TP1 seviyesinde kâr al; satış baskısı azalıyor, bekle.');
+  assertTest(
+    'AI derin analiz — skor sayıları fiyat sayılmaz, BEKLE metninde AL/SAT çağrısı yakalanır',
+    !scoreNotPrice.ok && planOk.ok && advice && prose,
+    `$100 (skor)=${scoreNotPrice.ok ? 'kabul' : 'red'}, plan seviyeleri=${planOk.ok}, AL/SAT çağrısı=${advice}, düz metin yanlış pozitif yok=${prose}`
   );
 }
 

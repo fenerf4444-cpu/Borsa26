@@ -317,3 +317,34 @@ export function enforceDeepAnalysisVerdict(
         : `AI "${llm}" ile motor kararını (${ceiling}) güçlendiremez`,
   };
 }
+
+/**
+ * Directional trade advice written in capitals (AL, SAT, LONG, SHORT, ...). Case-sensitive on purpose:
+ * Turkish prose such as "kâr al" or "satış baskısı" is description, not a trade call.
+ */
+export function hasDirectionalAdvice(text: string): boolean {
+  return /(^|[^A-ZÇĞİÖŞÜ_])(GÜÇLÜ AL|GÜÇLÜ SAT|AL|SAT|LONG|SHORT|AL_ADAYI|SAT_ADAYI)(?![A-ZÇĞİÖŞÜa-zçğıöşü_])/.test(text);
+}
+
+/** Price-type numbers handed to the deep-analysis model: the only levels its text may quote. */
+export function collectDeepAnalysisPriceRefs(body: Record<string, unknown>): number[] {
+  const out: number[] = [];
+  const add = (v: unknown) => {
+    const n = Number(v);
+    if (v !== null && v !== undefined && v !== '' && Number.isFinite(n) && n > 0) out.push(n);
+  };
+  const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
+  add(body.price);
+  const plan = obj(body.tradePlan);
+  for (const k of ['entry', 'stopLoss', 'tp1', 'tp2', 'tp3', 'retestZoneLow', 'retestZoneHigh']) add(plan[k]);
+  const geo = obj(body.geometry);
+  for (const k of ['goldenZoneBottom', 'goldenZoneTop', 'pivotPrice', 'r1Price', 's1Price']) add(geo[k]);
+  if (Array.isArray(body.formations)) {
+    for (const f of body.formations.slice(0, 6)) {
+      add(obj(f).triggerPrice);
+      add(obj(f).targetPrice);
+    }
+  }
+  add(obj(obj(body.macro)).dxyPrice);
+  return out;
+}

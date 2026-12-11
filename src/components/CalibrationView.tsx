@@ -688,10 +688,12 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           finalThreshold,
           macroBiasNorm
         );
-        // Compare on net expectancy after costs (R), not win rate: a high win rate with small
-        // targets can still lose money. Needs a real sample on both sides.
-        const aiScore = afterBt.totalTrades >= 10 ? afterBt.expectancyR : -999;
-        const wfScore = wfBest.result.totalTrades >= 10 ? wfBest.result.expectancyR : -999;
+        // Compare on IN-SAMPLE net expectancy after costs (R) only: neither win rate (small targets can
+        // win often and still lose money) nor the OOS period, which must stay an untouched test.
+        const isScore = (r: BacktestResult) =>
+          (r.inSampleTrades ?? 0) >= 10 && r.inSampleExpectancyR !== undefined ? r.inSampleExpectancyR : -999;
+        const aiScore = isScore(afterBt);
+        const wfScore = isScore(wfBest.result);
 
         if (wfScore > aiScore + 0.05) {
           finalWeights = { ...wfBest.bestWeights };
