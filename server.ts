@@ -16,6 +16,7 @@ import { registerAiCommanderRoutes } from './server/ai/routes';
 import { resolveCommanderQuery } from './server/intelligence/intent';
 import { runOpportunityScan, ScanCandidate } from './server/intelligence/scanner';
 import { loadAuthRuntimeConfig, setupAuthGate } from './server/auth/gate';
+import { installProcessGuards, makeAsyncSafe, memorySnapshotMb } from './server/http/resilience';
 import {
   ArchiveIngestRequestSchema,
   ChartVisionRequestSchema,
@@ -180,6 +181,7 @@ interface HostCircuitState {
 }
 
 const responseCache = new Map<string, CacheEntry>();
+const MAX_RESPONSE_CACHE_ENTRIES = Number(process.env.PROXY_CACHE_MAX_ENTRIES) || 1500;
 const backoffUntil = new Map<string, number>();
 const hostCircuit = new Map<string, HostCircuitState>();
 const inFlightProxy = new Map<string, Promise<CacheEntry>>();
@@ -304,6 +306,14 @@ async function fetchUpstreamCached(target: URL, rawUrl: string): Promise<{ entry
         expiresAt: fetchedAt + getTtlMs(target),
         usedWeight,
       };
+      if (responseCache.size >= MAX_RESPONSE_CACHE_ENTRIES) {
+        // Map keeps insertion order: drop the oldest ~10% to stay inside Render Free memory.
+        let toDrop = Math.ceil(MAX_RESPONSE_CACHE_ENTRIES / 10);
+        for (const key of responseCache.keys()) {
+          responseCache.delete(key);
+          if (--toDrop <= 0) break;
+        }
+      }
       responseCache.set(rawUrl, entry);
       return entry;
     }
@@ -345,6 +355,7 @@ async function fetchUpstreamCached(target: URL, rawUrl: string): Promise<{ entry
 }
 
 export async function startServer() {
+  installProcessGuards();
   // Periodically prune expired cache entries
   setInterval(() => {
     const now = Date.now();
@@ -356,12 +367,12 @@ export async function startServer() {
   }, 60 * 1000).unref();
 
   const app = express();
-  // Behind a reverse proxy (Caddy on the Oracle VM) req.ip would otherwise be
-  // the proxy's address for everyone, so login lockouts would hit all users.
+  makeAsyncSafe(app);
+  // One proxy hop (Render's router or Caddy on the Oracle VM) by default so
+  // req.ip is the real client and login lockouts don't hit everyone at once.
+  // TRUST_PROXY can override it (a hop count or an Express trust-proxy value).
   const trustProxy = process.env.TRUST_PROXY?.trim();
-  if (trustProxy) {
-    app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
-  }
+  app.set('trust proxy', trustProxy ? (/^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy) : 1);
   app.use(express.json({ limit: '2mb' }));
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -385,6 +396,7 @@ export async function startServer() {
       uptime: Math.floor(process.uptime()),
       cacheEntries: responseCache.size,
       activeUpstreamCount,
+      memory: memorySnapshotMb(),
       strategyVersion: NEXUS_CONFIG.strategyVersion,
       timestamp: Date.now(),
     });
@@ -1674,8 +1686,29 @@ export async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders(res, filePath) {
+          // Hashed build assets never change: cache them for a year so a cold Render
+          // start only has to serve index.html. index.html itself must always revalidate
+          // so a redeploy is picked up immediately.
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      // A missing hashed asset (old tab after a redeploy) must 404, not return index.html,
+      // otherwise the browser tries to execute HTML as JavaScript.
+      if (req.path.startsWith('/assets/') || /\.(js|css|map|png|svg|woff2?)$/.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);
@@ -1686,9 +1719,20 @@ export async function startServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`NEXUS QE server listening on http://0.0.0.0:${port}`);
   });
+  // Render's proxy keeps connections open ~60s; keep ours longer to avoid sporadic 502s.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const shutdown = (signal: string) => {
+    console.log(`[nexus] ${signal} received, closing server gracefully`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 8000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 const isMainModule =
@@ -1698,23 +1742,6 @@ const isMainModule =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isMainModule) {
-  // Process-level guards: a stray rejected promise (e.g. an upstream fetch
-  // timing out inside a background scan) must not take the whole app down.
-  process.on('unhandledRejection', (reason) => {
-    console.error('[guard] unhandledRejection:', reason);
-  });
-  // An uncaught exception leaves state unknown: log it and exit so the
-  // supervisor (Docker restart policy / Render) starts a clean process.
-  process.on('uncaughtException', (err) => {
-    console.error('[guard] uncaughtException, restarting:', err);
-    setTimeout(() => process.exit(1), 250).unref();
-  });
-  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-    process.once(signal, () => {
-      console.log(`[guard] ${signal} received, shutting down.`);
-      process.exit(0);
-    });
-  }
   startServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exit(1);

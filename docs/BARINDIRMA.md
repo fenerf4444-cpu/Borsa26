@@ -51,7 +51,10 @@ Notlar
   Bekçi ve tarayıcı sürekli çalıştığı için bu genelde sorun olmaz; yine de hesabınıza ayda bir giriş yapın.
 - Konteyner çökerse Docker otomatik yeniden başlatır (`restart: unless-stopped` + sağlık kontrolü).
 
-## B) Hızlı geçici çözüm: Render'ı uyanık tutmak (5 dk)
+## B) Render'da kalırsanız: uyanık tutma
+
+Depoda `.github/workflows/keep-alive.yml` görevi zaten var; `/api/health` adresine 10 dakikada bir
+istek atar. GitHub zamanlanmış görevleri yoğunlukta 15 dakikadan fazla gecikebildiği için ek güvence olarak:
 
 1. https://cron-job.org veya https://uptimerobot.com üzerinde ücretsiz hesap açın.
 2. Yeni izleyici: `https://borsa26.onrender.com/api/health`, her **10 dakikada** bir (GET).
@@ -60,9 +63,13 @@ Notlar
 
 Bu yöntem uyumayı çözer ama Render'ın geçici diski nedeniyle her yeniden dağıtımda pozisyonlar yine sıfırlanır.
 
+Oracle'a geçtikten sonra GitHub → Settings → Secrets and variables → Actions → Variables altında
+`KEEPALIVE_URL` değişkenini `https://<alan-adınız>/api/health` yapın ya da Actions sekmesinden
+"Keep Render awake" görevini devre dışı bırakın.
+
 ## Ortam değişkenleri (yeni)
 
 | Değişken | Açıklama |
 |---|---|
 | `NEXUS_DATA_DIR` | Pozisyon/alarm/kalibrasyon/veri seti klasörü. Varsayılan `./nexus-data`; Docker'da `/data` (kalıcı birim). |
-| `TRUST_PROXY` | Ters vekil arkasında gerçek istemci IP'si için (Caddy'de `1`). Giriş kilidi herkesi birden kilitlemesin diye. |
+| `TRUST_PROXY` | Önündeki vekil sunucu sayısı (varsayılan `1`: Render yönlendiricisi veya Caddy). Giriş kilidinin gerçek istemci IP'sini görmesi için. |

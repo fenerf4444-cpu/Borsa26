@@ -11,7 +11,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       NEXUS_DATA_DIR: /data
-      TRUST_PROXY: "1"   # Caddy tek vekil sunucu
+      TRUST_PROXY: "1"   # Caddy tek vekil sunucu (varsayılan da 1)
     volumes:
       # Pozisyonlar, alarmlar, kalibrasyon ve veri setleri burada kalıcıdır.
       - ./data:/data
