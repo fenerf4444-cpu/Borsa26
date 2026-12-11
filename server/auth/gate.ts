@@ -90,7 +90,24 @@ export function setupAuthGate(app: Express, config: AuthRuntimeConfig): {
 } {
   const sessionStore = new SessionStore();
   const loginLimiter = new AuthRateLimiter();
-  const apiLimiter = new SlidingWindowRateLimiter(120, 60 * 1000);
+  // Market-data proxy traffic (200-coin scanner, multi-timeframe charts) easily exceeds
+  // 120 req/min from a single browser; the old shared limit turned a scan into a wave of
+  // 429 "API hız sınırına ulaşıldı" errors across every panel. Data reads get their own,
+  // larger bucket (the proxy has its own upstream cache, backoff and circuit breaker).
+  const apiLimiter = new SlidingWindowRateLimiter(
+    Number(process.env.API_RATE_LIMIT_PER_MIN) || 300,
+    60 * 1000
+  );
+  const dataLimiter = new SlidingWindowRateLimiter(
+    Number(process.env.DATA_RATE_LIMIT_PER_MIN) || 1800,
+    60 * 1000
+  );
+  const isDataRead = (req: Request) =>
+    req.method === 'GET' &&
+    (req.path === '/api/proxy' ||
+      req.path.startsWith('/api/v1/candles') ||
+      req.path.startsWith('/api/v1/series') ||
+      req.path.startsWith('/api/v1/cross-venue'));
 
   let activePasswordHash = config.passwordHash;
   const sessionSecret = config.sessionSecret;
@@ -307,7 +324,7 @@ export function setupAuthGate(app: Express, config: AuthRuntimeConfig): {
     // Rate limit API calls per authenticated IP
     if (req.path.startsWith('/api/')) {
       const ip = getClientIp(req);
-      const rl = apiLimiter.consume(ip);
+      const rl = (isDataRead(req) ? dataLimiter : apiLimiter).consume(ip);
       if (!rl.allowed) {
         res.setHeader('Retry-After', String(rl.retryAfterSec));
         return res.status(429).json({ ok: false, error: 'API hız sınırına ulaşıldı.' });
