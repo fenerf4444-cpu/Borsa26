@@ -1,3 +1,4 @@
+import { isCalibrationModelTrusted } from './adaptiveV3/probabilityModel';
 import {
   AgentCoinLifecycleRecord,
   AgentEntryType,
@@ -642,11 +643,7 @@ export function evaluateAgentTradeCall(input: BuildAgentTradeCallInput): {
       : nextRecord.side;
 
   // Calibration honesty (§0.5)
-  const isCalibrated = Boolean(
-    calibrationModel &&
-      calibrationModel.sampleCount >= NEXUS_CONFIG.calibration.minCalibrationSamples &&
-      calibrationModel.beatsBaseline
-  );
+  const isCalibrated = isCalibrationModelTrusted(calibrationModel);
   const calibratedP =
     isCalibrated && assess.adaptiveV3 && assess.adaptiveV3.calibratedProbPct !== null
       ? Number((assess.adaptiveV3.calibratedProbPct / 100).toFixed(3))

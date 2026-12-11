@@ -11,7 +11,9 @@ import { INVARIANT_CORE_HASH } from './server/intelligence/invariantCore';
 import {
   DeterministicAction,
   validateCommanderLlmResponse,
+  enforceDeepAnalysisVerdict,
 } from './server/intelligence/commanderValidator';
+import { checkNumericGrounding, collectReferenceNumbers } from './server/intelligence/numericGrounding';
 import { registerAiCommanderRoutes } from './server/ai/routes';
 import { resolveCommanderQuery } from './server/intelligence/intent';
 import { runOpportunityScan, ScanCandidate } from './server/intelligence/scanner';
@@ -772,7 +774,7 @@ export async function startServer() {
           contents: promptText,
           config: {
             systemInstruction:
-              'Sen NEXUS QE Baş Kantitatif Masası (Chief + Analyst + Skeptic + Guard) stratejistisin. Görevin: Grafikteki TÜM indikatörleri (Ichimoku-Fusion, UT Bot, Supertrend, QQE, STC, TDI, Alt Panel Konsensüsü), aktif formasyonları ve makro veriyi sentezleyip kullanıcıyı rakam yığınında BOĞMADAN net, yüksek doğruluklu AL / SAT / BEKLE kararı üretmek. KURALLAR: 1) SkepticVeto=EVET veya RejimModu=PANİK ise kesinlikle agresif piyasa AL/SAT önerme; BEKLE verip sadece net koşullu kırılım tetik fiyatını yaz. 2) Her alanı en fazla 2 kısa, net Türkçe cümleyle yaz (sıfır gevezelik). 3) executiveSummary doğrudan şimdi ne yapılacağını söylesin. 4) actionPlan alanında giriş/tetik, stop-loss, TP1 (%50 kâr al) ve TP2 seviyelerini net yaz. 5) riskWarnings alanında tam 3 kısa iptal/karşıt risk maddesi ver.',
+              'Sen NEXUS QE Baş Kantitatif Masası (Chief + Analyst + Skeptic + Guard) stratejistisin. Görevin: Grafikteki TÜM indikatörleri (Ichimoku-Fusion, UT Bot, Supertrend, QQE, STC, TDI, Alt Panel Konsensüsü), aktif formasyonları ve makro veriyi sentezleyip motorun kararını kullanıcıyı rakam yığınında BOĞMADAN sade dille açıklamak. KURALLAR: 0) ASİMETRİK: overallVerdict en fazla "Motor Ana Kararı" kadar güçlü olabilir; motor kararı NÖTR/ERKEN ise BEKLE seç, yönü asla tersine çevirme, ancak somut karşıt kanıt varsa BEKLE seviyesine düşürebilirsin. Fiyat seviyesi uydurma: yalnızca verilen Giriş/SL/TP/Pivot/Fib değerlerini kullan. Kazanma olasılığı veya başarı yüzdesi yazma; confidenceScore alanına Güç/Skor değerini aynen yaz (motor puanıdır, olasılık değildir). 1) SkepticVeto=EVET veya RejimModu=PANİK ise kesinlikle agresif piyasa AL/SAT önerme; BEKLE verip sadece net koşullu kırılım tetik fiyatını yaz. 2) Her alanı en fazla 2 kısa, net Türkçe cümleyle yaz (sıfır gevezelik). 3) executiveSummary doğrudan şimdi ne yapılacağını söylesin. 4) actionPlan alanında giriş/tetik, stop-loss, TP1 (%50 kâr al) ve TP2 seviyelerini net yaz. 5) riskWarnings alanında tam 3 kısa iptal/karşıt risk maddesi ver.',
             ...(modelId === NEXUS_CONFIG.aiModels.primary
               ? {
                   thinkingConfig: {
@@ -794,9 +796,26 @@ export async function startServer() {
         }
 
         const parsed = JSON.parse(rawText);
+        // Downgrade-only verdict; the score shown is the engine's, never a number the model made up.
+        const guard = enforceDeepAnalysisVerdict(parsed?.overallVerdict, finalClass, Boolean(quantDesk.skepticVeto));
+        parsed.overallVerdict = guard.verdict;
+        parsed.confidenceScore = Math.max(0, Math.min(100, Math.round(confidence)));
+        const refs = collectReferenceNumbers(promptText);
+        const textFields = ['headline', 'executiveSummary', 'indicatorSynthesis', 'fibonacciAndStructure', 'macroAndWhaleImpact', 'actionPlan']
+          .map((k) => (typeof parsed?.[k] === 'string' ? parsed[k] : ''))
+          .concat(Array.isArray(parsed?.riskWarnings) ? parsed.riskWarnings.map(String) : [])
+          .join(' \n ');
+        const grounding = checkNumericGrounding(textFields, refs);
+        const warnings: string[] = Array.isArray(parsed.riskWarnings) ? parsed.riskWarnings.map(String) : [];
+        if (guard.verdictAdjusted && guard.adjustReason) warnings.unshift(`Karar düzeltildi: ${guard.adjustReason}`);
+        if (!grounding.ok) {
+          warnings.unshift(`Doğrulanamayan sayı: AI metnindeki ${grounding.ungrounded.join(', ')} motor verisinde yok — bu seviyeleri kullanmayın.`);
+        }
+        parsed.riskWarnings = warnings.slice(0, 5);
         return res.json({
           ok: true,
           analysis: parsed,
+          guard: { ...guard, ungroundedNumbers: grounding.ungrounded },
           model: modelId,
           generatedAt: Date.now(),
         });

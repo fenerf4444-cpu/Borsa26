@@ -1,3 +1,4 @@
+import { isCalibrationModelTrusted } from './adaptiveV3/probabilityModel';
 import { evaluateInvariantCore, INVARIANT_CORE_HASH } from '../../server/intelligence/invariantCore';
 import { checkMacroEventWindow, getConfigHash, NEXUS_CONFIG } from '../config/nexusConfig';
 import {
@@ -113,7 +114,7 @@ export function evaluateCommanderV3(input: CommanderV3Input): CommanderV3Assessm
   const calibrated = Boolean(
     calModel &&
       calSampleCount >= NEXUS_CONFIG.calibration.minCalibrationSamples &&
-      calModel.beatsBaseline &&
+      isCalibrationModelTrusted(calModel) &&
       adaptive?.calibratedProbPct !== null &&
       adaptive?.calibratedProbPct !== undefined
   );

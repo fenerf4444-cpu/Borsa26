@@ -255,3 +255,65 @@ export function validateDeepAnalysisV4Response(
   };
 }
 
+
+export type DeepVerdict = 'GÜÇLÜ AL' | 'AL' | 'BEKLE' | 'SAT' | 'GÜÇLÜ SAT';
+
+const VERDICT_RANK: Record<DeepVerdict, number> = { 'GÜÇLÜ AL': 2, AL: 1, BEKLE: 0, SAT: -1, 'GÜÇLÜ SAT': -2 };
+
+/** Engine SignalClass → the strongest verdict the AI report may show. ERKEN/NÖTR are not actionable → BEKLE. */
+export function engineClassToVerdict(finalClass: string): DeepVerdict {
+  const c = String(finalClass || '').toUpperCase().trim();
+  if (c === 'GÜÇLÜ AL') return 'GÜÇLÜ AL';
+  if (c === 'AL') return 'AL';
+  if (c === 'GÜÇLÜ SAT') return 'GÜÇLÜ SAT';
+  if (c === 'SAT') return 'SAT';
+  return 'BEKLE';
+}
+
+export interface DeepAnalysisGuardResult {
+  verdict: DeepVerdict;
+  llmVerdict: string | null;
+  verdictAdjusted: boolean;
+  adjustReason: string | null;
+}
+
+/**
+ * Downgrade-only rule for the free-form AI deep analysis report: the model may keep the engine's
+ * verdict, weaken it on the same side (GÜÇLÜ AL → AL) or drop to BEKLE. It can never upgrade a
+ * non-actionable engine state to AL/SAT, strengthen it, or flip its side. A skeptic veto forces BEKLE.
+ */
+export function enforceDeepAnalysisVerdict(
+  llmVerdictRaw: unknown,
+  engineFinalClass: string,
+  skepticVeto: boolean
+): DeepAnalysisGuardResult {
+  const ceiling = engineClassToVerdict(engineFinalClass);
+  const llm = typeof llmVerdictRaw === 'string' ? (llmVerdictRaw.trim().toUpperCase() as DeepVerdict) : null;
+  const llmValid = llm !== null && llm in VERDICT_RANK;
+  if (skepticVeto) {
+    return {
+      verdict: 'BEKLE',
+      llmVerdict: llm,
+      verdictAdjusted: llm !== 'BEKLE',
+      adjustReason: llm !== 'BEKLE' ? 'Skeptic veto aktif — karar BEKLE' : null,
+    };
+  }
+  if (!llmValid) {
+    return { verdict: ceiling, llmVerdict: llm, verdictAdjusted: true, adjustReason: 'AI kararı okunamadı — motor kararı gösterildi' };
+  }
+  const r = VERDICT_RANK[llm as DeepVerdict];
+  const c = VERDICT_RANK[ceiling];
+  const sameSideWeaker = r === 0 || (Math.sign(r) === Math.sign(c) && Math.abs(r) <= Math.abs(c));
+  if (sameSideWeaker) return { verdict: llm as DeepVerdict, llmVerdict: llm, verdictAdjusted: false, adjustReason: null };
+  return {
+    verdict: ceiling,
+    llmVerdict: llm,
+    verdictAdjusted: true,
+    adjustReason:
+      c === 0
+        ? `AI "${llm}" önerdi ama motor kararı işlem değil (${engineFinalClass || 'NÖTR'}) — AI karar yükseltemez`
+        : Math.sign(r) !== Math.sign(c)
+        ? `AI "${llm}" ile motor yönünü (${ceiling}) tersine çeviremez`
+        : `AI "${llm}" ile motor kararını (${ceiling}) güçlendiremez`,
+  };
+}
