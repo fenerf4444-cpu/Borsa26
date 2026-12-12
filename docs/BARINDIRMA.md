@@ -28,8 +28,9 @@ düz Node ile çalıştırıyor. Önceden her açılışta `tsx` tüm TypeScript
 Render'ın 0.1 CPU'sunda bu fark onlarca saniyeye denk gelir ve 512 MB sınırında çökme riskini azaltır.
 Paket dosyası yoksa `npm start` eskisi gibi `tsx server.ts` ile çalışır.
 
-Render'da *Build Command* `npm install && npm run build` (veya bun karşılığı), *Start Command*
-`npm start` olmalı.
+Render'da *Build Command* `npm install --legacy-peer-deps && npm run build`, *Start Command*
+`npm start` olmalı. (Düz `npm install` bu projede Vite 8 ile esbuild arasındaki peer-dependency
+çakışması yüzünden hata verir; Bun kullanıyorsanız `bun install --frozen-lockfile && bun run build`.)
 
 **Binance notu:** Binance; ABD, Kanada (Ontario), İngiltere ve Hollanda gibi bölgelerden ve bazı
 veri merkezi IP'lerinden gelen istekleri `451 Restricted location` ile reddeder. Bu yüzden Oracle'da
