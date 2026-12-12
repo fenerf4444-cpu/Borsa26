@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 deploy/oracle/data/
+server.bundle.mjs
+server.bundle.mjs.map
