@@ -4,15 +4,33 @@ Render Free, 15 dakika istek gelmezse uygulamayı uyutur; tekrar açılması ~1 
 Uyurken **Pozisyon Bekçisi (watchdog) ve tarayıcı da durur**, ayrıca her yeniden başlatmada
 `positions.json`, alarmlar ve kalibrasyon dosyaları silinir.
 
-## Seçenekler (Aralık 2026)
+## Seçenekler (12 Aralık 2026'da yeniden kontrol edildi)
 
-| Platform | Uyur mu? | Güç | Kalıcı disk | Not |
+| Platform | Uyur mu? | Güç | Kart | Not |
 |---|---|---|---|---|
-| **Oracle Cloud Always Free (önerilen)** | Hayır, gerçek sanal sunucu | 2 OCPU, 12 GB RAM (Ampere A1) | Var (200 GB'a kadar blok disk) | Kart doğrulaması ister, ücret alınmaz. Bölge: **Frankfurt** |
-| Render Free + dış ping | Ping'le uyanık kalır | 0.1 CPU, 512 MB | Yok | 750 saat/ay tek servise yeter; veri yine silinir |
-| Koyeb Free | 1 saat boşta kalınca uyur | 0.1 vCPU, 512 MB | Yok | Kart ister; Render'dan daha zayıf |
-| Fly.io / Railway | – | – | – | Artık sürekli ücretsiz katmanı yok |
-| Vercel / Cloudflare / Google e2-micro | – | – | – | ABD IP'leri veya sunucusuz yapı nedeniyle Binance vadeli API'si `451` engeline takılır; uygulamanın sürekli çalışan bekçi/tarayıcı yapısına da uymaz |
+| **Oracle Cloud Always Free (önerilen)** | Hayır, gerçek sanal sunucu | 2 OCPU, 12 GB RAM (Ampere A1) | Evet (doğrulama, ön ödemeli kart olmaz) | Render'dan ~20 kat CPU. Kalıcı disk var. Bölge: **Frankfurt** |
+| Render Free (şu anki) | 15 dk boşta kalınca uyur, ~1 dk'da uyanır | 0.1 CPU, 512 MB | Hayır | Dış ping ile uyanık tutulabilir; veri her dağıtımda silinir |
+| Koyeb Free | 1 saat boşta kalınca uyur, saniyeler içinde uyanır | 0.1 vCPU, 512 MB | Evet ($29 geçici provizyon) | Frankfurt seçilebilir. Uyanması hızlı ama güç Render ile aynı |
+| Railway Free | Giden trafik yoksa uyur; aylık $5 kredi bitince durur | 1 vCPU, 0.5 GB | Hayır | 7/24 çalışan bu uygulamada $5 ay bitmeden tükenir |
+| Fly.io | – | – | 7 gün sonra evet | 23 Kasım 2026'dan beri yalnızca $5/ay kullanım kredisi; sürekli ücretsiz değil |
+| Hugging Face Spaces | – | – | – | Temmuz 2026'dan beri Docker Space ücretsiz hesapta açılamıyor (PRO gerekir) |
+| Google Cloud Run / Azure Container Apps | İstek yokken sıfıra iner | İstek başına | Evet | Arka planda çalışan bekçi/tarayıcı durur; uygun değil |
+| Vercel / Cloudflare / Google e2-micro | – | – | – | ABD IP'leri veya sunucusuz yapı nedeniyle Binance vadeli API'si `451` engeline takılır |
+
+Kısacası Render'dan gerçekten daha hızlı olup ücretsiz kalan tek seçenek Oracle. Daha hızlı olan
+her seçenek kart doğrulaması istiyor.
+
+## Uygulamanın kendisi de daha hızlı açılıyor
+
+`npm run build` artık sunucuyu da `server.bundle.mjs` dosyasına önceden derliyor, `npm start` onu
+düz Node ile çalıştırıyor. Önceden her açılışta `tsx` tüm TypeScript'i yeniden derliyordu.
+Ölçüm (tek çekirdek): `/api/health` cevabına kadar **1,1 sn → 0,25 sn**, bellek **~195 MB → ~80 MB**.
+Render'ın 0.1 CPU'sunda bu fark onlarca saniyeye denk gelir ve 512 MB sınırında çökme riskini azaltır.
+Paket dosyası yoksa `npm start` eskisi gibi `tsx server.ts` ile çalışır.
+
+Render'da *Build Command* `npm install --legacy-peer-deps && npm run build`, *Start Command*
+`npm start` olmalı. (Düz `npm install` bu projede Vite 8 ile esbuild arasındaki peer-dependency
+çakışması yüzünden hata verir; Bun kullanıyorsanız `bun install --frozen-lockfile && bun run build`.)
 
 **Binance notu:** Binance; ABD, Kanada (Ontario), İngiltere ve Hollanda gibi bölgelerden ve bazı
 veri merkezi IP'lerinden gelen istekleri `451 Restricted location` ile reddeder. Bu yüzden Oracle'da

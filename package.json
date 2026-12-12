@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
-    "start": "tsx server.ts",
+    "build": "vite build && npm run build:server",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --target=node20 --packages=external --sourcemap --outfile=server.bundle.mjs --log-level=warning",
+    "start": "if [ -f server.bundle.mjs ]; then exec node --enable-source-maps server.bundle.mjs; else exec tsx server.ts; fi",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js server.bundle.mjs server.bundle.mjs.map",
     "lint": "tsc --noEmit",
     "test:calibration": "tsx src/calibration/__tests__/runAllTests.ts",
     "test:scalp": "tsx src/scalp/__tests__/scalpTests.ts"
